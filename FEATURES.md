@@ -495,7 +495,7 @@ Defined in [apps/server/src/main.ts](apps/server/src/main.ts) and sub-routers un
 | POST | `/monitoring/sentry` | [main.ts](apps/server/src/main.ts) | Sentry relay |
 | POST | `/a8n/notify/:providerId` | [main.ts](apps/server/src/main.ts) | Inbound notification dispatch |
 | — | `/api` (mount) | [main.ts](apps/server/src/main.ts) | tRPC mount |
-| — | `/ai` (route) | [routes/ai.ts](apps/server/src/routes/ai.ts) | Twilio + ElevenLabs phone AI + chat (`/ai/chat`, `/ai/voice-ws`, `/ai/voice-ping`, `/ai/voice/system-prompt`, `/ai/do/:action`, `/ai/call`) |
+| — | `/ai` (route) | [routes/ai.ts](apps/server/src/routes/ai.ts) | Twilio + ElevenLabs phone AI + chat (`/ai/chat`, `/ai/crew`, `/ai/voice-ws`, `/ai/voice-ping`, `/ai/voice/system-prompt`, `/ai/do/:action`, `/ai/call`) |
 | — | `/autumn` (route) | [routes/autumn.ts](apps/server/src/routes/autumn.ts) | Autumn billing proxy (`customers`, `attach`, `cancel`, `check`, `track`, `billing_portal`, `openBillingPortal`, `entities`, `components/pricing_table`) |
 | — | `/public` (route) | [routes/auth.ts](apps/server/src/routes/auth.ts) | Public auth utilities (`/public/providers`) |
 | POST | `/webhooks/recall` | [routes/recall-webhook.ts](apps/server/src/routes/recall-webhook.ts) | Recall.ai bot event webhook |
@@ -1038,19 +1038,21 @@ Sidebar items: **Home, Tasks, Email (expandable → Inbox / Drafts / Sent / Arch
 | AI chat (streaming) | ✓ | ✓ | ✓ | ✓ |
 | AI compose | ✓ | ✓ | ✓ | ✓ |
 | Generative UI cards | ✓ | ✓ | ✓ | ✓ |
+| Parallel research crew | — | ✓ | ✓ | ✓ |
 | Shared conversation | ✓ | ✓ | ✓ | ✓ |
 | Group chat | ✓ | ✓ | ✓ | ✓ |
 | Voice AI (Gemini Live) | — | ✓ | ✓ | ✓ |
 | Local LLM | — | N/A | ✓ (MLX) | ✓ (Ollama) |
 | Calendar | ✓ | ✓ | ✓ | ✓ |
+| Calendar agenda / list view | ✓ | ✓ | ✓ | — |
 | Tasks | ✓ | ✓ | ✓ | ✓ |
-| Kanban board | — | N/A | ✓ | ✓ |
+| Kanban board | ✓ | N/A | ✓ | ✓ |
 | Apple Reminders sync | N/A | N/A | ✓ | ✓ |
 | Docs / Tiptap | ✓ | ✓ | ✓ | ✓ |
 | Meetings + Recall.ai | ✓ | ✓ | ✓ | ✓ |
 | Billing (Autumn) | ✓ | ✓ | ✓ | ✓ |
-| Notifications center | — | N/A | ✓ | ✓ |
-| Push notifications | — | ✓ | ✓ | ✓ |
+| Notifications center | partial | N/A | ✓ | ✓ |
+| Push notifications | ✓ | ✓ | ✓ | ✓ |
 | Widgets / live activity | N/A | N/A | ✓ | ✓ |
 | Global hotkey | N/A | N/A | — | ✓ |
 | Wake word | N/A | N/A | — | ✓ |

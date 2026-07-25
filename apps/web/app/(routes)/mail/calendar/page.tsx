@@ -30,6 +30,7 @@ import {
   CalendarRange,
   LayoutGrid,
   Grid3X3,
+  List,
 } from 'lucide-react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState, useMemo, useRef, useCallback, useEffect } from 'react';
@@ -73,19 +74,23 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
 }
 
 const VIEW_MODE_KEY = 'calendar.viewMode';
-const VIEW_MODES: readonly CalendarGridMode[] = ['day', 'week', 'month', 'year'] as const;
+const VIEW_MODES: readonly CalendarGridMode[] = ['day', 'week', 'month', 'year', 'list'] as const;
 const VIEW_MODE_ICONS: Record<CalendarGridMode, typeof CalendarDays> = {
   day: CalendarDays,
   week: CalendarRange,
   month: LayoutGrid,
   year: Grid3X3,
+  list: List,
 };
 const VIEW_MODE_LABELS: Record<CalendarGridMode, string> = {
   day: 'Day',
   week: 'Week',
   month: 'Month',
   year: 'Year',
+  list: 'List',
 };
+/** How far ahead the agenda reads — keep in sync with `AGENDA_DAYS` in CalendarGrid. */
+const AGENDA_DAYS = 60;
 
 function readViewModePref(): CalendarGridMode {
   if (typeof window === 'undefined') return 'week';
@@ -145,6 +150,14 @@ export default function CalendarPage() {
       return {
         eventsTimeMin: startOfYear(selectedDate).toISOString(),
         eventsTimeMax: endOfYear(selectedDate).toISOString(),
+      };
+    }
+    // Agenda reads forward from the selected day, so the month window would cut
+    // it off after a couple of weeks.
+    if (viewMode === 'list') {
+      return {
+        eventsTimeMin: selectedDate.toISOString(),
+        eventsTimeMax: addDays(selectedDate, AGENDA_DAYS).toISOString(),
       };
     }
     const monthStart = startOfMonth(displayMonth);
@@ -433,7 +446,7 @@ export default function CalendarPage() {
           >
             <Plus className="mr-1 h-3.5 w-3.5" /> New event
           </Button>
-          {/* Day / Week / Month / Year switcher — mirrors the iOS segmented control */}
+          {/* Day / Week / Month / Year / List switcher — mirrors the iOS segmented control */}
           <div
             className="bg-muted/50 flex items-center gap-0.5 rounded-lg border p-0.5"
             role="group"

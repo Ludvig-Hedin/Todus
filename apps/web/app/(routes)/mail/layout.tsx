@@ -5,8 +5,9 @@ import { OnboardingWrapper } from '@/components/onboarding';
 import AIToggleButton from '@/components/ai-toggle-button';
 import { AppSidebar } from '@/components/ui/app-sidebar';
 import { useAISidebar } from '@/hooks/use-ai-sidebar';
+import { writeLastMailRoute } from '@/lib/launch-route';
 import { Outlet, useLocation } from 'react-router';
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 
 const AISidebar = lazy(() => import('@/components/ui/ai-sidebar'));
 
@@ -34,6 +35,13 @@ export default function MailLayout() {
   // same Durable Object, doubling chat-message billing and possibly firing
   // tool calls twice.
   const isOnChatPage = location.pathname.startsWith('/mail/chat');
+
+  // Remember where the user was so `/mail` can resume it when the
+  // `resumeLastViewedPage` setting is on. Search params are kept so an open
+  // thread (`?threadId=`) comes back with the list.
+  useEffect(() => {
+    writeLastMailRoute(`${location.pathname}${location.search}`);
+  }, [location.pathname, location.search]);
 
   return (
     <>

@@ -1,11 +1,12 @@
 /**
  * CalendarGrid — macOS-parity calendar surface for the web client.
  *
- * Supports four modes:
+ * Supports five modes:
  *   - day:   24-hour vertical timeline (60min slots), event blocks positioned by start/end
  *   - week:  7-column timeline (Mon-Sun), same 60min rows
  *   - month: 6-row grid with up to 3 events per cell + "+N more" affordance
  *   - year:  12 mini-month grids in a 4×3 layout
+ *   - list:  chronological agenda of the next 60 days (iOS `CalendarViewMode.list`)
  *
  * Design tokens only — bg-card, text-muted-foreground, border, accent, --mainBlue.
  * No external dependencies beyond `date-fns` (already in apps/web).
@@ -39,7 +40,7 @@ import { parseEventStart as parseEventStartShared } from '@/lib/calendar-utils';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export type CalendarGridMode = 'day' | 'week' | 'month' | 'year';
+export type CalendarGridMode = 'day' | 'week' | 'month' | 'year' | 'list';
 
 export interface CalendarGridEvent {
   id: string;
@@ -190,6 +191,7 @@ export function CalendarGrid(props: CalendarGridProps) {
       {mode === 'week' && <WeekView {...props} />}
       {mode === 'month' && <MonthView {...props} />}
       {mode === 'year' && <YearView {...props} />}
+      {mode === 'list' && <ListView {...props} />}
     </div>
   );
 }
@@ -766,6 +768,147 @@ function MiniMonth({
           );
         })}
       </div>
+    </div>
+  );
+}
+
+// ─── List (Agenda) View ──────────────────────────────────────────────────────
+
+/** How far forward the agenda looks. Matches the iOS list view's horizon. */
+const AGENDA_DAYS = 60;
+
+/**
+ * Chronological agenda — iOS `CalendarViewMode.list` parity. Groups events and
+ * due tasks by day, skipping empty days entirely so the list stays dense, and
+ * starts from `selectedDate` so the existing date navigation still drives it.
+ */
+function ListView({
+  selectedDate,
+  onSelectDate,
+  onModeChange,
+  events,
+  tasks,
+  onEventClick,
+  onTaskClick,
+}: CalendarGridProps) {
+  const groups = useMemo(() => {
+    const from = startOfDay(selectedDate);
+    const to = addDays(from, AGENDA_DAYS);
+
+    const byDay = new Map<string, { day: Date; events: CalendarGridEvent[]; tasks: CalendarGridTask[] }>();
+    const bucket = (day: Date) => {
+      const key = dateKey(day);
+      let entry = byDay.get(key);
+      if (!entry) {
+        entry = { day: startOfDay(day), events: [], tasks: [] };
+        byDay.set(key, entry);
+      }
+      return entry;
+    };
+
+    for (const event of events) {
+      const start = parseEventStart(event);
+      if (start < from || start >= to) continue;
+      bucket(start).events.push(event);
+    }
+
+    for (const task of tasks ?? []) {
+      if (!task.dueDate) continue;
+      const due = new Date(task.dueDate);
+      if (Number.isNaN(due.getTime()) || due < from || due >= to) continue;
+      bucket(due).tasks.push(task);
+    }
+
+    return [...byDay.values()]
+      .sort((a, b) => a.day.getTime() - b.day.getTime())
+      .map((entry) => ({
+        ...entry,
+        events: entry.events.sort(
+          (a, b) => parseEventStart(a).getTime() - parseEventStart(b).getTime(),
+        ),
+      }));
+  }, [events, tasks, selectedDate]);
+
+  if (groups.length === 0) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-1 text-center">
+        <p className="text-[13px] font-medium">Nothing scheduled</p>
+        <p className="text-muted-foreground text-[12px]">
+          No events or due tasks in the next {AGENDA_DAYS} days.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full flex-col overflow-y-auto">
+      {groups.map((group) => (
+        <section key={dateKey(group.day)} className="border-b last:border-b-0">
+          <button
+            type="button"
+            onClick={() => {
+              onSelectDate(group.day);
+              onModeChange?.('day');
+            }}
+            className="hover:bg-accent/30 bg-background/95 sticky top-0 z-10 flex w-full items-baseline gap-2 border-b px-4 py-2 text-left backdrop-blur transition-colors"
+          >
+            <span
+              className={cn(
+                'text-[13px] font-semibold',
+                isToday(group.day) && 'text-[var(--mainBlue)]',
+              )}
+            >
+              {isToday(group.day) ? 'Today' : format(group.day, 'EEEE d MMMM')}
+            </span>
+            {!isToday(group.day) && (
+              <span className="text-muted-foreground text-[11px]">{format(group.day, 'yyyy')}</span>
+            )}
+          </button>
+
+          <div className="flex flex-col">
+            {group.events.map((event) => (
+              <button
+                key={`event-${event.id}`}
+                type="button"
+                onClick={() => onEventClick?.(event.id)}
+                className="hover:bg-accent/20 flex items-start gap-3 px-4 py-2.5 text-left transition-colors"
+              >
+                <span
+                  className="mt-1 h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: event.color || DEFAULT_EVENT_COLOR }}
+                />
+                <span className="text-muted-foreground w-[86px] shrink-0 text-[12px] tabular-nums">
+                  {event.allDay ? 'All day' : format(parseEventStart(event), 'HH:mm')}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[13px]">{event.title}</span>
+              </button>
+            ))}
+
+            {group.tasks.map((task) => (
+              <button
+                key={`task-${task.id}`}
+                type="button"
+                onClick={() => onTaskClick?.(task.id)}
+                className={cn(
+                  'hover:bg-accent/20 flex items-start gap-3 px-4 py-2.5 text-left transition-colors',
+                  task.status === 'done' && 'opacity-60',
+                )}
+              >
+                <span className="border-muted-foreground/60 mt-1 h-2 w-2 shrink-0 rounded-[2px] border" />
+                <span className="text-muted-foreground w-[86px] shrink-0 text-[12px]">Task</span>
+                <span
+                  className={cn(
+                    'min-w-0 flex-1 truncate text-[13px]',
+                    task.status === 'done' && 'line-through',
+                  )}
+                >
+                  {task.title}
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      ))}
     </div>
   );
 }

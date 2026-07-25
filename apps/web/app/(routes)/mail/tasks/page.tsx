@@ -88,6 +88,7 @@ import { parseNaturalLanguage } from '@/lib/nlp/parse-natural-language';
 import { CalendarGrid } from '@/components/calendar/calendar-grid';
 import { OrganizeDialog } from '@/components/tasks/organize-dialog';
 import { FolderContents } from '@/components/tasks/folder-contents';
+import { useSettings } from '@/hooks/use-settings';
 
 type Task = Outputs['tasks']['list']['tasks'][number];
 type Folder = Outputs['folders']['list']['folders'][number];
@@ -103,6 +104,16 @@ type ViewMode = 'list' | 'board' | 'table' | 'dates';
 const PREF_VIEW_MODE_KEY = 'tasks.viewMode';
 const PREF_SORT_BY_KEY = 'tasks.sortBy';
 const PREF_STATUS_FILTER_KEY = 'tasks.statusFilter';
+const VIEW_MODES: readonly ViewMode[] = ['list', 'board', 'table', 'dates'] as const;
+/** True when this device has already made an explicit choice for `key`. */
+const hasPref = (key: string): boolean => {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(key) !== null;
+  } catch {
+    return false;
+  }
+};
 const readPref = <T extends string>(key: string, allowed: readonly T[], fallback: T): T => {
   if (typeof window === 'undefined') return fallback;
   try {
@@ -210,6 +221,24 @@ export default function TasksPage() {
     setSortByState(v);
     writePref(PREF_SORT_BY_KEY, v);
   }, []);
+
+  // `defaultTaskView` is a synced setting — the same record iOS/macOS read, and
+  // the web Appearance page already wrote it — but nothing on web consumed it:
+  // this page only ever looked at the per-device localStorage pref, so choosing
+  // a default view did nothing here. Apply it when this device has no pref yet;
+  // once the user flips the switcher above, that local choice wins, which is
+  // what "default view" means.
+  const { data: settingsData } = useSettings();
+  const hasLocalViewPref = useRef(hasPref(PREF_VIEW_MODE_KEY));
+  useEffect(() => {
+    if (hasLocalViewPref.current) return;
+    // The settings enum calls the month-grid view `calendar`; this page calls it `dates`.
+    const raw = settingsData?.settings?.defaultTaskView;
+    const mapped = raw === 'calendar' ? 'dates' : raw;
+    if (mapped && VIEW_MODES.includes(mapped as ViewMode)) {
+      setViewModeState(mapped as ViewMode);
+    }
+  }, [settingsData]);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
   // Selected date for the "Dates" calendar grid view. Independent from list

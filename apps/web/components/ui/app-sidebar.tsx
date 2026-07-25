@@ -17,6 +17,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import React, { useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { useSession } from '@/lib/auth-client';
+import { useSettings } from '@/hooks/use-settings';
 import { useStats } from '@/hooks/use-stats';
 import { useLocation } from 'react-router';
 // import { useTRPC } from '@/providers/query-provider';
@@ -44,6 +45,11 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const { data: stats } = useStats();
   const location = useLocation();
   const { data: session } = useSession();
+  // `showUnreadBadge` is a synced setting the web Settings → General page
+  // already writes; it just had no reader here, so turning it off did nothing.
+  // Matches macOS `MacSidebarView`, which suppresses the badge on the same flag.
+  const { data: settingsData } = useSettings();
+  const showUnreadBadge = settingsData?.settings?.showUnreadBadge ?? true;
   const { currentSection, navItems } = useMemo(() => {
     // Find which section we're in based on the pathname
     const section = Object.entries(navigationConfig).find(([, config]) =>
@@ -60,7 +66,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         })),
       }));
 
-      if (currentSection === 'mail' && stats && stats.length) {
+      if (currentSection === 'mail' && showUnreadBadge && stats && stats.length) {
         const emailItem = items
           .flatMap((section) => section.items)
           .find((item) => item.id === 'email');
@@ -85,7 +91,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         navItems: [],
       };
     }
-  }, [location.pathname, stats]);
+  }, [location.pathname, stats, showUnreadBadge]);
 
   const showComposeButton = currentSection === 'mail';
   const { state } = useSidebar();

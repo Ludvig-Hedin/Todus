@@ -1102,9 +1102,11 @@ const BRIEF_SEEN_KEY = 'mail.dailyBrief.lastSeen';
 
 function DailyBriefBell() {
   const trpc = useTRPC();
-  const { data: briefing, isLoading } = useQuery(
-    trpc.assistant.getBriefing.queryOptions(undefined, { staleTime: 60_000 }),
-  );
+  const {
+    data: briefing,
+    isLoading,
+    dataUpdatedAt,
+  } = useQuery(trpc.assistant.getBriefing.queryOptions(undefined, { staleTime: 60_000 }));
 
   // Track when the user last viewed the brief so the "unread" dot can be
   // dismissed by simply opening the popover. Without this the dot was
@@ -1122,9 +1124,12 @@ function DailyBriefBell() {
     (briefing?.needsYou?.length ?? 0) +
     (briefing?.waitingOn?.length ?? 0) +
     (briefing?.prepared?.length ?? 0);
-  // `briefing.updatedAt` would be ideal — fall back to: "show dot until user
-  // opens the popover at least once after the brief query finished."
-  const briefingLoadedAt = briefing ? Date.now() : 0;
+  // `dataUpdatedAt` is the timestamp TanStack stamps when this query's data last
+  // changed, so it stays fixed until the brief actually refetches. Deriving it
+  // from `Date.now()` instead made the comparison below true on every render —
+  // the dot reappeared the instant the popover closed, which defeated the whole
+  // seen-tracking mechanism.
+  const briefingLoadedAt = briefing ? dataUpdatedAt : 0;
   const hasUnseen = itemCount > 0 && briefingLoadedAt > lastSeenAt;
 
   const markSeen = () => {

@@ -101,6 +101,7 @@ routing rules were applied and are worth knowing before you trust a `done`:
 | 0468 | P2 | macos, todo-sweep, local-ai | [HuggingFace cache bridge replaces the symlink non-atomically](tasks/open/0468-huggingface-cache-bridge-replaces-the-symlink-non-atomically.md) |
 | 0469 | P2 | macos, todo-sweep, sharing | [todus://share deep link has no presenter on macOS](tasks/open/0469-todus-share-deep-link-has-no-presenter-on-macos.md) |
 | 0474 | P2 | web, tooling, dx | [apps/web cannot be typechecked whole-program — tsc OOMs at 11 GB heap](tasks/open/0474-apps-web-whole-program-typecheck-oom.md) |
+| 0476 | P2 | web, settings, parity, dead-config | [Seven synced settings are configurable on web but nothing reads them](tasks/open/0476-web-settings-that-are-written-but-never-read.md) |
 | 0005 | P3 | ios, performance, code-review-backlog | [PERF-6 — tasksChangeDigest/boardChangeDigest walk allTasks O(n) on every body eval (they're the .onChange comp](tasks/open/0005-perf-6-taskschangedigest-boardchangedigest-walk-alltasks-o-n.md) |
 | 0006 | P3 | ios, performance, code-review-backlog | [PERF-7 — Per-SSE-line Task.detached decode (hundreds of hops/reply) and full-markdown reparse on every 80ms to](tasks/open/0006-perf-7-per-sse-line-task-detached-decode-hundreds-of-hops-re.md) |
 | 0007 | P3 | ios, bug-hunt, ux, code-review-backlog | [iOS UX assessment + polish + bug hunt — 2026-07-07 (apps/ios)](tasks/open/0007-ios-ux-assessment-polish-bug-hunt-2026-07-07-apps-ios.md) |
@@ -150,7 +151,6 @@ routing rules were applied and are worth knowing before you trust a `done`:
 | 0094 | P3 | code-review, code-review-backlog | [Needs human review (5)](tasks/open/0094-needs-human-review-5.md) |
 | 0098 | P3 | code-review, code-review-backlog | [apps/server/src/main.ts:1240 — \\[SCHEDULED] Processed ${allAccounts.keys.length} accounts\\ — allAccounts.keys](tasks/open/0098-apps-server-src-main-ts-1240-scheduled-processed-allaccounts.md) |
 | 0099 | P3 | code-review, code-review-backlog | [apps/server/src/main.ts:1295 — .post('/a8n/notify/:providerId') returns a response only when providerId === EP](tasks/open/0099-apps-server-src-main-ts-1295-post-a8n-notify-providerid-retu.md) |
-| 0100 | P3 | web, bug-hunt, code-review, code-review-backlog | [apps/web/hooks/use-optimistic-actions.ts:347 — typeActions?.size === 1 is checked AFTER typeActions.delete(pen](tasks/open/0100-apps-web-hooks-use-optimistic-actions-ts-347-typeactions-siz.md) |
 | 0101 | P3 | macos, bug-hunt, code-review, code-review-backlog | [apps/macos/TodusMac/Services/Tasks/LocalTaskParsingService.swift:75 — daysAhead <= 0 { daysAhead += 7 } — typi](tasks/open/0101-apps-macos-todusmac-services-tasks-localtaskparsingservice-s.md) |
 | 0102 | P3 | macos, bug-hunt, code-review, code-review-backlog | [apps/macos/TodusMac/Views/Email/MacEmailThreadView.swift:245-262 — Compose sheet renders empty content if deta](tasks/open/0102-apps-macos-todusmac-views-email-macemailthreadview-swift-245.md) |
 | 0103 | P3 | macos, bug-hunt, code-review, code-review-backlog | [apps/macos/TodusMac/Services/Voice/GeminiLiveProvider.swift:271-279 — Captures let task = self.webSocketTask a](tasks/open/0103-apps-macos-todusmac-services-voice-geminiliveprovider-swift.md) |
@@ -170,8 +170,8 @@ routing rules were applied and are worth knowing before you trust a `done`:
 | 0462 | P3 | server, todo-sweep, outlook | [Outlook subscription factory is three unimplemented stubs](tasks/open/0462-outlook-subscription-factory-is-three-unimplemented-stubs.md) |
 | 0463 | P3 | server, todo-sweep, performance | [mail.ts label modification has no batching](tasks/open/0463-mail-ts-label-modification-has-no-batching.md) |
 | 0465 | P3 | server, web, macos, todo-sweep, realtime | [Group chat is polling-based; realtime needs a Durable Object room](tasks/open/0465-group-chat-is-polling-based-realtime-needs-a-durable-object.md) |
+| 0475 | P3 | web, ai | [Parallel research crew is not wired into the apps/web chat](tasks/open/0475-parallel-research-crew-not-wired-into-apps-web-chat.md) |
 | 0009 | P4 | ios, bug-hunt, ux, code-review-backlog | [docs/ios-followup-tasks.md (2026-07-08): tasks 1–4 + 7 (dynamic tab bar BH-0613-6, in-composer attac](tasks/open/0009-docs-ios-followup-tasks-md-2026-07-08-tasks-1-4-7-dynamic-ta.md) |
-| 0020 | P4 | web, code-review-backlog | [PAR-F1 — to=\"/forgot-password\" is a dead link — no such route. Low priority (auth is OTP/Google-primary; email](tasks/open/0020-par-f1-to-forgot-password-is-a-dead-link-no-such-route-low-p.md) |
 | 0039 | P4 | ios, bug-hunt, code-review, code-review-backlog | [EM-11 — Pagination appends new ids without re-sort (documented contract) — a page-2 thread newer than page-1's](tasks/open/0039-em-11-pagination-appends-new-ids-without-re-sort-documented.md) |
 | 0040 | P4 | ios, bug-hunt, code-review, code-review-backlog | [EM-12 — 0.7s asyncAfter not cancelled on teardown (weak-guarded so safe, just wasteful).](tasks/open/0040-em-12-0-7s-asyncafter-not-cancelled-on-teardown-weak-guarded.md) |
 | 0041 | P4 | macos, qa, code-review-backlog | [Needs attention (not auto-fixed — verified real, deferred as higher-risk/product calls)](tasks/open/0041-needs-attention-not-auto-fixed-verified-real-deferred-as-hig.md) |
@@ -199,6 +199,5 @@ routing rules were applied and are worth knowing before you trust a `done`:
 | 0105 | P4 | macos, bug-hunt, code-review-backlog | [001 — home/page.tsx defines its own inline TaskItem component instead of importing the shared components/tasks](tasks/open/0105-001-home-page-tsx-defines-its-own-inline-taskitem-component.md) |
 | 0467 | P4 | macos, todo-sweep, dead-code | [MacHomeView keeps dead assistant strip / queue column code](tasks/open/0467-machomeview-keeps-dead-assistant-strip-queue-column-code.md) |
 | 0470 | P4 | ios, todo-sweep, ai | [iOS AI chat thumbs up/down goes nowhere](tasks/open/0470-ios-ai-chat-thumbs-up-down-goes-nowhere.md) |
-| 0471 | P4 | web, todo-sweep, i18n | [Navigation labels fall back to hardcoded English](tasks/open/0471-navigation-labels-fall-back-to-hardcoded-english.md) |
 
 <!-- agent-ops:index:end -->

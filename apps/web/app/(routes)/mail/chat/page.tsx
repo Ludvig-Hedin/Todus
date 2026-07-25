@@ -450,6 +450,11 @@ export default function ChatPage() {
         setConversationId(id);
         setConversationFolderId(result.folderId ?? null);
         setIsSaved(true);
+        // Sync the user-message watermark to what we just loaded. Without this
+        // the "new user message" effect sees the count jump from 0 to N, flips
+        // `isSaved` back to false, and the auto-save effect immediately writes
+        // the conversation we only just read.
+        prevUserMsgCountRef.current = loaded.filter((m) => m.role === 'user').length;
       } catch (err) {
         console.error('Failed to load conversation:', err);
         toast.error('Failed to load conversation. Please try again.');
@@ -460,12 +465,17 @@ export default function ChatPage() {
 
   // Stop any in-flight stream on unmount (route change away from /mail/chat).
   // Without this the chat keeps writing into the discarded React tree.
+  //
+  // The cleanup must read `isLoading` / `stop` through a ref: a mount-only
+  // effect closes over the *first* render's values, where `isLoading` is always
+  // false, so the guard never fired and the stream was never aborted.
+  const streamControlRef = useRef({ isLoading, stop });
+  streamControlRef.current = { isLoading, stop };
   useEffect(() => {
     return () => {
-      if (isLoading) stop();
+      const { isLoading: streaming, stop: abort } = streamControlRef.current;
+      if (streaming) abort();
     };
-    // We deliberately want this to run only on unmount, not on isLoading flips.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleDeleteConversation = useCallback(

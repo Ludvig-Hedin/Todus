@@ -21,7 +21,8 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
     authProxy.api.getSession({ headers: request.headers }),
     new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
   ]);
-  if (session?.user?.id) throw redirect('/mail/inbox');
+  // `/mail` resolves openOnLaunch / resumeLastViewedPage; don't hard-code the inbox.
+  if (session?.user?.id) throw redirect('/mail');
   return null;
 }
 
@@ -34,7 +35,7 @@ export default function SignupTodus() {
     try {
       await signIn.social({
         provider: 'google',
-        callbackURL: `${window.location.origin}/mail/inbox`,
+        callbackURL: `${window.location.origin}/mail`,
       });
     } catch (error) {
       console.error('Google sign-in failed:', error);

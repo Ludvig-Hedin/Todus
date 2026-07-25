@@ -144,14 +144,14 @@ export const navigationConfig: Record<string, NavConfig> = {
           },
           {
             id: 'docs',
-            title: 'Docs',
+            title: m['navigation.sidebar.docs'](),
             url: '/mail/docs',
             icon: FileText,
             shortcut: 'g + d',
           },
           {
             id: 'chat',
-            title: 'Chat',
+            title: m['navigation.sidebar.chat'](),
             url: '/mail/chat',
             icon: MessageSquareIcon,
             shortcut: 'cmd + 6',
@@ -182,7 +182,6 @@ export const navigationConfig: Record<string, NavConfig> = {
             shortcut: 'g + s',
           },
           {
-            // TODO(i18n, backlog 0471): Replace the English fallback once locale catalogs add this key.
             title: m['navigation.settings.ai'](),
             url: '/settings/ai',
             icon: Cpu,
@@ -203,7 +202,6 @@ export const navigationConfig: Record<string, NavConfig> = {
             icon: LockIcon,
           },
           {
-            // TODO(i18n, backlog 0471): Replace the English fallback once locale catalogs add this key.
             title: m['navigation.settings.billing'](),
             url: '/settings/billing',
             icon: CreditCard,

@@ -3,15 +3,17 @@ import {
   CalendarIcon,
   CheckCircle2,
   Circle,
+  FileText,
   Mail,
   Loader2,
   Plus,
   Pencil,
+  Users,
 } from 'lucide-react';
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useTRPC } from '@/providers/query-provider';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import type { Outputs } from '@zero/server/trpc';
 import { Link, redirect, useNavigate } from 'react-router';
 import { Button } from '@/components/ui/button';
@@ -19,6 +21,7 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { authProxy } from '@/lib/auth-proxy';
 import { upsertTaskInTaskCaches } from '@/lib/task-cache';
+import { useSearchValue } from '@/hooks/use-search-value';
 import type { Route } from './+types/page';
 import { format, isValid } from 'date-fns';
 import { cn } from '@/lib/utils';
@@ -33,7 +36,11 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
   return {};
 }
 
-type Tab = 'all' | 'emails' | 'tasks';
+/**
+ * Search scope matches the iOS `GlobalSearchView`, which covers tasks, emails,
+ * calendar events and people — plus docs, which web has a surface for.
+ */
+type Tab = 'all' | 'emails' | 'tasks' | 'events' | 'docs' | 'people';
 
 const PRIORITY_CLASS: Record<string, string> = {
   high: 'bg-red-50 text-red-600 dark:bg-red-950/30 dark:text-red-400',
@@ -87,12 +94,16 @@ export default function SearchPage() {
     createTask.mutate({ title, status: 'todo', priority: 'none', dueDate: null, folderId: null });
   };
 
+  // A section is fetched when the "All" tab is active or when it is the active
+  // tab. Declared before the queries so every `enabled` uses the same rule.
+  const wants = (t: Tab) => tab === 'all' || tab === t;
+
   // Tasks search
   const { data: tasksData, isLoading: tasksLoading } = useQuery(
     trpc.tasks.list.queryOptions(
       { search: debouncedQuery || undefined, limit: 20 },
       {
-        enabled: debouncedQuery.length > 0 && tab !== 'emails',
+        enabled: debouncedQuery.length > 0 && wants('tasks'),
         staleTime: 1000 * 60 * 2,
         refetchOnMount: false,
       },
@@ -107,22 +118,104 @@ export default function SearchPage() {
       {
         initialCursor: '',
         getNextPageParam: (lastPage) => lastPage?.nextPageToken ?? null,
-        enabled: debouncedQuery.length > 0 && tab !== 'tasks',
+        enabled: debouncedQuery.length > 0 && wants('emails'),
         staleTime: 30 * 1000,
       },
     ),
   );
   const threads = threadsData?.pages.flatMap((p) => p?.threads ?? []) ?? [];
 
-  const isLoading = (tab !== 'emails' && tasksLoading) || (tab !== 'tasks' && threadsLoading);
+  // Docs — server-side search across title + plaintext mirror.
+  const { data: docsData, isLoading: docsLoading } = useQuery(
+    trpc.docs.search.queryOptions(
+      { query: debouncedQuery },
+      {
+        enabled: debouncedQuery.length > 0 && wants('docs'),
+        staleTime: 1000 * 60 * 2,
+      },
+    ),
+  );
+  const docs = docsData?.docs ?? [];
 
-  const showEmptyState =
-    debouncedQuery.length > 0 && !isLoading && tasks.length === 0 && threads.length === 0;
+  // Events — Google Calendar has no substring search, so mirror iOS: pull a wide
+  // window once (6 months back → 1 year ahead) and filter titles client-side.
+  // Cached for 5 min because the window is identical across every query.
+  const eventWindow = useMemo(() => {
+    const now = new Date();
+    const timeMin = new Date(now);
+    timeMin.setMonth(timeMin.getMonth() - 6);
+    const timeMax = new Date(now);
+    timeMax.setFullYear(timeMax.getFullYear() + 1);
+    return { timeMin: timeMin.toISOString(), timeMax: timeMax.toISOString() };
+  }, []);
+
+  const { data: eventsData, isLoading: eventsLoading } = useQuery(
+    trpc.calendar.events.queryOptions(
+      { timeMin: eventWindow.timeMin, timeMax: eventWindow.timeMax, maxResults: 250 },
+      {
+        enabled: debouncedQuery.length > 0 && wants('events'),
+        staleTime: 1000 * 60 * 5,
+        refetchOnMount: false,
+      },
+    ),
+  );
+  const events = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    if (!q) return [];
+    return (eventsData?.events ?? [])
+      .filter(
+        (e) =>
+          e.title?.toLowerCase().includes(q) || (e.location?.toLowerCase().includes(q) ?? false),
+      )
+      .slice(0, 20);
+  }, [eventsData, debouncedQuery]);
+
+  // People — senders seen in the inbox, filtered client-side like iOS does over
+  // its local thread cache.
+  const { data: sendersData, isLoading: sendersLoading } = useQuery(
+    trpc.mail.listSenders.queryOptions(
+      { folder: 'inbox' },
+      {
+        enabled: debouncedQuery.length > 0 && wants('people'),
+        staleTime: 1000 * 60 * 5,
+        refetchOnMount: false,
+      },
+    ),
+  );
+  const people = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    if (!q) return [];
+    return (sendersData ?? [])
+      .filter((s) => s.email.toLowerCase().includes(q) || (s.name?.toLowerCase().includes(q) ?? false))
+      .slice(0, 10);
+  }, [sendersData, debouncedQuery]);
+
+  const isLoading =
+    (wants('tasks') && tasksLoading) ||
+    (wants('emails') && threadsLoading) ||
+    (wants('docs') && docsLoading) ||
+    (wants('events') && eventsLoading) ||
+    (wants('people') && sendersLoading);
+
   const showPlaceholder = debouncedQuery.length === 0;
 
   const taskCount = tasks.length;
   const emailCount = threads.length;
-  const totalCount = taskCount + emailCount;
+  const docCount = docs.length;
+  const eventCount = events.length;
+  const peopleCount = people.length;
+  const totalCount = taskCount + emailCount + docCount + eventCount + peopleCount;
+
+  const showEmptyState = debouncedQuery.length > 0 && !isLoading && totalCount === 0;
+
+  const tabs: Array<{ value: Tab; label: string; count: number }> = [
+    { value: 'all', label: 'All', count: totalCount },
+    { value: 'emails', label: 'Emails', count: emailCount },
+    { value: 'tasks', label: 'Tasks', count: taskCount },
+    { value: 'events', label: 'Events', count: eventCount },
+    { value: 'docs', label: 'Docs', count: docCount },
+    { value: 'people', label: 'People', count: peopleCount },
+  ];
 
   return (
     <div className="bg-background flex h-screen flex-col overflow-hidden">
@@ -133,7 +226,7 @@ export default function SearchPage() {
           <Search className="text-muted-foreground absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2" />
           <Input
             autoFocus
-            placeholder="Search emails, tasks..."
+            placeholder="Search emails, tasks, events, docs, people…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             className="h-10 pl-9"
@@ -146,15 +239,11 @@ export default function SearchPage() {
         <div className="border-b px-6 py-2">
           <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)}>
             <TabsList className="h-8">
-              <TabsTrigger value="all" className="px-3 text-xs">
-                All {totalCount > 0 && `(${totalCount})`}
-              </TabsTrigger>
-              <TabsTrigger value="emails" className="px-3 text-xs">
-                Emails {emailCount > 0 && `(${emailCount})`}
-              </TabsTrigger>
-              <TabsTrigger value="tasks" className="px-3 text-xs">
-                Tasks {taskCount > 0 && `(${taskCount})`}
-              </TabsTrigger>
+              {tabs.map((t) => (
+                <TabsTrigger key={t.value} value={t.value} className="px-3 text-xs">
+                  {t.label} {t.count > 0 && `(${t.count})`}
+                </TabsTrigger>
+              ))}
             </TabsList>
           </Tabs>
         </div>
@@ -198,7 +287,7 @@ export default function SearchPage() {
             </div>
 
             <p className="text-muted-foreground mt-8 text-center text-[12px]">
-              Or type above to search emails and tasks
+              Or type above to search emails, tasks, events, docs and people
             </p>
           </div>
         ) : isLoading ? (
@@ -213,7 +302,7 @@ export default function SearchPage() {
         ) : (
           <div className="flex flex-col gap-6">
             {/* Emails section */}
-            {tab !== 'tasks' && threads.length > 0 && (
+            {wants('emails') && threads.length > 0 && (
               <section>
                 <p className="text-muted-foreground mb-2 text-xs font-semibold uppercase tracking-wide">
                   Emails
@@ -227,7 +316,7 @@ export default function SearchPage() {
             )}
 
             {/* Tasks section */}
-            {tab !== 'emails' && tasks.length > 0 && (
+            {wants('tasks') && tasks.length > 0 && (
               <section>
                 <p className="text-muted-foreground mb-2 text-xs font-semibold uppercase tracking-wide">
                   Tasks
@@ -235,6 +324,48 @@ export default function SearchPage() {
                 <div className="flex flex-col gap-1">
                   {tasks.map((task) => (
                     <TaskResult key={task.id} task={task} />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Events section */}
+            {wants('events') && events.length > 0 && (
+              <section>
+                <p className="text-muted-foreground mb-2 text-xs font-semibold uppercase tracking-wide">
+                  Events
+                </p>
+                <div className="flex flex-col gap-1">
+                  {events.map((event) => (
+                    <EventResult key={event.id} event={event} />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Docs section */}
+            {wants('docs') && docs.length > 0 && (
+              <section>
+                <p className="text-muted-foreground mb-2 text-xs font-semibold uppercase tracking-wide">
+                  Docs
+                </p>
+                <div className="flex flex-col gap-1">
+                  {docs.map((docItem) => (
+                    <DocResult key={docItem.id} doc={docItem} />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* People section */}
+            {wants('people') && people.length > 0 && (
+              <section>
+                <p className="text-muted-foreground mb-2 text-xs font-semibold uppercase tracking-wide">
+                  People
+                </p>
+                <div className="flex flex-col gap-1">
+                  {people.map((person) => (
+                    <PersonResult key={person.email} person={person} />
                   ))}
                 </div>
               </section>
@@ -334,5 +465,91 @@ function TaskResult({ task }: { task: Task }) {
         </div>
       </div>
     </Link>
+  );
+}
+
+// ─── EventResult ────────────────────────────────────────────────────────────
+
+type CalendarEvent = Outputs['calendar']['events']['events'][number];
+
+function EventResult({ event }: { event: CalendarEvent }) {
+  const start = event.startTime ? new Date(event.startTime) : null;
+  const when = start && isValid(start) ? format(start, event.allDay ? 'MMM d' : "MMM d, h:mm a") : null;
+
+  return (
+    <Link
+      to="/mail/calendar"
+      className="border-border bg-card hover:bg-accent/20 flex items-start gap-3 rounded-xl border p-3.5 transition-colors"
+    >
+      <CalendarIcon className="text-muted-foreground mt-0.5 h-4 w-4 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium">{event.title || '(untitled event)'}</p>
+        {event.location && (
+          <p className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">{event.location}</p>
+        )}
+      </div>
+      {when && <span className="text-muted-foreground shrink-0 text-[11px]">{when}</span>}
+    </Link>
+  );
+}
+
+// ─── DocResult ──────────────────────────────────────────────────────────────
+
+type DocSummary = Outputs['docs']['search']['docs'][number];
+
+function DocResult({ doc }: { doc: DocSummary }) {
+  return (
+    <Link
+      to={`/mail/docs/${doc.id}`}
+      className="border-border bg-card hover:bg-accent/20 flex items-start gap-3 rounded-xl border p-3.5 transition-colors"
+    >
+      <FileText className="text-muted-foreground mt-0.5 h-4 w-4 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium">{doc.title || 'Untitled'}</p>
+        {doc.contentText && (
+          <p className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">
+            {doc.contentText.slice(0, 160)}
+          </p>
+        )}
+      </div>
+    </Link>
+  );
+}
+
+// ─── PersonResult ───────────────────────────────────────────────────────────
+
+type Sender = Outputs['mail']['listSenders'][number];
+
+/**
+ * Opens the inbox filtered to that sender. The thread list reads its query from
+ * the `useSearchValue` Jotai atom, not the URL, so seed the atom before
+ * navigating — a `?q=` link would be silently ignored.
+ */
+function PersonResult({ person }: { person: Sender }) {
+  const navigate = useNavigate();
+  const [, setSearchValue] = useSearchValue();
+
+  const openSenderInInbox = () => {
+    setSearchValue({ value: `from:${person.email}`, highlight: '', folder: '' });
+    navigate('/mail/inbox');
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={openSenderInInbox}
+      className="border-border bg-card hover:bg-accent/20 focus-visible:ring-ring flex w-full items-start gap-3 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1"
+    >
+      <Users className="text-muted-foreground mt-0.5 h-4 w-4 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium">{person.name || person.email}</p>
+        {person.name && (
+          <p className="text-muted-foreground mt-0.5 truncate text-xs">{person.email}</p>
+        )}
+      </div>
+      <span className="text-muted-foreground shrink-0 text-[11px]">
+        {person.threadCount} {person.threadCount === 1 ? 'thread' : 'threads'}
+      </span>
+    </button>
   );
 }

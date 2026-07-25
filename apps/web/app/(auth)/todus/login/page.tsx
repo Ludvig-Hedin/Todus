@@ -31,7 +31,8 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
     authProxy.api.getSession({ headers: request.headers }),
     new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
   ]);
-  if (session?.user?.id) throw redirect('/mail/inbox');
+  // `/mail` resolves openOnLaunch / resumeLastViewedPage; don't hard-code the inbox.
+  if (session?.user?.id) throw redirect('/mail');
   return null;
 }
 
@@ -80,7 +81,7 @@ export default function LoginTodus() {
     try {
       await signIn.social({
         provider,
-        callbackURL: `${window.location.origin}/mail/inbox`,
+        callbackURL: `${window.location.origin}/mail`,
       });
     } catch (error) {
       console.error(`${provider} sign-in failed:`, error);
@@ -130,11 +131,12 @@ export default function LoginTodus() {
     setOtpVerifying(true);
     try {
       // Calls POST /api/auth/sign-in/email-otp. On success the session cookie
-      // is set; navigate to the inbox the same way OAuth flows land.
+      // is set; navigate to `/mail` the same way OAuth flows land — it
+      // resolves the user's openOnLaunch / resume preference.
       const { error } = await signIn.emailOtp({ email: otpEmail.trim().toLowerCase(), otp: code });
       if (error) throw new Error(error.message ?? 'Verification failed');
       toast.success('Signed in');
-      void navigate('/mail/inbox', { replace: true });
+      void navigate('/mail', { replace: true });
     } catch (error) {
       console.error('Failed to verify email OTP:', error);
       toast.error(error instanceof Error ? error.message : 'Code was rejected. Try again.');
