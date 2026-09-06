@@ -44,11 +44,8 @@ struct MacEmailComposeView: View {
     @State private var hasUserClearedCc = false
     /// Same intent as `hasUserClearedCc`, but for the Bcc field.
     @State private var hasUserClearedBcc = false
-    /// Stable per-compose-session idempotency key. Reused as the `draftId` on
-    /// every attachment-bearing send so a crash-then-relaunch can't double-post
-    /// the same message — the backend dedupes by draftId. Generated once per
-    /// view instance via `UUID().uuidString` so each new compose gets a fresh
-    /// key, and a single compose session always uses the same one.
+    /// Reused as clientSendId for attachment retries within this compose session.
+    /// The backend checks completed sends with this key. It resets on relaunch.
     @State private var composeIdempotencyKey: String = UUID().uuidString
     /// Set to true when `restoreAutosavedDraft()` actually restored non-empty
     /// content. Drives the dismissible "Restored from your last draft" banner
@@ -992,23 +989,16 @@ struct MacEmailComposeView: View {
             )
         }
         do {
-            // Pass a stable per-compose-session `draftId` so the backend
-            // (`mail.send`) and the offline retry path can correlate the
-            // outbound message. Backend currently does NOT dedupe by
-            // `draftId` — it generates a fresh `messageId` per request — so
-            // this is informational, not a true idempotency guard.
-            // Double-send risk in practice is constrained to the
-            // `MacDraftService.flushPending` retry path, which is already
-            // gated by a 5-minute "orphan" window in flushPending. Direct
-            // compose-initiated sends (this path) don't create a
-            // `DraftRecord` to retry, so there's no retry-driven duplicate.
+            // This compose has no remote draft. Keep its retry key separate
+            // from the provider draft ID used by the backend.
             try await services.draftService.send(
-                draftId: composeIdempotencyKey,
+                draftId: nil,
                 payload: payload,
                 threadId: draft.replyToThreadId,
                 connectionId: draft.fromConnectionId,
                 fromEmail: draft.fromEmail,
-                attachments: attachmentPayloads
+                attachments: attachmentPayloads,
+                clientSendId: composeIdempotencyKey
             )
             return true
         } catch {

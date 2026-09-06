@@ -105,6 +105,7 @@ final class MacDraftService {
         /// Optional inline attachments. Older backends that don't understand this field
         /// simply ignore it, so adding the field never breaks the existing wire format.
         let attachments: [AttachmentPayload]?
+        let clientSendId: String?
     }
 
     func send(
@@ -113,7 +114,8 @@ final class MacDraftService {
         threadId: String? = nil,
         connectionId: String? = nil,
         fromEmail: String? = nil,
-        attachments: [AttachmentPayload]? = nil
+        attachments: [AttachmentPayload]? = nil,
+        clientSendId: String? = nil
     ) async throws {
         // Collapse empty attachment lists to nil so we don't emit `"attachments": []`
         // to a backend that doesn't care — keeps the wire payload minimal.
@@ -129,7 +131,8 @@ final class MacDraftService {
             threadId: threadId,
             connectionId: connectionId,
             fromEmail: (trimmedFromEmail?.isEmpty ?? true) ? nil : trimmedFromEmail,
-            attachments: normalizedAttachments
+            attachments: normalizedAttachments,
+            clientSendId: clientSendId
         )
         let result: SendResult = try await api.trpcMutation("mail.send", input: input)
         // Inspect `success`: a 200 with `{ success: false }` is a real failure

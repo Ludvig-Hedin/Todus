@@ -190,6 +190,7 @@ actor CalendarService {
         title: String,
         startDate: Date,
         endDate: Date? = nil,
+        isAllDay: Bool = false,
         location: String? = nil,
         notes: String? = nil,
         folderID: UUID? = nil,
@@ -197,6 +198,7 @@ actor CalendarService {
     ) throws {
         let event = EKEvent(eventStore: eventStore)
         event.title = title
+        event.isAllDay = isAllDay
         event.startDate = startDate
         event.endDate = endDate ?? startDate.addingTimeInterval(3600)
         // Empty strings are skipped so a blank field doesn't write an empty location/notes.
@@ -230,6 +232,7 @@ actor CalendarService {
         title: String? = nil,
         startDate: Date? = nil,
         endDate: Date? = nil,
+        isAllDay: Bool? = nil,
         location: String? = nil,
         notes: String? = nil,
         calendarIdentifier: String? = nil
@@ -242,6 +245,7 @@ actor CalendarService {
             )
         }
         if let title { event.title = title }
+        if let isAllDay { event.isAllDay = isAllDay }
         if let startDate { event.startDate = startDate }
         if let endDate { event.endDate = endDate }
         if let location { event.location = location }
@@ -342,7 +346,8 @@ private extension EKEvent {
             folderID: folderID,
             location: location,
             notes: notes,
-            calendarIdentifier: calendar?.calendarIdentifier
+            calendarIdentifier: calendar?.calendarIdentifier,
+            isWritable: calendar?.allowsContentModifications ?? false
         )
     }
 }

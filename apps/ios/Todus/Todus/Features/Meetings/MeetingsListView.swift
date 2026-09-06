@@ -31,6 +31,17 @@ struct MeetingsListView: View {
             }
             .pageHeaderScrim(color: AppTheme.backgroundTop, scrimHeight: headerHeight + scrimTail)
         }
+        .searchable(text: $searchText, prompt: "Search meetings")
+        .onChange(of: searchText) { _, newValue in
+            searchDebounceTask?.cancel()
+            searchDebounceTask = Task {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
+                await services.meetingsService.loadMeetings(
+                    search: newValue.isEmpty ? nil : newValue
+                )
+            }
+        }
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)
         .navigationDestination(for: String.self) { meetingId in
@@ -73,7 +84,17 @@ struct MeetingsListView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if services.meetingsService.meetings.isEmpty {
-            emptyState
+            if searchText.isEmpty {
+                emptyState
+            } else {
+                ContentUnavailableView {
+                    Label("No matching meetings", systemImage: "magnifyingglass")
+                } description: {
+                    Text("Try another search or clear it to see all meetings.")
+                } actions: {
+                    Button("Clear search") { searchText = "" }
+                }
+            }
         } else {
             List {
                 // Inline error banner — shown even when meetings are already loaded so
@@ -141,17 +162,6 @@ struct MeetingsListView: View {
             // Pull-to-refresh syncs from Google Calendar — replaces the old toolbar button
             .refreshable {
                 await services.meetingsService.syncFromCalendar()
-            }
-            .searchable(text: $searchText, prompt: "Search meetings")
-            .onChange(of: searchText) { _, newValue in
-                searchDebounceTask?.cancel()
-                searchDebounceTask = Task {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                    guard !Task.isCancelled else { return }
-                    await services.meetingsService.loadMeetings(
-                        search: newValue.isEmpty ? nil : newValue
-                    )
-                }
             }
         }
     }

@@ -64,7 +64,11 @@ struct MacEventEditSheet: View {
     }
 
     private var endIsBeforeStart: Bool {
-        !isAllDay && endDate <= startDate
+        if isAllDay {
+            let calendar = Calendar.current
+            return calendar.startOfDay(for: endDate) < calendar.startOfDay(for: startDate)
+        }
+        return endDate <= startDate
     }
 
     private var canSave: Bool {
@@ -170,16 +174,20 @@ struct MacEventEditSheet: View {
     @ViewBuilder
     private var allDayAndDates: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: $isAllDay.animation(MacTheme.Motion.fast)) {
+            // Normalize only user toggles so loading an event keeps its full date range.
+            Toggle(isOn: Binding(
+                get: { isAllDay },
+                set: { newValue in
+                    isAllDay = newValue
+                    applyAllDayBaseline(isAllDay: newValue)
+                }
+            ).animation(MacTheme.Motion.fast)) {
                 Text("All-day")
                     .font(.system(size: 13))
             }
             .toggleStyle(.switch)
             .controlSize(.small)
             .tint(MacTheme.switchTint)
-            .onChange(of: isAllDay) { _, nowAllDay in
-                applyAllDayBaseline(isAllDay: nowAllDay)
-            }
 
             VStack(alignment: .leading, spacing: 6) {
                 fieldLabel("Starts")
@@ -214,7 +222,12 @@ struct MacEventEditSheet: View {
                 .datePickerStyle(.compact)
 
                 if endIsBeforeStart {
-                    Label("End time must be after the start time.", systemImage: "exclamationmark.triangle.fill")
+                    Label(
+                        isAllDay
+                            ? "End date must be on or after the start date."
+                            : "End time must be after the start time.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.orange)
                 }
@@ -476,9 +489,8 @@ struct MacEventEditSheet: View {
         isSaving = true
         defer { isSaving = false }
 
-        // EventKit treats all-day end-date inclusively at midnight of the next
-        // day. Bump it by 24h on save so a single-day all-day event spans the
-        // whole displayed day.
+        // EventKit uses an exclusive end date. Add a calendar day to the
+        // inclusive date shown in the form, including across clock changes.
         let resolvedEnd: Date = {
             guard isAllDay else { return endDate }
             return Calendar.current.date(byAdding: .day, value: 1, to: endDate) ?? endDate
@@ -493,6 +505,7 @@ struct MacEventEditSheet: View {
                     title: trimmedTitle,
                     startDate: startDate,
                     endDate: resolvedEnd,
+                    isAllDay: isAllDay,
                     location: location.isEmpty ? nil : location,
                     notes: notes.isEmpty ? nil : notes,
                     folderID: selectedFolderID,
@@ -505,6 +518,7 @@ struct MacEventEditSheet: View {
                     title: trimmedTitle,
                     startDate: startDate,
                     endDate: resolvedEnd,
+                    isAllDay: isAllDay,
                     // Pass the raw (possibly-empty) strings so clearing a field on edit
                     // actually clears it on the EKEvent — `updateEvent` only skips nil params.
                     location: location,

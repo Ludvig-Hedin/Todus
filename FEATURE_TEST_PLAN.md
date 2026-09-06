@@ -559,6 +559,7 @@ Open [apps/ios/Todus/Todus.xcodeproj](apps/ios/Todus/Todus.xcodeproj). Run XCTes
 | Swipe action: delete | swipe left | Thread trashed |
 | Reply | tap reply | [EmailComposeView](apps/ios/Todus/Todus/Features/Email/EmailComposeView.swift) opens prefilled |
 | New compose | tap compose | Empty composer |
+| AI draft send rejection | Return HTTP 200 with success false from mail.send | Send error appears and the draft remains available |
 | AI draft | tap "AI" in composer | [EmailAIDraftSheet](apps/ios/Todus/Todus/Features/Email/EmailAIDraftSheet.swift) opens; draft generates |
 | Connect Gmail | settings → connect | [EmailConnectView](apps/ios/Todus/Todus/Features/Email/EmailConnectView.swift) flow |
 | Folder switch | tap folder | List updates |
@@ -607,18 +608,23 @@ Open [apps/ios/Todus/Todus.xcodeproj](apps/ios/Todus/Todus.xcodeproj). Run XCTes
 
 ### 3.8 Docs
 
+Native regression scenarios added on 2026-09-06 are pending device execution.
+
 | Feature | Steps | Expected |
 | --- | --- | --- |
 | List | open Docs | [DocsListView](apps/ios/Todus/Todus/Features/Docs/DocsListView.swift) renders |
 | Open doc | tap doc | [DocsWebView](apps/ios/Todus/Todus/Features/Docs/DocsWebView.swift) loads Tiptap |
 | Edit | type | Auto-saves via `DocsService` |
 | Create | tap + | New doc opens |
+| Revert title during save | Save A, type B, delay its response, revert to A and leave | Final stored title is A |
+| Workspace creation retry (iOS and macOS) | Fail the first workspace creation request, restore network, create again | A workspace and doc can be created without restarting |
 
 ### 3.9 Meetings
 
 | Feature | Steps | Expected |
 | --- | --- | --- |
 | List | open Meetings | [MeetingsListView](apps/ios/Todus/Todus/Features/Meetings/MeetingsListView.swift) |
+| Empty search | Search for a missing title, then clear | Search stays available; clearing restores meetings |
 | Detail | tap row | [MeetingDetailView](apps/ios/Todus/Todus/Features/Meetings/MeetingDetailView.swift) shows transcript + AI summary |
 
 ### 3.10 Voice
@@ -727,6 +733,8 @@ Open the macOS project. Run XCTest via `⌘U`. Run app via `bun macos`.
 | Inbox | sidebar → Email → Inbox | [MacEmailInboxView](apps/macos/TodusMac/Views/Email/MacEmailInboxView.swift) renders |
 | Thread | click row | [MacEmailThreadView](apps/macos/TodusMac/Views/Email/MacEmailThreadView.swift) renders |
 | Compose | toolbar | [MacEmailComposeView](apps/macos/TodusMac/Views/Email/MacEmailComposeView.swift) opens |
+| Attachment send | Attach a file and send | Request omits draftId and includes clientSendId; provider receives the attachment |
+| Attachment retry | Lose the response after the completed-send marker is stored; retry in the same compose | Same clientSendId is reused and backend acknowledges the completed send |
 | Markdown body editor | type in compose | [MacMarkdownBodyEditor](apps/macos/TodusMac/Views/Email/MacMarkdownBodyEditor.swift) handles formatting |
 | Folder change | sidebar | List updates |
 
@@ -748,6 +756,11 @@ Open the macOS project. Run XCTest via `⌘U`. Run app via `bun macos`.
 | Calendar | sidebar | [MacCalendarView](apps/macos/TodusMac/Views/Calendar/MacCalendarView.swift) renders |
 | Time grid | view mode | [CalendarTimeGridView](apps/macos/TodusMac/Views/Calendar/CalendarTimeGridView.swift) renders |
 | Event edit | double-click event | [MacEventEditSheet](apps/macos/TodusMac/Views/Calendar/MacEventEditSheet.swift) opens |
+| Preserve event ownership | Change only the title in a nondefault Apple calendar with a folder | Calendar and folder remain unchanged |
+| All-day state | Create all-day; convert timed to all-day and back | Saved EventKit flag matches the switch |
+| Multi-day all-day edit | Open a three-day event; edit its title and save | All three days remain selected and stored |
+| All-day range | Select an end date before start, then the same date | Earlier date blocks Save; same date saves one day |
+| Read-only event | Open an event from a subscribed calendar | Read-only details appear without Edit or Delete |
 | Source picker | toolbar | [MacCalendarSourcePicker](apps/macos/TodusMac/Views/Calendar/MacCalendarSourcePicker.swift) opens |
 | Trackpad nav | two-finger swipe | [CalendarTrackpadNavigation](apps/macos/TodusMac/Views/Calendar/CalendarTrackpadNavigation.swift) advances date |
 

@@ -48,6 +48,11 @@ final class DraftService {
 
     private struct EmptyResult: Decodable {}
 
+    private struct SendResult: Decodable {
+        let success: Bool?
+        let error: String?
+    }
+
     /// Calls drafts.update. Mirrors the createDraftData shape used on the server.
     func update(draftId: String, payload: DraftPayload) async throws {
         let input = UpdateInput(
@@ -87,7 +92,15 @@ final class DraftService {
             draftId: draftId,
             clientSendId: clientSendId
         )
-        let _: EmptyResult = try await api.trpcMutation("mail.send", input: input)
+        let result: SendResult = try await api.trpcMutation("mail.send", input: input)
+        // Scheduling failures can arrive in a successful HTTP response.
+        if result.success == false {
+            throw NSError(
+                domain: "DraftService",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: result.error ?? "Failed to send email."]
+            )
+        }
     }
 
     /// Saves the draft locally and attempts to send. If send fails (offline or error),

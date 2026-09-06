@@ -70,6 +70,7 @@ final class DocsService {
                 }
                 if list.isEmpty && !alreadyHasPersonal {
                     didAttemptCreatePersonal = true
+                    defer { didAttemptCreatePersonal = !list.isEmpty }
                     do {
                         let created: DocWorkspaceMutationResponse = try await client.trpcMutation(
                             "docs.workspaces.create",

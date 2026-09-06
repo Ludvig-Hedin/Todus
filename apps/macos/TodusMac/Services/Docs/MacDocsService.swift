@@ -46,6 +46,7 @@ final class MacDocsService {
 
             if list.isEmpty, !didAttemptCreatePersonal {
                 didAttemptCreatePersonal = true
+                defer { didAttemptCreatePersonal = !list.isEmpty }
                 let created: DocWorkspaceMutationResponse = try await client.trpcMutation(
                     "docs.workspaces.create",
                     input: DocWorkspaceCreateInput(name: "Personal", emoji: nil)
@@ -79,9 +80,7 @@ final class MacDocsService {
             throw URLError(.userAuthenticationRequired)
         }
         if workspaces.isEmpty {
-            // Keep `didAttemptCreatePersonal` sticky for the session — refresh() guards
-            // against double-creating a Personal workspace via the same flag. Resetting
-            // it here would race the refresh and yield duplicate workspaces.
+            // Let refresh() manage the creation flag so concurrent requests share it.
             await refresh()
         }
         guard let w = workspaces.first else {

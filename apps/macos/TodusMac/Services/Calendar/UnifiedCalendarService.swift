@@ -16,6 +16,8 @@ struct UnifiedCalendarEvent: Identifiable, Sendable, Equatable {
     let providerEventId: String
     let googleCalendarId: String?
     let googleConnectionId: String?
+    let folderID: UUID?
+    let calendarIdentifier: String?
     /// Event location, carried through so the edit sheet can prefill it for Apple
     /// events opened from the calendar grid. Google events leave this nil.
     let location: String?
@@ -40,9 +42,10 @@ extension UnifiedCalendarEvent {
             calendarColorGreen: colorGreen,
             calendarColorBlue: colorBlue,
             calendarName: calendarName,
-            folderID: nil,
+            folderID: folderID,
             location: location,
             notes: notes,
+            calendarIdentifier: calendarIdentifier,
             isWritable: isWritable
         )
     }
@@ -119,10 +122,12 @@ final class UnifiedCalendarService {
                 colorRed: ev.calendarColorRed,
                 colorGreen: ev.calendarColorGreen,
                 colorBlue: ev.calendarColorBlue,
-                isWritable: true,
+                isWritable: ev.isWritable,
                 providerEventId: ev.id,
                 googleCalendarId: nil,
                 googleConnectionId: nil,
+                folderID: ev.folderID,
+                calendarIdentifier: ev.calendarIdentifier,
                 location: ev.location,
                 notes: ev.notes
             )
@@ -189,6 +194,8 @@ final class UnifiedCalendarService {
                 providerEventId: ev.id,
                 googleCalendarId: ev.calendarId,
                 googleConnectionId: ev.connectionId,
+                folderID: nil,
+                calendarIdentifier: nil,
                 // Google events are read-only here; location/notes aren't surfaced for edit.
                 location: nil,
                 notes: nil

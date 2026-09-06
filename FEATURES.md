@@ -735,9 +735,14 @@ Default tab order: **Home, Tasks, Email, Calendar** (Tab.role = .search reserved
 
 [Features/Docs/](apps/ios/Todus/Todus/Features/Docs/) — [DocsListView.swift](apps/ios/Todus/Todus/Features/Docs/DocsListView.swift) (list), [DocEditorView.swift](apps/ios/Todus/Todus/Features/Docs/DocEditorView.swift) (native shell), [DocsWebView.swift](apps/ios/Todus/Todus/Features/Docs/DocsWebView.swift) (Tiptap web wrapper).
 
+Doc title revisions save in order, including a revert while a previous save is pending.
+Both native apps allow another workspace creation attempt after a failed first attempt.
+
 ### 3.7 Meetings
 
 [Features/Meetings/](apps/ios/Todus/Todus/Features/Meetings/) — [MeetingsListView.swift](apps/ios/Todus/Todus/Features/Meetings/MeetingsListView.swift), [MeetingDetailView.swift](apps/ios/Todus/Todus/Features/Meetings/MeetingDetailView.swift) (transcript + AI summary).
+
+Meeting search remains available when results are empty, with a clear-search action.
 
 ### 3.8 Folders / Labels
 
@@ -815,7 +820,7 @@ Default tab order: **Home, Tasks, Email, Calendar** (Tab.role = .search reserved
 | GoogleCalendarService | [Services/Calendar/GoogleCalendarService.swift](apps/ios/Todus/Todus/Services/Calendar/GoogleCalendarService.swift) | Google Calendar |
 | UnifiedCalendarService | [Services/Calendar/UnifiedCalendarService.swift](apps/ios/Todus/Todus/Services/Calendar/UnifiedCalendarService.swift) | Apple + Google merge |
 | DocsService | [Services/Docs/DocsService.swift](apps/ios/Todus/Todus/Services/Docs/DocsService.swift) | Documents CRUD |
-| DraftService | [Services/Drafts/DraftService.swift](apps/ios/Todus/Todus/Services/Drafts/DraftService.swift) | Compose drafts |
+| DraftService | [Services/Drafts/DraftService.swift](apps/ios/Todus/Todus/Services/Drafts/DraftService.swift) | Compose drafts; server send failures retain the draft and surface an error |
 | EmailService | [Services/Email/EmailService.swift](apps/ios/Todus/Todus/Services/Email/EmailService.swift) | Gmail wrapper |
 | AssistantPersistedCache | [Services/Email/AssistantPersistedCache.swift](apps/ios/Todus/Todus/Services/Email/AssistantPersistedCache.swift) | Email AI analysis cache |
 | MeetingsService | [Services/Meetings/MeetingsService.swift](apps/ios/Todus/Todus/Services/Meetings/MeetingsService.swift) | Meetings + transcripts |
@@ -904,6 +909,9 @@ Sidebar items: **Home, Tasks, Email (expandable → Inbox / Drafts / Sent / Arch
 
 [Views/Calendar/](apps/macos/TodusMac/Views/Calendar/)
 
+Apple event edits retain their calendar and folder. All-day saves preserve the selected
+dates and event type. Read-only calendars open details without edit or delete actions.
+
 | View | Purpose |
 | --- | --- |
 | [MacCalendarView.swift](apps/macos/TodusMac/Views/Calendar/MacCalendarView.swift) | Calendar root |
@@ -967,7 +975,7 @@ Sidebar items: **Home, Tasks, Email (expandable → Inbox / Drafts / Sent / Arch
 | OllamaConnector | [Services/AI/Local/OllamaConnector.swift](apps/macos/TodusMac/Services/AI/Local/OllamaConnector.swift) | Ollama connection probe |
 | OllamaInferenceService | [Services/AI/Local/OllamaInferenceService.swift](apps/macos/TodusMac/Services/AI/Local/OllamaInferenceService.swift) | Ollama inference |
 | MacDocsService | [Services/Docs/MacDocsService.swift](apps/macos/TodusMac/Services/Docs/MacDocsService.swift) | macOS docs CRUD |
-| MacDraftService | [Services/Drafts/MacDraftService.swift](apps/macos/TodusMac/Services/Drafts/MacDraftService.swift) | macOS drafts |
+| MacDraftService | [Services/Drafts/MacDraftService.swift](apps/macos/TodusMac/Services/Drafts/MacDraftService.swift) | macOS drafts; attachment compose sends use a separate client retry key, with no remote draft ID |
 | MacSignatureStore | [Services/Email/MacSignatureStore.swift](apps/macos/TodusMac/Services/Email/MacSignatureStore.swift) | Signatures |
 | MacNotificationService | [Services/MacNotificationService.swift](apps/macos/TodusMac/Services/MacNotificationService.swift) | macOS notifications |
 | MacSubscriptionService | [Services/Subscription/MacSubscriptionService.swift](apps/macos/TodusMac/Services/Subscription/MacSubscriptionService.swift) | StoreKit + Autumn macOS |

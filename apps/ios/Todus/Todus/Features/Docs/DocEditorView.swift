@@ -242,9 +242,8 @@ struct DocEditorView: View {
     private func saveTitleNow() async {
         let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = trimmed.isEmpty ? "Untitled" : trimmed
-        // Skip when nothing changed vs last persisted value — and clear any
-        // stale .failed badge so Retry doesn't no-op after the user reverts.
-        if finalTitle == lastSavedTitle {
+        // A pending revision must finish before a reverted title can be skipped.
+        if finalTitle == lastSavedTitle, saveOperation == nil {
             if case .failed = saveState { saveState = .saved }
             return
         }
@@ -298,7 +297,8 @@ struct DocEditorView: View {
         saveTask?.cancel()
         autofocusTask?.cancel()
         let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed == lastSavedTitle { return }
+        let finalTitle = trimmed.isEmpty ? "Untitled" : trimmed
+        if finalTitle == lastSavedTitle, saveOperation == nil { return }
         Task { @MainActor in
             await saveTitleNow()
         }
