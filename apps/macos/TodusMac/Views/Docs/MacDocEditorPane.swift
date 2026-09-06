@@ -16,13 +16,30 @@ struct MacDocEditorPane: View {
     let docId: String
     var onBack: () -> Void
 
+    private struct SaveSnapshot: Equatable {
+        let title: String
+        let json: DocJSONValue?
+        let text: String
+
+        init(title: String, json: DocJSONValue?, text: String) {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.title = trimmed.isEmpty ? "Untitled" : trimmed
+            self.json = json
+            self.text = text.isEmpty ? " " : text
+        }
+    }
+
     @State private var doc: DocRecordDTO?
+    @State private var lastSavedSnapshot: SaveSnapshot?
+    @State private var loadError: String?
     @State private var titleDraft: String = ""
     @State private var lastSavedJSON: DocJSONValue?
     @State private var lastText: String = ""
     @State private var wk: WKWebView?
     @State private var saveTask: Task<Void, Never>?
     @State private var titleSaveTask: Task<Void, Never>?
+    @State private var saveOperation: Task<Void, Never>?
+    @State private var saveGeneration: UInt64 = 0
     @State private var isSaving = false
     @State private var saveState: SaveState = .idle
     @State private var showInspector = false
@@ -47,6 +64,14 @@ struct MacDocEditorPane: View {
                     onWebViewReady: { wk = $0 }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let loadError {
+                ContentUnavailableView {
+                    Label("Could not open document", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("Retry") { Task { await load() } }
+                }
             } else {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -98,46 +123,13 @@ struct MacDocEditorPane: View {
         }
     }
 
-    /// Cancel any in-flight debounced save and fire a final detached save of the
-    /// current in-memory state. Detached so it survives the View being torn down.
-    /// Skips when the doc was just deleted — avoids issuing an update for a
-    /// row that no longer exists in `allDocs`.
+    /// Queue the final title and body after earlier writes before leaving the editor.
     private func flushPendingSave(forDocId id: String) {
         saveTask?.cancel()
         titleSaveTask?.cancel()
         guard let snapshotDoc = doc, snapshotDoc.id == id else { return }
-        // If the doc was removed from the service cache (delete just landed),
-        // skip the flush — server would 404, error swallowed, request wasted.
-        if services.docsService.allDocs.first(where: { $0.id == id }) == nil { return }
-        let json = lastSavedJSON
-        let text = lastText
-        let titleSnapshotRaw = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let titleSnapshot = titleSnapshotRaw.isEmpty ? "Untitled" : titleDraft
-        let titleChanged = titleSnapshot != snapshotDoc.title
-        // Fire-and-forget: do not capture `self` state for the result; tolerate failure.
-        let docsService = services.docsService
-        Task { @MainActor in
-            do {
-                _ = try await docsService.updateDoc(
-                    DocUpdateInput(
-                        id: id,
-                        title: titleChanged ? titleSnapshot : nil,
-                        content: json,
-                        contentText: (text.isEmpty ? " " : text),
-                        emoji: nil,
-                        order: nil,
-                        parentId: nil,
-                        workspaceId: nil,
-                        isStarred: nil,
-                        linkedThreadId: nil,
-                        linkedEventId: nil,
-                        linkedTaskId: nil
-                    )
-                )
-            } catch {
-                AppLogger.shared.log("[DocEditor] flush save: \(error)")
-            }
-        }
+        guard services.docsService.allDocs.contains(where: { $0.id == id }) else { return }
+        enqueueSave(id: id, title: titleDraft, json: lastSavedJSON, text: lastText)
     }
 
     @ViewBuilder
@@ -153,6 +145,7 @@ struct MacDocEditorPane: View {
                     .font(.system(size: 11))
                     .foregroundStyle(MacTheme.mutedText)
                 TextField("Title", text: $titleDraft)
+                    .disabled(doc == nil)
                     .textFieldStyle(.plain)
                     .font(.system(size: 18, weight: .semibold))
                     .focused($titleFocused)
@@ -339,14 +332,6 @@ struct MacDocEditorPane: View {
         lastText.count
     }
 
-    /// Sets `.saved` and leaves it visible — Google Docs / Apple Notes both
-    /// keep the trust signal persistent until the next edit clears it via
-    /// `.saving`. Auto-revert to `.idle` after 2s was a confidence regression.
-    @MainActor
-    private func markSaved() {
-        saveState = .saved
-    }
-
     @ViewBuilder
     private var docFormatStrip: some View {
         HStack(spacing: MacTheme.spacing6) {
@@ -388,8 +373,11 @@ struct MacDocEditorPane: View {
     }
 
     private func load() async {
+        loadError = nil
         if let d = await services.docsService.getDoc(id: docId) {
+            guard !Task.isCancelled else { return }
             doc = d
+            lastSavedSnapshot = SaveSnapshot(title: d.title, json: d.content, text: d.contentText ?? "")
             titleDraft = d.title
             lastSavedJSON = d.content
             // Seed `lastText` from the loaded doc. It's otherwise only assigned in
@@ -406,34 +394,17 @@ struct MacDocEditorPane: View {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 titleFocused = true
             }
+        } else if !Task.isCancelled {
+            loadError = services.docsService.lastError ?? "The document could not be loaded. Try again."
         }
     }
 
     private func saveTitle() async {
         guard let d = doc else { return }
-        // Normalize empty/whitespace-only titles to "Untitled" so the title
-        // never silently disappears from the list (web + iOS do the same).
-        let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalTitle = trimmed.isEmpty ? "Untitled" : titleDraft
-        if finalTitle == d.title {
-            // Clear stale .failed badge so Retry doesn't no-op after revert.
-            if case .failed = saveState { saveState = .saved }
-            return
-        }
-        saveState = .saving
-        isSaving = true
-        defer { isSaving = false }
-        do {
-            let u = try await services.docsService.updateDoc(DocUpdateInput(id: d.id, title: finalTitle))
-            doc = u
-            markSaved()
-        } catch is CancellationError {
-            return
-        } catch {
-            if (error as? URLError)?.code == .cancelled { return }
-            AppLogger.shared.log("[DocEditor] title save: \(error)")
-            saveState = .failed(error.localizedDescription)
-        }
+        let operation = enqueueSave(
+            id: d.id, title: titleDraft, json: lastSavedJSON, text: lastText
+        )
+        await operation.value
     }
 
     @MainActor
@@ -443,34 +414,69 @@ struct MacDocEditorPane: View {
             if !immediate {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
-            guard !Task.isCancelled else { return }
-            guard let d = doc else { return }
-            isSaving = true
-            saveState = .saving
-            defer { isSaving = false }
+            guard !Task.isCancelled, let d = doc else { return }
+            let operation = enqueueSave(id: d.id, title: titleDraft, json: json, text: text)
+            await operation.value
+        }
+    }
+
+    /// Serialize complete snapshots so retries and close include both title and body.
+    /// Cancelling a debounce never cancels a write already queued for the server.
+    @MainActor
+    @discardableResult
+    private func enqueueSave(
+        id: String, title: String, json: DocJSONValue?, text: String
+    ) -> Task<Void, Never> {
+        let snapshot = SaveSnapshot(title: title, json: json, text: text)
+        if snapshot == lastSavedSnapshot, saveOperation == nil {
+            // A failed later revision still needs this snapshot to replace it.
+            if case .failed = saveState {
+                // Continue through the shared retry queue.
+            } else {
+                return Task { @MainActor in }
+            }
+        }
+        let input = DocUpdateInput(
+            id: id,
+            title: snapshot.title,
+            content: snapshot.json,
+            contentText: snapshot.text,
+            emoji: nil,
+            order: nil,
+            parentId: nil,
+            workspaceId: nil,
+            isStarred: nil,
+            linkedThreadId: nil,
+            linkedEventId: nil,
+            linkedTaskId: nil
+        )
+        saveGeneration &+= 1
+        let generation = saveGeneration
+        saveState = .saving
+        isSaving = true
+        // Register synchronously; the service owns ordering across editor instances.
+        let pendingUpdate = services.docsService.enqueueUpdateDoc(input)
+        let operation = Task { @MainActor in
+            defer {
+                if generation == saveGeneration {
+                    saveOperation = nil
+                    isSaving = false
+                }
+            }
             do {
-                _ = try await services.docsService.updateDoc(
-                    DocUpdateInput(
-                        id: d.id,
-                        title: nil,
-                        content: json,
-                        contentText: text.isEmpty ? " " : text,
-                        emoji: nil,
-                        order: nil,
-                        parentId: nil,
-                        workspaceId: nil,
-                        isStarred: nil,
-                        linkedThreadId: nil,
-                        linkedEventId: nil,
-                        linkedTaskId: nil
-                    )
-                )
-                markSaved()
+                let updated = try await pendingUpdate.value
+                guard generation == saveGeneration, doc?.id == id else { return }
+                doc = updated
+                lastSavedSnapshot = snapshot
+                saveState = .saved
             } catch {
-                AppLogger.shared.log("[DocEditor] autosave: \(error)")
+                AppLogger.shared.log("[DocEditor] save: \(error)")
+                guard generation == saveGeneration, doc?.id == id else { return }
                 saveState = .failed(error.localizedDescription)
             }
         }
+        saveOperation = operation
+        return operation
     }
 
     private func toggleStar() async {

@@ -73,6 +73,9 @@ struct EmailMessage: Decodable, Identifiable {
     let plainText: String?  // Plain text fallback (from title/snippet)
     let date: Date
     let attachments: [EmailAttachment]?
+    let replyTo: String?
+    let messageId: String?
+    let references: String?
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -112,6 +115,27 @@ struct EmailMessage: Decodable, Identifiable {
         }
         // Attachments
         self.attachments = try container.decodeIfPresent([EmailAttachment].self, forKey: .attachments)
+        self.replyTo = try? container.decodeIfPresent(String.self, forKey: .replyTo)
+        self.messageId = try? container.decodeIfPresent(String.self, forKey: .messageId)
+        self.references = try? container.decodeIfPresent(String.self, forKey: .references)
+    }
+
+    /// Extracts mailbox addresses from Reply-To, including named and multiple mailboxes.
+    var replyRecipients: [String] {
+        guard let replyTo,
+              let regex = try? NSRegularExpression(
+                pattern: #"<\s*([^<>\s]+@[^<>\s]+)\s*>|([A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+)"#,
+                options: .caseInsensitive
+              ) else { return [from.email] }
+        var seen = Set<String>()
+        let addresses = regex.matches(in: replyTo, range: NSRange(replyTo.startIndex..., in: replyTo))
+            .compactMap { match -> String? in
+                let capture = match.range(at: 1).location == NSNotFound ? 2 : 1
+                guard let range = Range(match.range(at: capture), in: replyTo) else { return nil }
+                let address = String(replyTo[range])
+                return seen.insert(address.lowercased()).inserted ? address : nil
+            }
+        return addresses.isEmpty ? [from.email] : addresses
     }
 
     /// Parse various date formats the backend might send
@@ -134,6 +158,7 @@ struct EmailMessage: Decodable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, threadId, sender, to, cc, subject, body, decodedBody, title, receivedOn, attachments
+        case replyTo, messageId, references
     }
 }
 
@@ -162,7 +187,7 @@ struct EmailAttachment: Decodable, Identifiable {
 }
 
 /// Used when composing/sending an email
-struct EmailDraft {
+struct EmailDraft: Codable {
     var to: [String] = []
     var cc: [String] = []
     var bcc: [String] = []
@@ -170,6 +195,7 @@ struct EmailDraft {
     var body: String = ""
     var replyToThreadId: String?
     var replyToMessageId: String?
+    var references: String?
     /// Which connected account to send from (nil = first/default account).
     var fromConnectionId: String?
     /// Email address of the picked From account. `mail.send` selects the sending
@@ -178,4 +204,17 @@ struct EmailDraft {
     var fromEmail: String?
     /// Passed through to `mail.send` for forward threading semantics.
     var isForward: Bool = false
+
+    /// Provider message IDs are not RFC Message-IDs and must never enter reply headers.
+    var replyHeaders: [String: String] {
+        guard let parent = replyToMessageId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              parent.range(of: #"^<[^<>\s]+@[^<>\s]+>$"#, options: .regularExpression) != nil
+        else { return [:] }
+        let regex = try? NSRegularExpression(pattern: #"<[^<>\s]+>"#)
+        let raw = references ?? ""
+        var ids = regex?.matches(in: raw, range: NSRange(raw.startIndex..., in: raw))
+            .compactMap { Range($0.range, in: raw).map { String(raw[$0]) } } ?? []
+        if !ids.contains(parent) { ids.append(parent) }
+        return ["In-Reply-To": parent, "References": ids.joined(separator: " ")]
+    }
 }

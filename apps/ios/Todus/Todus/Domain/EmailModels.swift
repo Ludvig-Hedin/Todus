@@ -68,6 +68,9 @@ struct EmailThread: Codable, Identifiable, Equatable {
 struct EmailMessage: Decodable, Identifiable {
     let id: String
     let threadId: String
+    let replyTo: String?
+    let messageId: String?
+    let references: String?
     let from: EmailSender
     let to: [EmailSender]
     let cc: [EmailSender]?
@@ -81,6 +84,9 @@ struct EmailMessage: Decodable, Identifiable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decode(String.self, forKey: .id)
         self.threadId = try container.decodeIfPresent(String.self, forKey: .threadId) ?? ""
+        self.replyTo = try container.decodeIfPresent(String.self, forKey: .replyTo)
+        self.messageId = try container.decodeIfPresent(String.self, forKey: .messageId)
+        self.references = try container.decodeIfPresent(String.self, forKey: .references)
         // Backend uses "sender" not "from"
         self.from = try container.decode(EmailSender.self, forKey: .sender)
         self.to = try container.decodeIfPresent([EmailSender].self, forKey: .to) ?? []
@@ -146,7 +152,8 @@ struct EmailMessage: Decodable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, threadId, sender, to, cc, subject, body, decodedBody, title, receivedOn, attachments
+        case id, threadId, replyTo, messageId, references
+        case sender, to, cc, subject, body, decodedBody, title, receivedOn, attachments
     }
 }
 
@@ -184,6 +191,7 @@ struct EmailDraft {
     var body: String = ""
     var replyToThreadId: String?
     var replyToMessageId: String?
+    var replyReferences: String?
     /// Optional connection ID to send from a specific account (uses default if nil)
     var fromConnectionId: String?
     /// True when this draft is a Forward — the backend uses `originalMessage` to

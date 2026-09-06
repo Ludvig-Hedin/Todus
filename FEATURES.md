@@ -1070,3 +1070,10 @@ dates and event type. Read-only calendars open details without edit or delete ac
 | Developer mode | ✓ (gated) | N/A | ✓ (gated) | ✓ (gated) |
 
 Legend: ✓ available · partial = present but limited · — = not implemented · N/A = doesn't apply to surface.
+
+## Native readiness, September 6, 2026
+
+Native mail recovery, reply headers, Mac search and document save ordering were
+hardened. Source changes do not establish daily-use readiness. See the
+[native parity and Notion Mail audit](docs/audits/native-readiness-notion-mail-2026-09-06.md)
+for current gaps, fixes and evidence limits.

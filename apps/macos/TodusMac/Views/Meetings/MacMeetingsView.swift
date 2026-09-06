@@ -5,6 +5,7 @@ import AppKit
 
 struct MacMeetingsView: View {
     @Environment(MacAppServices.self) private var services
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var selectedMeetingId: String? = nil
     @State private var searchText = ""
@@ -15,6 +16,12 @@ struct MacMeetingsView: View {
     @State private var searchDebounceTask: Task<Void, Never>? = nil
 
     private func updateSyncRotation(isSyncing: Bool) {
+        if reduceMotion {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { rotationAngle = 0 }
+            return
+        }
         if isSyncing {
             rotationAngle = 0
             withAnimation(.linear(duration: 1).repeatForever(autoreverses: false)) {
@@ -66,6 +73,9 @@ struct MacMeetingsView: View {
             syncTimeoutTask = nil
         }
         .onAppear {
+            updateSyncRotation(isSyncing: services.meetingsService.isSyncing)
+        }
+        .onChange(of: reduceMotion) { _, _ in
             updateSyncRotation(isSyncing: services.meetingsService.isSyncing)
         }
         .onChange(of: services.meetingsService.isSyncing) { _, isSyncing in
@@ -220,7 +230,12 @@ struct MacMeetingsView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 20)
                     Button("Retry") {
-                        Task { await services.meetingsService.loadMeetings() }
+                        Task {
+                            await services.meetingsService.loadMeetings(
+                                status: statusFilter,
+                                search: searchText.isEmpty ? nil : searchText
+                            )
+                        }
                     }
                     .controlSize(.small)
                 }
@@ -231,12 +246,26 @@ struct MacMeetingsView: View {
                     Image(systemName: "video.slash")
                         .font(.system(size: 24))
                         .foregroundStyle(.tertiary)
-                    Text("No meetings")
+                    Text(hasActiveFilters ? "No matching meetings" : "No meetings")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
-                    Text("Sync your calendar to import meetings. Enable auto-record in settings to capture them automatically.")
+                    Text(hasActiveFilters
+                        ? "Try another search or clear filters to see all meetings."
+                        : "Sync your calendar to import meetings. Enable auto-record in settings to capture them automatically.")
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
+                    if hasActiveFilters {
+                        Button("Clear filters") {
+                            let hadSearch = !searchText.isEmpty
+                            statusFilter = nil
+                            searchText = ""
+                            // Search changes already schedule a reload.
+                            if !hadSearch {
+                                Task { await services.meetingsService.loadMeetings() }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
                 }
                 Spacer()
             } else {
@@ -286,6 +315,10 @@ struct MacMeetingsView: View {
     }
 
     // MARK: - Helpers
+
+    private var hasActiveFilters: Bool {
+        statusFilter != nil || !searchText.isEmpty
+    }
 
     private func filterPill(_ label: String, value: String?) -> some View {
         let isActive = statusFilter == value

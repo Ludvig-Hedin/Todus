@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import CryptoKit
 
 /// Email compose view for new emails and replies.
 /// Desktop-optimized: wider fields, keyboard shortcuts.
@@ -44,24 +45,36 @@ struct MacEmailComposeView: View {
     @State private var hasUserClearedCc = false
     /// Same intent as `hasUserClearedCc`, but for the Bcc field.
     @State private var hasUserClearedBcc = false
-    /// Reused as clientSendId for attachment retries within this compose session.
-    /// The backend checks completed sends with this key. It resets on relaunch.
+    /// Preserved with the snapshot so attachment send retries keep their identity.
     @State private var composeIdempotencyKey: String = UUID().uuidString
     /// Set to true when `restoreAutosavedDraft()` actually restored non-empty
     /// content. Drives the dismissible "Restored from your last draft" banner
     /// at the top of the compose. Auto-clears on the first user edit so the
     /// banner doesn't linger after the user has clearly engaged with the draft.
     @State private var didRestoreFromAutosave = false
+    @State private var draftLifecycle: DraftLifecycle = .editing
+    @State private var draftOwnerID: String?
+    @State private var didLoadSnapshot = false
+    @State private var snapshotReadFailed = false
+    @State private var draftStorageError: String?
+    @State private var failedAttachmentNames: Set<String> = []
     @FocusState private var focusedField: Field?
 
     /// In-memory attachment record. Owns its raw bytes so the compose flow can
     /// preview the chip, build a base64 payload at send time, and let the user
     /// remove items without touching disk.
-    private struct ComposeAttachment: Identifiable, Equatable {
-        let id = UUID()
+    private struct ComposeAttachment: Identifiable, Equatable, Codable {
+        let id: UUID
         let filename: String
         let mimeType: String
         let data: Data
+
+        init(id: UUID = UUID(), filename: String, mimeType: String, data: Data) {
+            self.id = id
+            self.filename = filename
+            self.mimeType = mimeType
+            self.data = data
+        }
 
         static func == (lhs: ComposeAttachment, rhs: ComposeAttachment) -> Bool {
             lhs.id == rhs.id
@@ -71,14 +84,35 @@ struct MacEmailComposeView: View {
     private let navigationTitle: String
     private let onCloseHandler: (() -> Void)?
 
-    private static let autosaveKeyPrefix = "mac_email_compose_autosave_v1."
     private static let newComposeStorageKey = "new"
+
+    /// Fresh external content must not inherit another draft's recipients, files, or send ID.
+    private static func storageKey(_ context: String, hasSeed: Bool) -> String {
+        hasSeed ? "\(context).seed.\(UUID().uuidString)" : context
+    }
+
+    private enum DraftLifecycle { case editing, sending, sent, discarded, closed }
+
+    private struct DraftSnapshot: Codable {
+        let ownerID: String
+        let draft: EmailDraft
+        let attachments: [ComposeAttachment]
+        let clearedCc: Bool
+        let clearedBcc: Bool
+        let clientSendId: String
+    }
 
     private enum Field: Hashable {
         case to, cc, bcc, subject, body
     }
 
     private func close() {
+        guard draftLifecycle != .sending else { return }
+        if draftLifecycle == .editing {
+            guard persistAutosaveSnapshot() else { return }
+            draftLifecycle = .closed
+        }
+        autosaveTask?.cancel()
         if let onCloseHandler {
             onCloseHandler()
         } else {
@@ -99,15 +133,16 @@ struct MacEmailComposeView: View {
     /// Reply to a message
     init(replyTo message: EmailMessage, threadId: String, body: String = "", onClose: (() -> Void)? = nil) {
         var d = EmailDraft()
-        d.to = [message.from.email]
+        d.to = message.replyRecipients
         d.subject = message.subject.hasPrefix("Re:") ? message.subject : "Re: \(message.subject)"
         d.body = body
         d.replyToThreadId = threadId
-        d.replyToMessageId = message.id
+        d.replyToMessageId = message.messageId
+        d.references = message.references
         _draft = State(initialValue: d)
         navigationTitle = "Reply"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: "reply.\(threadId).single")
+        _draftStorageKey = State(initialValue: Self.storageKey("reply.\(threadId).single", hasSeed: !body.isEmpty))
     }
 
     /// Reply all — To includes sender + original To; Cc holds other parties from Cc.
@@ -131,7 +166,7 @@ struct MacEmailComposeView: View {
             if toEmails.contains(where: { $0.caseInsensitiveCompare(e) == .orderedSame }) { return }
             toEmails.append(e)
         }
-        pushTo(message.from.email)
+        for email in message.replyRecipients { pushTo(email) }
         for r in message.to { pushTo(r.email) }
         d.to = toEmails
         var ccList: [String] = []
@@ -149,11 +184,12 @@ struct MacEmailComposeView: View {
         if !body.isEmpty { d.body = body }
         d.subject = message.subject.hasPrefix("Re:") ? message.subject : "Re: \(message.subject)"
         d.replyToThreadId = threadId
-        d.replyToMessageId = message.id
+        d.replyToMessageId = message.messageId
+        d.references = message.references
         _draft = State(initialValue: d)
         navigationTitle = "Reply All"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: "reply.\(threadId).all")
+        _draftStorageKey = State(initialValue: Self.storageKey("reply.\(threadId).all", hasSeed: !body.isEmpty))
     }
 
     /// Forward — new subject/body; marks draft as forward for the mail API.
@@ -168,7 +204,7 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "Forward"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: "forward.\(message.id)")
+        _draftStorageKey = State(initialValue: Self.storageKey("forward.\(message.id)", hasSeed: true))
     }
 
     private static func plainTextFromHTML(_ html: String) -> String {
@@ -184,7 +220,7 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "New Email"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: Self.newComposeStorageKey)
+        _draftStorageKey = State(initialValue: Self.storageKey(Self.newComposeStorageKey, hasSeed: !body.isEmpty))
     }
 
     /// Optionally pre-filled from seed body (empty string = new email)
@@ -194,7 +230,7 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "New Email"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: Self.newComposeStorageKey)
+        _draftStorageKey = State(initialValue: Self.storageKey(Self.newComposeStorageKey, hasSeed: !seedBody.isEmpty))
     }
 
     /// Pre-filled from a mailto: URL — recipient, subject, and body are all optional.
@@ -206,7 +242,9 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "New Email"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: Self.newComposeStorageKey)
+        _draftStorageKey = State(initialValue: Self.storageKey(
+            Self.newComposeStorageKey, hasSeed: !to.isEmpty || !subject.isEmpty || !body.isEmpty
+        ))
     }
 
     // MARK: - Validation
@@ -238,7 +276,10 @@ struct MacEmailComposeView: View {
         // Subject is intentionally allowed to be empty — matches the iOS reference
         // and is valid per RFC 5322. Send is only gated on having at least one To
         // recipient and every typed recipient being a valid address.
-        return !toRecipients.isEmpty
+        return draftLifecycle == .editing && !snapshotReadFailed
+            && draftOwnerID != nil && draftOwnerID == services.authService.userID
+            && !selectedFromEmail(connections: services.connectionsService.connections).isEmpty
+            && !toRecipients.isEmpty
             && allRecipients.allSatisfy { isValidEmail($0) }
     }
 
@@ -319,6 +360,8 @@ struct MacEmailComposeView: View {
 
             Divider().opacity(0.3)
 
+            draftStorageNotice
+
             ScrollView {
                 VStack(spacing: 0) {
                     // Restored-draft banner — only shows when `restoreAutosavedDraft`
@@ -328,6 +371,17 @@ struct MacEmailComposeView: View {
                         restoredFromAutosaveBanner
                     }
 
+                    if !failedAttachmentNames.isEmpty {
+                        HStack {
+                            Text("Could not read: \(failedAttachmentNames.sorted().joined(separator: ", ")).")
+                            Button("Choose file again") { pickFiles(images: false) }
+                            Button("Dismiss") { failedAttachmentNames.removeAll() }
+                        }
+                        .font(.system(size: 12))
+                        .foregroundStyle(.orange)
+                        .padding(MacTheme.spacing16)
+                    }
+
                     // Offline notice — mirrors the global offline banner, which is hidden behind sheets
                     if !services.networkMonitor.isConnected {
                         offlineNotice
@@ -335,6 +389,13 @@ struct MacEmailComposeView: View {
 
                     // From row
                     fromRow
+                    if let fromID = draft.fromConnectionId,
+                       !services.connectionsService.connections.contains(where: { $0.id == fromID }) {
+                        Text("The saved sending account is unavailable. Select a connected account.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, MacTheme.spacing16)
+                    }
                     Divider().opacity(0.15).padding(.horizontal, MacTheme.spacing16)
 
                     // To with CC/BCC disclosure
@@ -385,8 +446,11 @@ struct MacEmailComposeView: View {
                     .frame(maxWidth: .infinity, minHeight: 260, maxHeight: .infinity)
                 }
             }
+            .disabled(draftLifecycle == .sending || draftLifecycle == .sent)
         }
         .onAppear {
+            guard !didLoadSnapshot else { return }
+            draftOwnerID = services.authService.userID
             restoreAutosavedDraft()
             // Seed raw recipient state from any pre-populated draft (reply, forward, mailto:).
             toRaw = draft.to.joined(separator: ", ")
@@ -409,14 +473,20 @@ struct MacEmailComposeView: View {
             } else {
                 focusedField = .body
             }
+            didLoadSnapshot = true
         }
         // Cancel any pending ~1s autosave when the compose view goes away so a
         // debounced snapshot can't fire and re-persist a draft after it was
         // cleared/sent (the Task isn't tied to the view's lifecycle otherwise).
         .onDisappear {
+            if draftLifecycle == .editing {
+                persistAutosaveSnapshot()
+                draftLifecycle = .closed
+            }
             autosaveTask?.cancel()
             autosaveTask = nil
         }
+        .interactiveDismissDisabled(draftLifecycle == .sending || snapshotReadFailed)
         // If the user picks a different From account the signature should refresh —
         // strip the old one (if still present) and append the new one so multi-account
         // users don't ship the wrong sign-off.
@@ -432,12 +502,14 @@ struct MacEmailComposeView: View {
             }
             didApplySignature = false
             appendSignatureIfNeeded()
+            scheduleAutosave()
         }
         // Re-tokenize live so the inline validation chip clears as soon as the
         // user corrects a bad email — without this the chip lingers until focus
         // leaves the field.
         .onChange(of: toRaw) { _, _ in
             if showRecipientValidationError, firstInvalidRecipient == nil { showRecipientValidationError = false }
+            scheduleAutosave()
         }
         .onChange(of: ccRaw) { oldValue, newValue in
             if showRecipientValidationError, firstInvalidRecipient == nil { showRecipientValidationError = false }
@@ -454,6 +526,7 @@ struct MacEmailComposeView: View {
                 // restore can legitimately surface this content again if needed.
                 hasUserClearedCc = false
             }
+            scheduleAutosave()
         }
         .onChange(of: bccRaw) { oldValue, newValue in
             if showRecipientValidationError, firstInvalidRecipient == nil { showRecipientValidationError = false }
@@ -465,16 +538,50 @@ struct MacEmailComposeView: View {
             } else if !newTrim.isEmpty {
                 hasUserClearedBcc = false
             }
+            scheduleAutosave()
         }
         .onChange(of: draft.to) { scheduleAutosave(); dismissRestoreBannerOnEdit() }
         .onChange(of: draft.cc) { scheduleAutosave(); dismissRestoreBannerOnEdit() }
         .onChange(of: draft.bcc) { scheduleAutosave(); dismissRestoreBannerOnEdit() }
         .onChange(of: draft.subject) { scheduleAutosave(); dismissRestoreBannerOnEdit() }
         .onChange(of: draft.body) { scheduleAutosave(); dismissRestoreBannerOnEdit() }
+        .onChange(of: attachments) { scheduleAutosave(); dismissRestoreBannerOnEdit() }
         .alert("Failed to send", isPresented: $showSendError) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(services.emailService.errorMessage ?? "Please check your connection and try again.")
+        }
+    }
+
+    /// Persistent recovery controls remain usable after a repeated disk error or a sent message.
+    @ViewBuilder
+    private var draftStorageNotice: some View {
+        if let draftStorageError {
+            VStack(alignment: .leading, spacing: MacTheme.spacing8) {
+                Text(draftStorageError)
+                    .foregroundStyle(.orange)
+                HStack {
+                    Button("Try again") { retryDraftStorage() }
+                    if snapshotReadFailed {
+                        Button("Discard saved draft", role: .destructive) { startFreshDraft() }
+                    }
+                }
+            }
+            .font(.system(size: 12))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(MacTheme.spacing16)
+        }
+    }
+
+    private func retryDraftStorage() {
+        draftStorageError = nil
+        if draftLifecycle == .sent {
+            if clearAutosavedDraft() { close() }
+        } else if snapshotReadFailed {
+            restoreAutosavedDraft()
+            syncRecipientFields()
+        } else {
+            persistAutosaveSnapshot()
         }
     }
 
@@ -484,6 +591,9 @@ struct MacEmailComposeView: View {
     /// reasonable time (inlining all of this into the Button action caused
     /// "the compiler is unable to type-check this expression" failures).
     private func performSend() async {
+        guard canSend, persistAutosaveSnapshot() else { return }
+        draftLifecycle = .sending
+        autosaveTask?.cancel()
         // Resolve the picked From account to an email — `mail.send` routes by
         // `fromEmail`, not by connection id.
         draft.fromEmail = selectedFromEmail(connections: services.connectionsService.connections)
@@ -509,9 +619,10 @@ struct MacEmailComposeView: View {
             isSendingAttachments = false
         }
         if success {
-            clearAutosavedDraft()
-            close()
+            draftLifecycle = .sent
+            if clearAutosavedDraft() { close() }
         } else {
+            draftLifecycle = .editing
             showSendError = true
         }
     }
@@ -530,20 +641,7 @@ struct MacEmailComposeView: View {
                 .foregroundStyle(MacTheme.textPrimary)
             Spacer(minLength: 0)
             Button("Start fresh") {
-                draft.to = []
-                draft.cc = []
-                draft.bcc = []
-                draft.subject = ""
-                draft.body = ""
-                attachments.removeAll()
-                hasUserClearedCc = true
-                hasUserClearedBcc = true
-                didRestoreFromAutosave = false
-                // Body was just emptied — re-arm the signature so "Start fresh"
-                // still ships the per-account sign-off instead of a blank body.
-                didApplySignature = false
-                appendSignatureIfNeeded()
-                persistAutosaveSnapshot()
+                startFreshDraft()
             }
             .buttonStyle(.borderless)
             .font(.system(size: 11.5, weight: .medium))
@@ -586,7 +684,7 @@ struct MacEmailComposeView: View {
                 .foregroundStyle(MacTheme.mutedText)
                 .frame(width: 50, alignment: .trailing)
 
-            if connections.count > 1 {
+            if connections.count > 1 || selectedFromEmail(connections: connections).isEmpty {
                 Menu {
                     ForEach(connections) { connection in
                         Button {
@@ -861,9 +959,7 @@ struct MacEmailComposeView: View {
         }
     }
 
-    /// Loads a file's bytes into a `ComposeAttachment` and appends it to the chip
-    /// row. Failures are silent (logged) so a single broken file doesn't blow up
-    /// the rest of the picker session.
+    /// Loads owned attachment bytes and reports files that could not be read.
     private func ingestFile(url: URL) {
         do {
             let data = try Data(contentsOf: url)
@@ -871,8 +967,10 @@ struct MacEmailComposeView: View {
             attachments.append(
                 ComposeAttachment(filename: url.lastPathComponent, mimeType: mime, data: data)
             )
+            failedAttachmentNames.remove(url.lastPathComponent)
         } catch {
             AppLogger.shared.log("[MacEmailCompose] ingestFile failed for \(url.lastPathComponent): \(error)")
+            failedAttachmentNames.insert(url.lastPathComponent)
         }
     }
 
@@ -979,7 +1077,7 @@ struct MacEmailComposeView: View {
             cc: ccRecipients,
             bcc: bccRecipients,
             subject: draft.subject,
-            body: draft.body
+            body: EmailBodyHTML.render(draft.body)
         )
         let attachmentPayloads = attachments.map { att in
             MacDraftService.AttachmentPayload(
@@ -998,11 +1096,13 @@ struct MacEmailComposeView: View {
                 connectionId: draft.fromConnectionId,
                 fromEmail: draft.fromEmail,
                 attachments: attachmentPayloads,
-                clientSendId: composeIdempotencyKey
+                clientSendId: composeIdempotencyKey,
+                headers: draft.replyHeaders.isEmpty ? nil : draft.replyHeaders
             )
             return true
         } catch {
             AppLogger.shared.log("[MacEmailCompose] attachment send failed: \(error)")
+            services.emailService.errorMessage = error.localizedDescription
             return false
         }
     }
@@ -1010,9 +1110,8 @@ struct MacEmailComposeView: View {
     // MARK: - Helpers
 
     private func selectedFromEmail(connections: [ConnectionAccount]) -> String {
-        if let id = draft.fromConnectionId,
-           let match = connections.first(where: { $0.id == id }) {
-            return match.email
+        if let id = draft.fromConnectionId {
+            return connections.first(where: { $0.id == id })?.email ?? ""
         }
         return connections.first?.email ?? ""
     }
@@ -1020,87 +1119,166 @@ struct MacEmailComposeView: View {
     // MARK: - Draft Autosave
 
     private func scheduleAutosave() {
+        guard didLoadSnapshot, draftLifecycle == .editing, !snapshotReadFailed else { return }
         autosaveTask?.cancel()
+        let sendID = composeIdempotencyKey
         autosaveTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1000))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, composeIdempotencyKey == sendID else { return }
             persistAutosaveSnapshot()
         }
     }
 
-    private func persistAutosaveSnapshot() {
-        let isEmpty = draft.to.allSatisfy(\.isEmpty)
-            && draft.cc.allSatisfy(\.isEmpty)
-            && draft.bcc.allSatisfy(\.isEmpty)
-            && draft.subject.isEmpty
-            && draft.body.isEmpty
-        if isEmpty {
-            clearAutosavedDraft()
-            return
+    private func syncRecipientFields() {
+        toRaw = draft.to.joined(separator: ", ")
+        ccRaw = draft.cc.joined(separator: ", ")
+        bccRaw = draft.bcc.joined(separator: ", ")
+    }
+
+    /// Flushes text still in recipient fields before writing one atomic, owned snapshot.
+    @discardableResult
+    private func persistAutosaveSnapshot() -> Bool {
+        guard didLoadSnapshot, draftLifecycle == .editing, !snapshotReadFailed else { return false }
+        guard let ownerID = draftOwnerID, ownerID == services.authService.userID else {
+            draftStorageError = "Sign in to save this draft. Keep this window open."
+            return false
         }
-        let payload: [String: Any] = [
-            "to": draft.to,
-            "cc": draft.cc,
-            "bcc": draft.bcc,
-            "subject": draft.subject,
-            "body": draft.body,
-            "savedAt": Date().timeIntervalSince1970,
-            // Sticky "user-cleared" markers — restore consults these so it doesn't
-            // resurrect Cc/Bcc the user explicitly emptied earlier in the session.
-            "clearedCc": hasUserClearedCc,
-            "clearedBcc": hasUserClearedBcc,
-        ]
-        UserDefaults.standard.set(payload, forKey: autosaveKey)
+        draft.to = Self.tokenizeRecipients(toRaw)
+        draft.cc = Self.tokenizeRecipients(ccRaw)
+        draft.bcc = Self.tokenizeRecipients(bccRaw)
+        let isEmpty = draft.to.isEmpty && draft.cc.isEmpty && draft.bcc.isEmpty
+            && draft.subject.isEmpty && draft.body.isEmpty && attachments.isEmpty
+        if isEmpty { return clearAutosavedDraft() }
+        do {
+            let url = try snapshotURL()
+            let snapshot = DraftSnapshot(
+                ownerID: ownerID, draft: draft, attachments: attachments,
+                clearedCc: hasUserClearedCc, clearedBcc: hasUserClearedBcc,
+                clientSendId: composeIdempotencyKey
+            )
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            let bytes = try encoder.encode(snapshot)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try bytes.write(to: url, options: .atomic)
+            if let terminalKey { UserDefaults.standard.removeObject(forKey: terminalKey) }
+            return true
+        } catch {
+            draftStorageError = "Could not save the draft and its files. Keep this window open and try again."
+            AppLogger.shared.log("[MacEmailCompose] snapshot write failed: \(error)")
+            return false
+        }
     }
 
     private func restoreAutosavedDraft() {
-        guard let payload = UserDefaults.standard.dictionary(forKey: autosaveKey) else { return }
-        // Hydrate the "user cleared" markers first so the Cc/Bcc restore decisions
-        // below can honour them. Without this, a previous-session restore would
-        // resurrect addresses the user had explicitly deleted.
-        let savedClearedCc = (payload["clearedCc"] as? Bool) ?? false
-        let savedClearedBcc = (payload["clearedBcc"] as? Bool) ?? false
-        hasUserClearedCc = savedClearedCc
-        hasUserClearedBcc = savedClearedBcc
-        // Track whether we actually pulled real content back from the snapshot
-        // so the user-facing "Restored from last draft" banner only appears
-        // when there's something to be surprised by.
-        var restoredSomething = false
-        if draft.to.isEmpty || (draft.to.first ?? "").isEmpty,
-           let saved = payload["to"] as? [String], !saved.isEmpty {
-            draft.to = saved
-            restoredSomething = true
-        }
-        if !savedClearedCc,
-           draft.cc.isEmpty, let saved = payload["cc"] as? [String], !saved.isEmpty {
-            draft.cc = saved
-            showCcBcc = true
-            restoredSomething = true
-        }
-        if !savedClearedBcc,
-           draft.bcc.isEmpty, let saved = payload["bcc"] as? [String], !saved.isEmpty {
-            draft.bcc = saved
-            showCcBcc = true
-            restoredSomething = true
-        }
-        if draft.subject.isEmpty, let saved = payload["subject"] as? String, !saved.isEmpty {
-            draft.subject = saved
-            restoredSomething = true
-        }
-        if draft.body.isEmpty, let saved = payload["body"] as? String, !saved.isEmpty {
-            draft.body = saved
-            restoredSomething = true
-        }
-        if restoredSomething {
+        guard draftLifecycle == .editing else { return }
+        do {
+            let url = try snapshotURL()
+            let data: Data
+            do {
+                data = try Data(contentsOf: url)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                snapshotReadFailed = false
+                return
+            }
+            let snapshot = try PropertyListDecoder().decode(DraftSnapshot.self, from: data)
+            guard snapshot.ownerID == draftOwnerID else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if let terminalKey,
+               UserDefaults.standard.string(forKey: terminalKey) == snapshot.clientSendId {
+                snapshotReadFailed = false
+                return
+            }
+            draft = snapshot.draft
+            attachments = snapshot.attachments
+            hasUserClearedCc = snapshot.clearedCc
+            hasUserClearedBcc = snapshot.clearedBcc
+            composeIdempotencyKey = snapshot.clientSendId
             didRestoreFromAutosave = true
+            snapshotReadFailed = false
+            showCcBcc = !draft.cc.isEmpty || !draft.bcc.isEmpty
+        } catch {
+            snapshotReadFailed = true
+            draftStorageError = "Could not read the saved draft and its files. Try again before sending."
+            AppLogger.shared.log("[MacEmailCompose] snapshot read failed: \(error)")
+        }
+        // Legacy UserDefaults drafts have no owner. Do not assign them to this account.
+    }
+
+    private func startFreshDraft() {
+        guard draftLifecycle == .editing else { return }
+        draftLifecycle = .discarded
+        autosaveTask?.cancel()
+        guard clearAutosavedDraft() else {
+            draftLifecycle = .editing
+            return
+        }
+        draft.to = []
+        draft.cc = []
+        draft.bcc = []
+        draft.subject = ""
+        draft.body = ""
+        attachments.removeAll()
+        syncRecipientFields()
+        hasUserClearedCc = true
+        hasUserClearedBcc = true
+        didRestoreFromAutosave = false
+        snapshotReadFailed = false
+        draftStorageError = nil
+        failedAttachmentNames.removeAll()
+        composeIdempotencyKey = UUID().uuidString
+        didApplySignature = false
+        appendSignatureIfNeeded()
+        draftLifecycle = .editing
+    }
+
+    /// A small terminal marker prevents a failed file deletion from reviving sent mail.
+    @discardableResult
+    private func clearAutosavedDraft() -> Bool {
+        guard draftLifecycle != .sending, draftLifecycle != .closed,
+              let terminalKey else { return false }
+        if draftLifecycle == .sent || draftLifecycle == .discarded {
+            UserDefaults.standard.set(composeIdempotencyKey, forKey: terminalKey)
+        }
+        do {
+            let url = try snapshotURL()
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                return true
+            }
+            return true
+        } catch {
+            draftStorageError = draftLifecycle == .sent
+                ? "Message sent, but its saved draft could not be removed. Try again."
+                : "Could not remove the saved draft. Try again."
+            AppLogger.shared.log("[MacEmailCompose] snapshot removal failed: \(error)")
+            return false
         }
     }
 
-    private func clearAutosavedDraft() {
-        UserDefaults.standard.removeObject(forKey: autosaveKey)
+    private var terminalKey: String? {
+        guard let ownerID = draftOwnerID, !ownerID.isEmpty else { return nil }
+        return "mac_email_compose_terminal_v2.\(storageHash(ownerID)).\(storageHash(draftStorageKey))"
     }
 
-    private var autosaveKey: String {
-        "\(Self.autosaveKeyPrefix)\(draftStorageKey)"
+    private func storageHash(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func snapshotURL() throws -> URL {
+        guard let ownerID = draftOwnerID, !ownerID.isEmpty else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let directory = try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: true
+        )
+        return directory.appendingPathComponent("Todus/ComposeDrafts", isDirectory: true)
+            .appendingPathComponent(storageHash(ownerID), isDirectory: true)
+            .appendingPathComponent(storageHash(draftStorageKey) + ".plist")
     }
 }

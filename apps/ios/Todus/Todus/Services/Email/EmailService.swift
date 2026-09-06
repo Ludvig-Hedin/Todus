@@ -1533,15 +1533,18 @@ final class EmailService {
         defer { isSending = false }
 
         do {
-            // RFC 5322 `In-Reply-To` / `References` headers chain replies into the
-            // original thread on every mail client — without them, non-Gmail
-            // recipients (Apple Mail, Outlook, plain SMTP) see a brand-new thread.
-            // Wraps in angle brackets if the source id doesn't already have them.
+            // Use RFC message IDs, never the provider's message resource ID.
             var headers: [String: String] = [:]
-            if let mid = draft.replyToMessageId, !mid.isEmpty {
-                let wrapped = mid.hasPrefix("<") ? mid : "<\(mid)>"
+            if let mid = draft.replyToMessageId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !mid.isEmpty, !mid.contains("\r"), !mid.contains("\n") {
+                let wrapped = mid.hasPrefix("<") && mid.hasSuffix(">") ? mid : "<\(mid)>"
                 headers["In-Reply-To"] = wrapped
-                headers["References"] = wrapped
+                var references = (draft.replyReferences ?? "")
+                    .split(whereSeparator: { $0.isWhitespace })
+                    .map(String.init)
+                    .filter { $0.hasPrefix("<") && $0.hasSuffix(">") }
+                if !references.contains(wrapped) { references.append(wrapped) }
+                headers["References"] = references.joined(separator: " ")
             }
             // Reading and base64-encoding large attachments can take hundreds of
             // milliseconds. EmailService is MainActor-isolated, so keep that file

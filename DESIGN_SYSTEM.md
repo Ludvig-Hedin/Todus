@@ -30,6 +30,9 @@ Allowlist mechanism:
 
 ## Aesthetic
 
+Native task completion controls use a minimum 44 by 44 point label hit area on
+iOS. The icon remains 20 points. This separates the tap target from icon size.
+
 "Refined editorial" — restrained monochrome surfaces with a muted accent system. Generous spacing, soft continuous radii, no harsh dividers, smooth-but-tactile motion. Inspired by Apple's modern visual language (iOS 18 / macOS Sequoia / apple.com 2024-2026) without copying it.
 
 ---

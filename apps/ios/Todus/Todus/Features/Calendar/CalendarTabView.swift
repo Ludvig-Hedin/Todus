@@ -293,7 +293,7 @@ struct CalendarTabView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .accessibilityHidden(true)
-                    Text("Reconnect Gmail to create and edit events on Google Calendar.")
+                    Text("Reconnect Gmail to load your Google Calendar events.")
                         .font(.subheadline)
                     Spacer(minLength: 8)
                     Button("Reconnect") {

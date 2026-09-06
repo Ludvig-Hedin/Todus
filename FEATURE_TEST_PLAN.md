@@ -880,3 +880,10 @@ Items existing infra cannot fully automate — flag for manual QA each release.
 7. **Manual QA gaps** — items from §6.
 
 A "ship-ready" run should clear steps 1–6 and have a fresh §6 manual pass within the last 24 hours.
+
+## Native replacement acceptance, September 6, 2026
+
+The native-only [readiness audit](docs/audits/native-readiness-notion-mail-2026-09-06.md#acceptance-before-daily-use)
+contains the required account, delivery, attachment, draft, search, document,
+calendar and accessibility checks. All remain unrun for these changes. Include
+seed isolation, generic HTML draft sending and close/reopen during a pending save.

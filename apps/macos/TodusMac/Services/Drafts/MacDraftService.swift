@@ -32,6 +32,31 @@ final class MacDraftService {
         let base64: String?
     }
 
+    /// Wire shape for mail.send. Keep AttachmentPayload unchanged for saved draft JSON.
+    private struct SerializedAttachment: Encodable {
+        let name: String
+        let type: String
+        let size: Int
+        let lastModified: Int
+        let base64: String
+
+        init(_ attachment: AttachmentPayload) throws {
+            guard let base64 = attachment.base64,
+                  let data = Data(base64Encoded: base64) else {
+                throw NSError(
+                    domain: "MacDraftService", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Could not read attachment \(attachment.filename). Attach the file again."]
+                )
+            }
+            self.name = attachment.filename
+            self.type = attachment.mimeType
+            self.size = data.count
+            self.lastModified = Int(Date().timeIntervalSince1970 * 1000)
+            self.base64 = base64
+        }
+    }
+
     struct DraftPayload: Decodable {
         let to: [Recipient]
         let cc: [Recipient]
@@ -104,8 +129,9 @@ final class MacDraftService {
         let fromEmail: String?
         /// Optional inline attachments. Older backends that don't understand this field
         /// simply ignore it, so adding the field never breaks the existing wire format.
-        let attachments: [AttachmentPayload]?
+        let attachments: [SerializedAttachment]?
         let clientSendId: String?
+        let headers: [String: String]?
     }
 
     func send(
@@ -115,24 +141,26 @@ final class MacDraftService {
         connectionId: String? = nil,
         fromEmail: String? = nil,
         attachments: [AttachmentPayload]? = nil,
-        clientSendId: String? = nil
+        clientSendId: String? = nil,
+        headers: [String: String]? = nil
     ) async throws {
         // Collapse empty attachment lists to nil so we don't emit `"attachments": []`
         // to a backend that doesn't care — keeps the wire payload minimal.
-        let normalizedAttachments = (attachments?.isEmpty ?? true) ? nil : attachments
+        let normalizedAttachments = try attachments?.map { try SerializedAttachment($0) }
         let trimmedFromEmail = fromEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
         let input = SendInput(
             to: payload.to,
             cc: payload.cc.isEmpty ? nil : payload.cc,
             bcc: payload.bcc.isEmpty ? nil : payload.bcc,
             subject: payload.subject,
-            message: EmailBodyHTML.render(payload.body),
+            message: payload.body,
             draftId: draftId,
             threadId: threadId,
             connectionId: connectionId,
             fromEmail: (trimmedFromEmail?.isEmpty ?? true) ? nil : trimmedFromEmail,
-            attachments: normalizedAttachments,
-            clientSendId: clientSendId
+            attachments: (normalizedAttachments?.isEmpty ?? true) ? nil : normalizedAttachments,
+            clientSendId: clientSendId,
+            headers: headers
         )
         let result: SendResult = try await api.trpcMutation("mail.send", input: input)
         // Inspect `success`: a 200 with `{ success: false }` is a real failure
@@ -200,14 +228,12 @@ final class MacDraftService {
             // collapses to nil so we don't accidentally pin sends to a blank account id
             // when the field was never populated.
             let normalizedConnectionId = draft.connectionId.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Decode any attachments captured at compose time. Decode failures are
-            // intentionally silent so a corrupt cache entry can't block a send — the
-            // draft will simply go out without the attachment metadata.
-            let attachments: [AttachmentPayload]? = {
+            // A corrupt saved attachment must stop the send, not silently lose the file.
+            let attachments: [AttachmentPayload]? = try {
                 guard let raw = draft.attachmentsJSON,
                       !raw.isEmpty,
                       let data = raw.data(using: .utf8) else { return nil }
-                return try? JSONDecoder().decode([AttachmentPayload].self, from: data)
+                return try JSONDecoder().decode([AttachmentPayload].self, from: data)
             }()
             try await send(
                 draftId: draft.id,

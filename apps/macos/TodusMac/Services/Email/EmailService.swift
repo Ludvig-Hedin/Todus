@@ -99,6 +99,12 @@ final class EmailService {
     var assistantNudges: [MailAssistantNudge] = []
     var assistantBriefing: AssistantBriefing?
     private var currentFolder = "inbox"
+    struct MailboxQuery: Equatable {
+        let folder: String
+        let query: String?
+    }
+    /// Identifies the accepted server result currently shown in `threads`.
+    private(set) var displayedQuery: MailboxQuery?
     /// Monotonically increases on every `loadThreads` invocation. Each call captures the
     /// generation locally and only writes the folder cache / live `threads` on its way out
     /// if it's still the latest. The live `threads` write was already guarded by
@@ -156,6 +162,8 @@ final class EmailService {
 
     /// Clears all cached email state on sign-out so the next session starts fresh.
     func resetForSignOut() {
+        loadGeneration &+= 1
+        displayedQuery = nil
         resyncReconciliationTask?.cancel()
         resyncReconciliationTask = nil
         reconciliationWatchdog?.cancel()
@@ -206,7 +214,9 @@ final class EmailService {
     /// Hydrates the current mailbox surface from in-memory folder caches before a network refresh.
     /// This makes repeated folder switches feel instant instead of blanking while the request runs.
     func prepareFolder(_ folder: String) {
+        loadGeneration &+= 1
         currentFolder = folder
+        displayedQuery = MailboxQuery(folder: folder, query: nil)
         threads = cachedThreadsByFolder[folder] ?? []
         assistantNudges = cachedAssistantNudgesByFolder[folder] ?? []
         nextPageToken = cachedNextPageTokenByFolder[folder]
@@ -247,8 +257,10 @@ final class EmailService {
     private func scheduleResyncReconciliation(
         folder: String,
         query: String?,
-        input: ListThreadsInput
+        input: ListThreadsInput,
+        generation: UInt64
     ) {
+        guard loadGeneration == generation else { return }
         resyncReconciliationTask?.cancel()
         reconciliationWatchdog?.cancel()
         isReconciling = true
@@ -266,9 +278,11 @@ final class EmailService {
         resyncReconciliationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.isReconciling = false
-                self.reconciliationWatchdog?.cancel()
-                self.reconciliationWatchdog = nil
+                if self.loadGeneration == generation {
+                    self.isReconciling = false
+                    self.reconciliationWatchdog?.cancel()
+                    self.reconciliationWatchdog = nil
+                }
             }
             // ~50s worst case (10 attempts × 1s sleep + per-attempt 4s listThreads ceiling).
             // Per-call timeout is critical here — the previous shape had no ceiling, so a
@@ -287,7 +301,7 @@ final class EmailService {
                         guard let self else { return EnrichmentResult(threads: [], failedIds: []) }
                         return await self.fetchThreadDetails(ids: resp.threads.map(\.id))
                     }
-                    if Task.isCancelled { return }
+                    if Task.isCancelled || self.loadGeneration != generation { return }
                     let enriched = enrichment.threads
                     if !enriched.isEmpty {
                         // Staleness guard: the workflow occasionally produces a slice
@@ -324,6 +338,7 @@ final class EmailService {
                         }
                         if self.currentFolder == folder {
                             self.threads = merged
+                            self.displayedQuery = MailboxQuery(folder: folder, query: query)
                             self.nextPageToken = resp.nextPageToken
                             self.errorMessage = nil
                         }
@@ -406,7 +421,8 @@ final class EmailService {
         // Early-out for "load next page" calls when there is no cursor — without this
         // an over-eager paginator `.onAppear` keeps firing empty cursored loads, racing
         // against the foreground refresh and burning quota.
-        if refresh == false && query == nil && nextPageToken == nil { return }
+        let requestedQuery = MailboxQuery(folder: folder, query: query)
+        if !refresh && (nextPageToken == nil || displayedQuery != requestedQuery) { return }
 
         // Guard against a folder-switch race: a refresh dispatched for a folder the user
         // already navigated away from must not blow away the cursor that belongs to the
@@ -414,8 +430,12 @@ final class EmailService {
         // overwrite `currentFolder`, then update it so subsequent reads see the new
         // active folder.
         let isLoadingActiveFolder = currentFolder == folder
-        // A "load next page" request: not a refresh, not a search, and a cursor exists.
-        let isPaginate = (refresh == false && query == nil && nextPageToken != nil)
+        // Pagination keeps the accepted folder and search cursor together.
+        let isPaginate = !refresh && nextPageToken != nil
+        let priorSearchThreads = displayedQuery == requestedQuery ? threads : []
+        resyncReconciliationTask?.cancel()
+        reconciliationWatchdog?.cancel()
+        isReconciling = false
         currentFolder = folder
         // Capture this load's generation. A newer same-folder load increments it; on our
         // way out we only write shared state (cache + live `threads`) when we're still the
@@ -464,7 +484,9 @@ final class EmailService {
                     if !response.threads.isEmpty { break }
                 }
                 if response.threads.isEmpty {
-                    scheduleResyncReconciliation(folder: folder, query: query, input: input)
+                    try Task.checkCancellation()
+                    guard loadGeneration == myGen else { return }
+                    scheduleResyncReconciliation(folder: folder, query: query, input: input, generation: myGen)
                     // Only the latest load owns the spinner.
                     if loadGeneration == myGen { isLoadingThreads = false }
                     return
@@ -480,7 +502,22 @@ final class EmailService {
             let enrichedThreads = enrichment.threads
 
             let mergedThreads: [EmailThread]
-            if refresh {
+            if query != nil {
+                // Searches may legitimately match old mail or nothing at all.
+                // Inbox recovery heuristics must not replace these results.
+                if refresh {
+                    mergedThreads = Self.mergeSurvivors(
+                        into: priorSearchThreads,
+                        survivors: enrichedThreads,
+                        failedIds: enrichment.failedIds
+                    )
+                } else {
+                    let existingIds = Set(priorSearchThreads.map(\.id))
+                    mergedThreads = priorSearchThreads + enrichedThreads.filter {
+                        !existingIds.contains($0.id)
+                    }
+                }
+            } else if refresh {
                 // Three cases on a refresh:
                 //   1. Server empty + we had cached threads — keep cache, the resync
                 //      window emptied the table briefly.
@@ -552,6 +589,7 @@ final class EmailService {
             // load's cache even though the live `threads` write was guarded. Leave the
             // spinner alone too: the newer load owns `isLoadingThreads` now, so we must NOT
             // flip it off (the trailing `isLoadingThreads = false` is gen-gated below).
+            try Task.checkCancellation()
             guard loadGeneration == myGen else { return }
 
             if query == nil {
@@ -565,6 +603,7 @@ final class EmailService {
 
             if currentFolder == folder {
                 threads = mergedThreads
+                displayedQuery = requestedQuery
                 nextPageToken = response.nextPageToken
             }
             // Pre-warm avatar URL cache for the threads we just received so the
@@ -593,6 +632,8 @@ final class EmailService {
             AppLogger.shared.log("[EmailService] loadThreads unauthorized")
         } catch is CancellationError {
             // Folder switch / view torn down — not a user-facing error.
+            AppLogger.shared.log("[EmailService] loadThreads cancelled")
+        } catch let error as URLError where error.code == .cancelled {
             AppLogger.shared.log("[EmailService] loadThreads cancelled")
         } catch {
             if loadGeneration == myGen {
@@ -1268,7 +1309,8 @@ final class EmailService {
                 threadId: draft.replyToThreadId,
                 isForward: draft.isForward ? true : nil,
                 connectionId: (normalizedConnectionId?.isEmpty ?? true) ? nil : normalizedConnectionId,
-                fromEmail: (normalizedFromEmail?.isEmpty ?? true) ? nil : normalizedFromEmail
+                fromEmail: (normalizedFromEmail?.isEmpty ?? true) ? nil : normalizedFromEmail,
+                headers: draft.replyHeaders.isEmpty ? nil : draft.replyHeaders
             )
             let response: SendResponse = try await api.trpcMutation("mail.send", input: input)
             // The backend returns HTTP 200 for recoverable failures (undo-send /
@@ -1633,6 +1675,7 @@ private struct SendEmailInput: Encodable {
     /// select the sending account (`connectionId` is not in its schema), so this
     /// is what actually routes a multi-account send.
     let fromEmail: String?
+    let headers: [String: String]?
 }
 
 private struct AssistantThreadInput: Encodable {

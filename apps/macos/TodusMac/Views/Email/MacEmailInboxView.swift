@@ -166,7 +166,7 @@ struct MacEmailInboxView: View {
                       !services.emailService.isLoadingThreads,
                       !services.emailService.isReconciling
                 else { continue }
-                await services.emailService.loadThreads(folder: folder, refresh: true)
+                await services.emailService.loadThreads(folder: folder, query: activeSearchQuery, refresh: true)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -175,17 +175,21 @@ struct MacEmailInboxView: View {
                   !services.emailService.isReconciling
             else { return }
             // Foreground re-reads from DB only — same reasoning as the polling task.
-            Task { await services.emailService.loadThreads(folder: folder, refresh: true) }
+            Task { await services.emailService.loadThreads(folder: folder, query: activeSearchQuery, refresh: true) }
         }
         .onChange(of: services.emailService.threads) { recomputeFiltered() }
+        .onChange(of: services.emailService.displayedQuery) { recomputeFiltered() }
         .onChange(of: folder) {
             // The inbox view is reused across folder switches (no .id(folder)),
             // so clear the open-thread selection — otherwise the detail pane keeps
             // showing the previous folder's thread next to the new folder's list.
             selectedThreadId = nil
             selectedSenderEmail = nil
+            searchDebounceTask?.cancel()
+            searchText = ""
         }
         .onChange(of: searchText) {
+            if searchText.isEmpty { services.emailService.prepareFolder(folder) }
             recomputeFiltered()
             debounceServerSearch()
         }
@@ -364,7 +368,7 @@ struct MacEmailInboxView: View {
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
-                    Task { await services.emailService.loadThreads(folder: folder, refresh: true) }
+                    Task { await services.emailService.loadThreads(folder: folder, query: activeSearchQuery, refresh: true) }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 11))
@@ -473,7 +477,7 @@ struct MacEmailInboxView: View {
                     // auto-firing spinner — otherwise `.onAppear` re-fired against the
                     // same cursor on every LazyVStack rebuild, hammering the backend.
                     Button {
-                        Task { await services.emailService.loadThreads(folder: folder) }
+                        Task { await services.emailService.loadThreads(folder: folder, query: activeSearchQuery) }
                     } label: {
                         Label("Couldn't load more — Retry", systemImage: "arrow.clockwise")
                             .font(.system(size: 12, weight: .medium))
@@ -494,7 +498,7 @@ struct MacEmailInboxView: View {
                             // duplicate `loadThreads` calls against the same cursor.
                             guard !services.emailService.isLoadingThreads,
                                   !services.emailService.paginationFailed else { return }
-                            Task { await services.emailService.loadThreads(folder: folder) }
+                            Task { await services.emailService.loadThreads(folder: folder, query: activeSearchQuery) }
                         }
                 }
             }
@@ -989,7 +993,7 @@ struct MacEmailInboxView: View {
                     .multilineTextAlignment(.center)
             }
             Button("Try Again") {
-                Task { await services.emailService.loadThreads(folder: folder, refresh: true, triggerSync: true, bypassSyncCooldown: true) }
+                Task { await services.emailService.loadThreads(folder: folder, query: activeSearchQuery, refresh: true, triggerSync: true, bypassSyncCooldown: true) }
             }
             .font(.system(size: 12, weight: .medium))
             Spacer()
@@ -1027,8 +1031,14 @@ struct MacEmailInboxView: View {
 
     // MARK: - Helpers
 
+    private var activeSearchQuery: String? { searchText.isEmpty ? nil : searchText }
+
     private func recomputeFiltered() {
         guard !searchText.isEmpty else {
+            filteredThreads = services.emailService.threads
+            return
+        }
+        if services.emailService.displayedQuery == .init(folder: folder, query: searchText) {
             filteredThreads = services.emailService.threads
             return
         }
@@ -1043,11 +1053,12 @@ struct MacEmailInboxView: View {
 
     private func debounceServerSearch() {
         searchDebounceTask?.cancel()
-        guard !searchText.isEmpty else { return }
+        let query = activeSearchQuery
+        let searchFolder = folder
         searchDebounceTask = Task {
-            try? await Task.sleep(for: .milliseconds(500))
+            if query != nil { try? await Task.sleep(for: .milliseconds(500)) }
             guard !Task.isCancelled else { return }
-            await services.emailService.loadThreads(folder: folder, query: searchText, refresh: true)
+            await services.emailService.loadThreads(folder: searchFolder, query: query, refresh: true)
         }
     }
 

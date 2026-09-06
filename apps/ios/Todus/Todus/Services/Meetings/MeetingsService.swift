@@ -105,16 +105,21 @@ final class MeetingsService {
     }
     private var currentStatusFilter: String? = nil
     private var currentSearchQuery: String? = nil
+    private var loadGeneration: UInt64 = 0
 
     init(apiClient: TodosAPIClient) {
         self.apiClient = apiClient
     }
 
     func loadMeetings(status: String? = nil, search: String? = nil) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         isLoading = true
         currentStatusFilter = status
         currentSearchQuery = search
-        defer { isLoading = false }
+        defer {
+            if generation == loadGeneration { isLoading = false }
+        }
 
         struct Input: Encodable {
             let status: String?
@@ -127,9 +132,12 @@ final class MeetingsService {
                 "meet.listMeetings",
                 input: Input(status: status, search: search, limit: 100)
             )
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             meetings = response.meetings
             loadError = nil
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
             AppLogger.shared.log("[MeetingsService] Failed to load meetings: \(error)")
             loadError = error.localizedDescription
         }

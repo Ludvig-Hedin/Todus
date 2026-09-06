@@ -15,11 +15,6 @@ struct EmailComposeView: View {
     /// Attachment filenames carried over from CreateSheet. Surfaced in the
     /// compose UI as chips and uploaded inline (base64) with the send.
     @State private var seededAttachmentNames: [String] = []
-    @State private var pendingAttachmentRemovals: Set<String> = []
-    /// Filenames imported inside THIS composer session (vs seeded from
-    /// CreateSheet). Deleted from disk if the user cancels the compose so
-    /// abandoned imports don't leak.
-    @State private var sessionAddedAttachments: Set<String> = []
     /// In-composer attachment chooser + pickers.
     @State private var isShowingAttachmentOptions = false
     @State private var isShowingFilePicker = false
@@ -54,6 +49,8 @@ struct EmailComposeView: View {
     @State private var showAIDraft = false
     /// Debounce task for draft autosave — re-armed on every field change.
     @State private var autosaveTask: Task<Void, Never>?
+    @State private var autosaveFinished = false
+    @State private var didRestoreAutosave = false
     /// Stable identifier for this compose draft. Replies key off the thread/message,
     /// new emails get a fresh UUID so several windows of the same composition don't collide.
     @State private var draftStorageKey: String
@@ -97,11 +94,13 @@ struct EmailComposeView: View {
         replyAll: Bool = false,
         ownedAddresses: Set<String> = []
     ) {
+        let replyAddresses = Self.tokenizeRecipients(message.replyTo ?? "")
+            .filter { $0.contains("@") }
+        let toAddresses = replyAddresses.isEmpty ? [message.from.email] : replyAddresses
         var ccAddresses: [String] = []
         if replyAll {
             let normalizedOwned = Set(ownedAddresses.map { $0.lowercased() })
-            let senderLower = message.from.email.lowercased()
-            var seen = Set<String>([senderLower])
+            var seen = Set(toAddresses.map { $0.lowercased() })
             seen.formUnion(normalizedOwned)
             for addr in message.to + (message.cc ?? []) {
                 let lower = addr.email.lowercased()
@@ -111,14 +110,15 @@ struct EmailComposeView: View {
             }
         }
         let replyDraft = EmailDraft(
-            to: [message.from.email],
+            to: toAddresses,
             cc: ccAddresses,
             // Case-insensitive so an existing "RE:" / "re:" prefix isn't double-stamped
             // into "Re: RE: …". Mirrors `forwardSubject`'s lowercased "fwd:" check.
             subject: message.subject.lowercased().hasPrefix("re:") ? message.subject : "Re: \(message.subject)",
             body: body ?? "",
             replyToThreadId: threadId,
-            replyToMessageId: message.id
+            replyToMessageId: message.messageId,
+            replyReferences: message.references
         )
         _draft = State(initialValue: replyDraft)
         // Reply-all expands the CC row by default so the user sees who'll be looped in.
@@ -242,11 +242,6 @@ struct EmailComposeView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        // Files imported in this composer session were never
-                        // persisted anywhere — clean them up on abandon.
-                        for name in sessionAddedAttachments {
-                            AttachmentService.shared.delete(filename: name)
-                        }
                         dismiss()
                     }
                     .font(.system(size: 16, weight: .medium))
@@ -303,7 +298,8 @@ struct EmailComposeView: View {
                                 attachmentNames: seededAttachmentNames
                             )
                             if success {
-                                deletePendingAttachments()
+                                autosaveFinished = true
+                                autosaveTask?.cancel()
                                 // Clear the autosaved draft once it's safely on the wire
                                 clearAutosavedDraft()
                                 // Bump a counter so the .sensoryFeedback modifier below
@@ -410,6 +406,8 @@ struct EmailComposeView: View {
             .onChange(of: draft.bcc) { scheduleAutosave() }
             .onChange(of: draft.subject) { scheduleAutosave() }
             .onChange(of: draft.body) { scheduleAutosave() }
+            .onChange(of: draft.fromConnectionId) { scheduleAutosave() }
+            .onChange(of: seededAttachmentNames) { scheduleAutosave() }
             // Flush the pending debounce immediately when the app moves off-screen.
             // The 1s `Task.sleep` in scheduleAutosave is cancelled when the scene
             // suspends, so a typed-but-not-yet-saved draft would otherwise be lost
@@ -784,8 +782,7 @@ struct EmailComposeView: View {
         .padding(.vertical, 12)
     }
 
-    /// Horizontal scroll of seeded attachment chips. Tapping the X removes
-    /// the chip from the draft immediately, but defers file deletion until send succeeds.
+    /// Attachment removal changes this draft's references and preserves shared files.
     private var attachmentChipsRow: some View {
         VStack(alignment: .leading, spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -834,14 +831,6 @@ struct EmailComposeView: View {
         ) { filename in
             Button("Remove", role: .destructive) {
                 seededAttachmentNames.removeAll { $0 == filename }
-                if sessionAddedAttachments.contains(filename) {
-                    // Imported in this composer session and referenced nowhere
-                    // else — delete now instead of leaking the file.
-                    sessionAddedAttachments.remove(filename)
-                    AttachmentService.shared.delete(filename: filename)
-                } else {
-                    pendingAttachmentRemovals.insert(filename)
-                }
                 attachmentPendingRemoval = nil
             }
             Button("Cancel", role: .cancel) { attachmentPendingRemoval = nil }
@@ -850,11 +839,9 @@ struct EmailComposeView: View {
         }
     }
 
-    /// Appends a freshly-imported attachment to the chip row, tracking it as
-    /// session-added so Cancel/remove can clean the file up.
+    /// Keeps file references with the draft; files can also belong to other drafts.
     private func appendComposerAttachment(_ filename: String) {
         seededAttachmentNames.append(filename)
-        sessionAddedAttachments.insert(filename)
         AppHaptic.light.play()
     }
 
@@ -1038,6 +1025,7 @@ struct EmailComposeView: View {
     /// Schedules a debounced autosave. Cancels any in-flight autosave task so we
     /// only commit once typing settles down (1s).
     private func scheduleAutosave() {
+        guard !autosaveFinished else { return }
         autosaveTask?.cancel()
         autosaveTask = Task {
             try? await Task.sleep(for: .milliseconds(1000))
@@ -1050,12 +1038,14 @@ struct EmailComposeView: View {
     /// Stored as a small dictionary of strings so we don't depend on Codable
     /// conformance from the shared EmailDraft model.
     private func persistAutosaveSnapshot() {
+        guard !autosaveFinished else { return }
         // Don't persist a fully empty draft — there's nothing to recover.
         let isEmpty = draft.to.allSatisfy(\.isEmpty)
             && draft.cc.allSatisfy(\.isEmpty)
             && draft.bcc.allSatisfy(\.isEmpty)
             && draft.subject.isEmpty
             && draft.body.isEmpty
+            && seededAttachmentNames.isEmpty
         if isEmpty {
             clearAutosavedDraft()
             return
@@ -1066,6 +1056,7 @@ struct EmailComposeView: View {
             "bcc": draft.bcc,
             "subject": draft.subject,
             "body": draft.body,
+            "attachmentNames": seededAttachmentNames,
             "savedAt": Date().timeIntervalSince1970,
         ]
         // Persist the chosen send account so reopening a backgrounded draft doesn't
@@ -1080,6 +1071,8 @@ struct EmailComposeView: View {
     /// supplied values take precedence (we only fill empty fields) so passing an
     /// explicit subject/body via `init(to:subject:body:)` still wins.
     private func restoreAutosavedDraft() {
+        guard !didRestoreAutosave else { return }
+        didRestoreAutosave = true
         migrateLegacyAutosaveIfNeeded()
         guard let payload = UserDefaults.standard.dictionary(forKey: autosaveKey) else { return }
         if draft.to.isEmpty || (draft.to.first ?? "").isEmpty,
@@ -1101,6 +1094,10 @@ struct EmailComposeView: View {
         // Restore the previously chosen send account before onAppear's default-fill runs.
         if draft.fromConnectionId == nil, let saved = payload["fromConnectionId"] as? String, !saved.isEmpty {
             draft.fromConnectionId = saved
+        }
+        if let saved = payload["attachmentNames"] as? [String] {
+            var seen = Set(seededAttachmentNames)
+            seededAttachmentNames.append(contentsOf: saved.filter { seen.insert($0).inserted })
         }
     }
 
@@ -1134,13 +1131,6 @@ struct EmailComposeView: View {
         // Always remove legacy keys so they don't leak into UserDefaults forever.
         defaults.removeObject(forKey: replyAllKey)
         defaults.removeObject(forKey: replyKey)
-    }
-
-    private func deletePendingAttachments() {
-        for filename in pendingAttachmentRemovals {
-            AttachmentService.shared.delete(filename: filename)
-        }
-        pendingAttachmentRemovals.removeAll()
     }
 
     /// Per-user-scoped autosave key. Drafts written under one signed-in account

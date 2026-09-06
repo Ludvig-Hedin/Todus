@@ -37,6 +37,8 @@ drift, broken relative links, empty lifecycle folders).
 
 | Doc | Covers |
 |-----|--------|
+| [../PRODUCT.md](../PRODUCT.md) | Existing product and native design context for audits |
+| [audits/native-readiness-notion-mail-2026-09-06.md](audits/native-readiness-notion-mail-2026-09-06.md) | Native parity, Notion Mail comparison, repaired bugs and daily-use acceptance gaps |
 | [ios-followup-tasks.md](ios-followup-tasks.md) | Agent-ready specs for the iOS follow-up work from the 2026-07-07/08 triple audit |
 | [testflight-checklist.md](testflight-checklist.md) | TestFlight submission checklist |
 | [agent-ops-system-setup-prompt.md](agent-ops-system-setup-prompt.md) | The portable prompt that created `backlog/`, `user-tasks/`, `changelog/`, `docs/agent-memory/` and the governance rules |

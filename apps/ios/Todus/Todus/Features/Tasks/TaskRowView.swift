@@ -25,8 +25,7 @@ struct TaskRowView: View {
         } label: {
             HStack(alignment: .center, spacing: 10) {
                 // Checkbox — isolated tap target, vertically centered with the text block.
-                // Frame stays 40×40 for the HIG minimum hit area; only the glyph size
-                // changes.
+                // Keep the full label tappable when the icon is small.
                 Button(action: { toggleCheckbox() }) {
                     Image(systemName: task.completed ? "checkmark.circle.fill" : "circle")
                         .scaledFont(size: 20, weight: .medium)
@@ -34,10 +33,10 @@ struct TaskRowView: View {
                         // Bounce the glyph on toggle to pair with the completion haptic.
                         // Feed a constant when reduce-motion is on so the effect never fires.
                         .symbolEffect(.bounce, value: reduceMotion ? false : task.completed)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(width: 40, height: 40)
-                .contentShape(Rectangle())
                 .accessibilityLabel(task.completed ? "Mark task incomplete" : "Mark task complete")
 
                 VStack(alignment: .leading, spacing: 4) {

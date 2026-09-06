@@ -1350,10 +1350,12 @@ struct MacCalendarView: View {
     @ViewBuilder
     private func eventContextMenu(_ event: CalendarEvent) -> some View {
         // Primary action: native in-app editor (matches the left-click behavior).
-        Button {
-            openEditEvent(event)
-        } label: {
-            Label("Edit Event…", systemImage: "square.and.pencil")
+        if event.isWritable {
+            Button {
+                openEditEvent(event)
+            } label: {
+                Label("Edit Event…", systemImage: "square.and.pencil")
+            }
         }
 
         // Quick read-only summary popover — preserves the old tap-to-show-info
