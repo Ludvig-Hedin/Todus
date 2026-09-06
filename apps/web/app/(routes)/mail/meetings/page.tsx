@@ -107,14 +107,19 @@ export default function MeetingsPage() {
   const [statusFilter, setStatusFilter] = useState<MeetingStatus | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const { data, isLoading } = useQuery(
+  const { data, isLoading, isError, refetch, isRefetching } = useQuery(
     trpc.meet.listMeetings.queryOptions({
       status: statusFilter === 'all' ? undefined : statusFilter,
-      search: searchQuery || undefined,
+      search: searchQuery.trim() || undefined,
       limit: 100,
     }),
   );
   const meetings = useMemo(() => data?.meetings ?? [], [data]);
+  const hasFilters = statusFilter !== 'all' || searchQuery.trim().length > 0;
+  const clearFilters = () => {
+    setStatusFilter('all');
+    setSearchQuery('');
+  };
 
   const syncMutation = useMutation(trpc.meet.syncFromCalendar.mutationOptions());
 
@@ -139,24 +144,28 @@ export default function MeetingsPage() {
     const today: Meeting[] = [];
     const thisWeek: Meeting[] = [];
     const earlier: Meeting[] = [];
+    const upcoming: Meeting[] = [];
+    const now = new Date();
     for (const m of meetings) {
       const date = new Date(m.startsAt);
       if (isToday(date)) today.push(m);
       else if (isThisWeek(date)) thisWeek.push(m);
+      else if (date > now) upcoming.push(m);
       else earlier.push(m);
     }
-    return { today, thisWeek, earlier };
+    upcoming.sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime());
+    return { today, thisWeek, upcoming, earlier };
   }, [meetings]);
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="bg-background flex h-full min-h-0 min-w-0 flex-col">
       {/* Header — matches settings content header: slim bar, border-border/60 */}
       <div className="flex items-center justify-between border-b border-border/60 px-5 py-3">
         <h1 className="text-[15px] font-semibold tracking-tight">Meetings</h1>
         <Button
           variant="ghost"
           size="sm"
-          className="h-7 gap-1.5 text-xs text-muted-foreground"
+          className="gap-1.5 text-xs text-muted-foreground"
           onClick={handleSync}
           disabled={syncMutation.isPending}
         >
@@ -168,24 +177,29 @@ export default function MeetingsPage() {
       </div>
 
       {/* Search + filters — compact, no heavy dividers */}
-      <div className="flex items-center gap-2 border-b border-border/60 px-5 py-2">
-        <div className="relative flex-1">
+      <div className="flex min-w-0 flex-col gap-2 border-b border-border/60 px-4 py-3 sm:flex-row sm:items-center sm:px-5">
+        <div className="relative min-w-0 flex-1">
           <Search className="text-muted-foreground/60 absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2" />
           <Input
+            aria-label="Search meetings"
             placeholder="Search meetings…"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="h-7 border-none bg-accent/40 pl-7 text-[13px] shadow-none placeholder:text-muted-foreground/50 focus-visible:ring-0"
+            className="h-9 bg-accent/40 pl-7 text-[13px] shadow-none"
           />
         </div>
-        <div className="flex gap-0.5" role="group" aria-label="Filter meetings by status">
+        <div
+          className="flex max-w-full shrink-0 gap-1 overflow-x-auto pb-1 sm:pb-0"
+          role="group"
+          aria-label="Filter meetings by status"
+        >
           {FILTER_OPTIONS.map((opt) => (
             <button
               type="button"
               key={opt.value}
               aria-pressed={statusFilter === opt.value}
               className={cn(
-                'rounded-md px-2 py-1 text-[11px] font-medium tracking-tight transition-colors',
+                'min-h-9 shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors duration-(--motion-duration-fast)',
                 'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 statusFilter === opt.value
                   ? 'bg-accent text-foreground'
@@ -199,14 +213,48 @@ export default function MeetingsPage() {
         </div>
       </div>
 
+      {isError && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 border-b px-5 py-3">
+          <AlertCircle className="text-destructive h-4 w-4 shrink-0" aria-hidden />
+          <p className="min-w-0 flex-1 text-sm">
+            {meetings.length > 0 ? 'Could not refresh meetings.' : 'Could not load meetings.'}
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void refetch()}
+            disabled={isRefetching}
+          >
+            {isRefetching ? 'Retrying…' : 'Retry'}
+          </Button>
+        </div>
+      )}
+
       {/* Meeting list */}
-      <div className="flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {isLoading ? (
-          <div className="flex items-center justify-center py-20">
-            <Loader2 className="text-muted-foreground/50 h-5 w-5 animate-spin" />
+          <div
+            role="status"
+            className="text-muted-foreground flex items-center justify-center gap-2 py-20 text-sm"
+          >
+            <Loader2 className="h-5 w-5 animate-spin" aria-hidden />
+            Loading meetings…
           </div>
         ) : meetings.length === 0 ? (
-          <EmptyState onSync={handleSync} isSyncing={syncMutation.isPending} />
+          isError ? null : hasFilters ? (
+            <div className="flex flex-col items-center gap-3 px-5 py-20 text-center">
+              <Search className="text-muted-foreground h-5 w-5" aria-hidden />
+              <p className="text-sm font-medium">No matching meetings</p>
+              <p className="text-muted-foreground text-sm">
+                Try another search or clear your filters.
+              </p>
+              <Button variant="outline" size="sm" onClick={clearFilters}>
+                Clear filters
+              </Button>
+            </div>
+          ) : (
+            <EmptyState onSync={handleSync} isSyncing={syncMutation.isPending} />
+          )
         ) : (
           <div className="px-2 py-2">
             {grouped.today.length > 0 && (
@@ -214,6 +262,9 @@ export default function MeetingsPage() {
             )}
             {grouped.thisWeek.length > 0 && (
               <MeetingSection title="This week" meetings={grouped.thisWeek} />
+            )}
+            {grouped.upcoming.length > 0 && (
+              <MeetingSection title="Upcoming" meetings={grouped.upcoming} />
             )}
             {grouped.earlier.length > 0 && (
               <MeetingSection title="Earlier" meetings={grouped.earlier} />
@@ -256,7 +307,7 @@ function MeetingRow({ meeting }: { meeting: Meeting }) {
       to={`/mail/meetings/${meeting.id}`}
       className={cn(
         'group mx-1 flex items-center gap-3 rounded-lg px-3 py-2',
-        'transition-colors hover:bg-accent/60',
+        'transition-colors duration-(--motion-duration-fast) hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
       )}
     >
       {/* Status dot — tiny, like the unread indicator in mail list */}
@@ -302,12 +353,12 @@ function EmptyState({
       </div>
       <p className="text-[13px] font-medium tracking-tight">No meetings yet</p>
       <p className="mt-1 max-w-[280px] text-[12px] leading-relaxed text-muted-foreground">
-        Sync your calendar to import meetings. They&apos;ll be recorded automatically.
+        Sync your calendar to import meetings. Recording follows your meeting settings.
       </p>
       <Button
         variant="outline"
         size="sm"
-        className="mt-4 h-7 gap-1.5 text-xs"
+        className="mt-4 gap-1.5 text-xs"
         onClick={onSync}
         disabled={isSyncing}
       >

@@ -63,11 +63,12 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { useTRPC } from '@/providers/query-provider';
+import { useTRPC, useTRPCClient } from '@/providers/query-provider';
+import { useSearchParams } from 'react-router';
 import { BackgroundRefreshIndicator } from '@/components/ui/background-refresh-indicator';
 import { removeTaskFromTaskCaches, upsertTaskInTaskCaches } from '@/lib/task-cache';
 import { Textarea } from '@/components/ui/textarea';
@@ -189,6 +190,9 @@ const defaultForm: TaskFormData = {
 export default function TasksPage() {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
+  const trpcClient = useTRPCClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTaskId = searchParams.get('taskId');
 
   const [viewMode, setViewModeState] = useState<ViewMode>(() =>
     readPref<ViewMode>(PREF_VIEW_MODE_KEY, ['list', 'board', 'table', 'dates'] as const, 'list'),
@@ -253,6 +257,46 @@ export default function TasksPage() {
 
   // Task detail sheet
   const [detailTask, setDetailTask] = useState<Task | null>(null);
+  const openedTaskId = useRef<string | null>(null);
+  const linkedTask = useQuery({
+    queryKey: ['task-detail-link', requestedTaskId],
+    enabled: !!requestedTaskId,
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      // The API has no get-by-id. Read pages only for an explicit task link.
+      for (let offset = 0; ; offset += 500) {
+        signal.throwIfAborted();
+        const page = await trpcClient.tasks.list.query({ limit: 500, offset }, { signal });
+        const found = page.tasks.find((task) => task.id === requestedTaskId);
+        if (found) return found;
+        if (page.tasks.length < 500) return null;
+      }
+    },
+  });
+  useEffect(() => {
+    if (openedTaskId.current && openedTaskId.current !== requestedTaskId) {
+      openedTaskId.current = null;
+      setDetailTask(null);
+    }
+    if (!requestedTaskId) return;
+    if (linkedTask.data && openedTaskId.current !== requestedTaskId) {
+      openedTaskId.current = requestedTaskId;
+      setDetailTask(linkedTask.data);
+    }
+  }, [requestedTaskId, linkedTask.data]);
+
+  const closeDetail = () => {
+    setDetailTask(null);
+    if (!requestedTaskId) return;
+    setSearchParams(
+      (params) => {
+        const next = new URLSearchParams(params);
+        next.delete('taskId');
+        return next;
+      },
+      { replace: true },
+    );
+  };
 
   // Folder dialog
   const [folderDialogOpen, setFolderDialogOpen] = useState(false);
@@ -349,6 +393,7 @@ export default function TasksPage() {
     ...trpc.tasks.update.mutationOptions(),
     onSuccess: ({ task }) => {
       upsertTaskInTaskCaches(queryClient, task);
+      setDetailTask((current) => (current?.id === task.id ? task : current));
     },
   });
   const rawDeleteMutation = useMutation({
@@ -721,6 +766,34 @@ export default function TasksPage() {
         </div>
       </div>
 
+      {requestedTaskId && !linkedTask.data && (
+        <div
+          role={linkedTask.isError ? 'alert' : 'status'}
+          className="flex flex-wrap items-center gap-3 border-b px-5 py-3 text-sm"
+        >
+          <p className="min-w-0 flex-1">
+            {linkedTask.isError
+              ? 'Could not load this task.'
+              : linkedTask.isSuccess
+                ? 'This task is no longer available.'
+                : 'Loading task…'}
+          </p>
+          {linkedTask.isError && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void linkedTask.refetch()}
+              disabled={linkedTask.isFetching}
+            >
+              {linkedTask.isFetching ? 'Retrying…' : 'Retry'}
+            </Button>
+          )}
+          <Button variant="ghost" size="sm" onClick={closeDetail}>
+            Dismiss
+          </Button>
+        </div>
+      )}
+
       {/* ── Non-task members of the selected folder (saved emails/events/docs/chats) ── */}
       {activeFolderId ? <FolderContents folderId={activeFolderId} /> : null}
 
@@ -875,17 +948,15 @@ export default function TasksPage() {
       <Sheet
         modal={false}
         open={!!detailTask}
-        onOpenChange={(open) => !open && setDetailTask(null)}
+        onOpenChange={(open) => !open && closeDetail()}
       >
         <SheetContent
           side="right"
           hideOverlay
-          // Side panel: stays interactive with the rest of the page, no outside-click close,
-          // no scroll lock, no Escape close — closes only via the explicit Close button.
+          // Keep the page interactive; use Close or Escape to dismiss the panel.
           onPointerDownOutside={(e) => e.preventDefault()}
           onInteractOutside={(e) => e.preventDefault()}
-          onEscapeKeyDown={(e) => e.preventDefault()}
-          className="w-[400px] overflow-y-auto sm:max-w-[400px]"
+          className="w-full overflow-y-auto sm:max-w-[400px]"
         >
           {detailTask && (
             <TaskDetailPanel
@@ -895,7 +966,7 @@ export default function TasksPage() {
               onToggle={handleToggle}
               onDelete={(id) => {
                 deleteMutation.mutate({ id });
-                setDetailTask(null);
+                closeDetail();
               }}
             />
           )}
@@ -1687,8 +1758,13 @@ function TaskDetailPanel({
 
   return (
     <>
-      <SheetHeader className="mb-4">
+      <SheetHeader className="mb-4 flex-row items-center justify-between space-y-0">
         <SheetTitle className="text-left">Task Details</SheetTitle>
+        <SheetClose asChild>
+          <Button variant="ghost" size="icon" aria-label="Close task details">
+            <X className="h-4 w-4" />
+          </Button>
+        </SheetClose>
       </SheetHeader>
 
       <div className="flex flex-col gap-4">
@@ -1747,7 +1823,9 @@ function TaskDetailPanel({
           {task.dueDate && (
             <div className="flex items-center justify-between">
               <span className="text-muted-foreground text-xs">Due date</span>
-              <span className="text-xs font-medium">{format(new Date(task.dueDate), 'PPP')}</span>
+              <span className="text-right text-xs font-medium">
+                {format(new Date(task.dueDate), "PPP 'at' HH:mm")}
+              </span>
             </div>
           )}
           {folder && (
@@ -1820,7 +1898,7 @@ function TaskDialog({
         onPointerDownOutside={(e) => e.preventDefault()}
         onInteractOutside={(e) => e.preventDefault()}
         onEscapeKeyDown={(e) => e.preventDefault()}
-        className="flex w-[420px] flex-col gap-0 overflow-y-auto p-0 sm:max-w-[420px]"
+        className="flex w-full flex-col gap-0 overflow-y-auto p-0 sm:max-w-[420px]"
       >
         <SheetHeader className="border-b px-6 py-4">
           <SheetTitle>{editingTask ? 'Edit task' : 'New task'}</SheetTitle>
@@ -1916,7 +1994,14 @@ function TaskDialog({
                   mode="single"
                   selected={form.dueDate}
                   onSelect={(d) => {
-                    setForm((f) => ({ ...f, dueDate: d }));
+                    setForm((f) => {
+                      if (!d) return { ...f, dueDate: undefined };
+                      const dueDate = new Date(d);
+                      if (f.dueDate) {
+                        dueDate.setHours(f.dueDate.getHours(), f.dueDate.getMinutes(), 0, 0);
+                      }
+                      return { ...f, dueDate };
+                    });
                     setCalendarOpen(false);
                   }}
                   initialFocus
@@ -1939,6 +2024,30 @@ function TaskDialog({
               </PopoverContent>
             </Popover>
           </div>
+          {form.dueDate && (
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="task-due-time" className="text-muted-foreground text-xs font-medium">
+                Due time
+              </label>
+              <Input
+                id="task-due-time"
+                type="time"
+                value={format(form.dueDate, 'HH:mm')}
+                onChange={(event) => {
+                  const value = event.currentTarget.value;
+                  if (!/^\d{2}:\d{2}$/.test(value)) return;
+                  const [hours, minutes] = value.split(':').map(Number);
+                  setForm((f) => {
+                    if (!f.dueDate) return f;
+                    const dueDate = new Date(f.dueDate);
+                    dueDate.setHours(hours, minutes, 0, 0);
+                    return { ...f, dueDate };
+                  });
+                }}
+                className="h-9"
+              />
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end gap-2 border-t px-6 py-4">

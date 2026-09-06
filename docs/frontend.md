@@ -57,3 +57,21 @@ bun run --filter=@zero/web deploy   # wrangler deploy  ← use this to ship apps
 ## Design system
 
 Web tokens live in `apps/web/app/globals.css` (single source of truth for web). Cross-platform canonical reference: [`../DESIGN_SYSTEM.md`](../DESIGN_SYSTEM.md). The `/settings/design-system` viewer is gated to `VITE_TODUS_ALLOWLISTED_EMAILS`.
+
+## Web parity and responsive behavior (2026-09-06)
+
+The mail shell provides phone navigation for Home, Tasks, Calendar, Meetings, Docs,
+Search, and Chat. Content stays within the viewport beside the desktop sidebar.
+Docs uses a page drawer on phones and resizable panels on desktop. Saves serialize
+full document snapshots, expose save status and Retry, and delay route changes until
+the save succeeds. Browser close prompts while edits are pending; forced termination
+is not a durable offline save mechanism.
+
+Tasks support due times and `?taskId=` detail links with loading and retry states.
+Calendar reads secondary calendars per account, retains the event account for writes,
+and fetches the selected grid range. The Dates drawer leaves room for the grid on
+phones. Meetings separates query failure from empty results and places future dates
+under Upcoming. Home includes overdue tasks before today's work.
+
+See the [comparison and screenshot evidence](audits/web-parity-2026-09-06.md) for
+verified behavior and remaining backend/native limits.

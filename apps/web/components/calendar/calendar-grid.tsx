@@ -200,17 +200,47 @@ export function CalendarGrid(props: CalendarGridProps) {
 
 function DayView({
   events,
+  tasks,
   selectedDate,
   onCreateAt,
   onEventClick,
+  onTaskClick,
 }: CalendarGridProps) {
   const day = startOfDay(selectedDate);
 
   const { timed, allDay } = useMemo(() => splitEventsForDay(events, day), [events, day]);
+  const dueTasks = (tasks ?? []).filter(
+    (task) => task.dueDate && isSameDay(new Date(task.dueDate), day),
+  );
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
       <DayHeader date={selectedDate} />
+      {dueTasks.length > 0 && (
+        <section aria-label="Due tasks" className="shrink-0 border-b px-4 py-2">
+          <h3 className="text-muted-foreground mb-1 text-xs font-medium">Due tasks</h3>
+          <div className="flex max-h-32 flex-col overflow-y-auto">
+            {dueTasks.map((task) => (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() => onTaskClick?.(task.id)}
+                className={cn(
+                  'hover:bg-accent focus-visible:ring-ring flex items-center gap-3 rounded px-2 py-1.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset',
+                  task.status === 'done' && 'text-muted-foreground line-through',
+                )}
+              >
+                <span className="min-w-0 flex-1 truncate">{task.title}</span>
+                {task.dueDate && format(new Date(task.dueDate), 'HH:mm') !== '00:00' && (
+                  <span className="text-muted-foreground shrink-0 tabular-nums">
+                    {format(new Date(task.dueDate), 'HH:mm')}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
       <AllDayStrip
         events={allDay}
         gutter={TIME_GUTTER}
@@ -571,31 +601,30 @@ function MonthView({
           const overflow = items.length - shown.length;
 
           return (
-            <button
+            <div
               key={key}
-              type="button"
-              onClick={() => {
-                onSelectDate(day);
-                if (onCreateAt && !inMonth) {
-                  // Clicking an out-of-month day jumps the selection; on
-                  // double-tap behavior the parent re-renders into that month.
-                }
-              }}
-              onDoubleClick={() => {
-                if (onCreateAt) {
-                  const start = startOfDay(day);
-                  const end = new Date(start.getTime() + 60 * 60 * 1000);
-                  onCreateAt(start, end);
-                }
-              }}
               className={cn(
-                'group relative flex flex-col gap-1 overflow-hidden border-b border-r p-1.5 text-left transition-colors',
-                'hover:bg-accent/30 focus-visible:bg-accent/40 focus-visible:outline-none',
+                'group relative flex min-w-0 flex-col gap-1 overflow-hidden border-b border-r p-1.5 text-left transition-colors',
+                'hover:bg-accent/30',
                 !inMonth && 'bg-muted/10 text-muted-foreground',
                 selected && 'ring-2 ring-inset ring-[var(--mainBlue)]/50',
               )}
             >
-              <div className="flex items-center justify-between">
+              <button
+                type="button"
+                aria-label={format(day, 'EEEE, MMMM d, yyyy')}
+                aria-pressed={selected}
+                onClick={() => onSelectDate(day)}
+                onDoubleClick={() => {
+                  if (onCreateAt) {
+                    const start = startOfDay(day);
+                    const end = new Date(start.getTime() + 60 * 60 * 1000);
+                    onCreateAt(start, end);
+                  }
+                }}
+                className="focus-visible:ring-ring absolute inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset"
+              />
+              <div className="pointer-events-none relative flex items-center justify-between">
                 <span
                   className={cn(
                     'flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold',
@@ -605,7 +634,7 @@ function MonthView({
                   {format(day, 'd')}
                 </span>
               </div>
-              <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-hidden">
+              <div className="pointer-events-none relative flex min-h-0 flex-1 flex-col gap-0.5 overflow-hidden">
                 {shown.map((item) => (
                   <button
                     key={`${item.kind}-${item.id}`}
@@ -617,7 +646,7 @@ function MonthView({
                     }}
                     title={item.title}
                     className={cn(
-                      'line-clamp-1 rounded px-1 py-0.5 text-left text-[10px] font-medium',
+                      'pointer-events-auto focus-visible:ring-ring line-clamp-1 rounded px-1 py-0.5 text-left text-[10px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset',
                       item.kind === 'event'
                         ? 'text-white'
                         : 'bg-accent text-accent-foreground',
@@ -639,13 +668,13 @@ function MonthView({
                       onSelectDate(day);
                       onModeChange?.('day');
                     }}
-                    className="text-muted-foreground hover:text-foreground text-left text-[10px] font-medium"
+                    className="text-muted-foreground hover:text-foreground focus-visible:ring-ring pointer-events-auto rounded text-left text-[10px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset"
                   >
                     +{overflow} more
                   </button>
                 )}
               </div>
-            </button>
+            </div>
           );
         })}
       </div>

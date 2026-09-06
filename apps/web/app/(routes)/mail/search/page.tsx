@@ -218,7 +218,7 @@ export default function SearchPage() {
   ];
 
   return (
-    <div className="bg-background flex h-screen flex-col overflow-hidden">
+    <div className="bg-background flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
       {/* Header */}
       <div className="border-b px-6 py-4">
         <h1 className="mb-3 text-xl font-semibold tracking-tight">Search</h1>
@@ -236,9 +236,9 @@ export default function SearchPage() {
 
       {/* Tabs — only shown when there are results */}
       {debouncedQuery.length > 0 && !showPlaceholder && (
-        <div className="border-b px-6 py-2">
+        <div className="shrink-0 overflow-x-auto border-b px-4 py-2 sm:px-6">
           <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)}>
-            <TabsList className="h-8">
+            <TabsList className="h-9 w-max">
               {tabs.map((t) => (
                 <TabsTrigger key={t.value} value={t.value} className="px-3 text-xs">
                   {t.label} {t.count > 0 && `(${t.count})`}

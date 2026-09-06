@@ -142,7 +142,7 @@ export default function HomePage() {
   // Tasks — fetch all, filter client-side for "today or pending"
   const { data: tasksData, isLoading: tasksLoading, isFetching: isFetchingTasks } = useQuery(
     trpc.tasks.list.queryOptions(
-      { limit: 100 },
+      { limit: 500 },
       {
         staleTime: 1000 * 60 * 5,
         refetchOnMount: false,
@@ -153,12 +153,18 @@ export default function HomePage() {
 
   const todayTasks = useMemo(() => {
     const tasks = tasksData?.tasks ?? [];
+    const todayEnd = endOfDay(new Date()).getTime();
     return tasks
-      .filter((t) => {
-        if (t.status === 'done') return false;
-        if (t.dueDate && isToday(new Date(t.dueDate))) return true;
-        if (!t.dueDate && t.status === 'todo') return true;
-        return false;
+      .filter((task) => {
+        if (task.status === 'done') return false;
+        if (!task.dueDate) return task.status === 'todo' || task.status === 'doing';
+        return new Date(task.dueDate).getTime() <= todayEnd;
+      })
+      .sort((a, b) => {
+        const aDue = a.dueDate ? new Date(a.dueDate).getTime() : Number.POSITIVE_INFINITY;
+        const bDue = b.dueDate ? new Date(b.dueDate).getTime() : Number.POSITIVE_INFINITY;
+        if (aDue !== bDue) return aDue - bDue;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
       })
       .slice(0, 5);
   }, [tasksData]);

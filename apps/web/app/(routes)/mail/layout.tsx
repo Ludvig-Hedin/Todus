@@ -4,8 +4,10 @@ import { useActiveConnection } from '@/hooks/use-connections';
 import { OnboardingWrapper } from '@/components/onboarding';
 import AIToggleButton from '@/components/ai-toggle-button';
 import { AppSidebar } from '@/components/ui/app-sidebar';
-import { useAISidebar } from '@/hooks/use-ai-sidebar';
+import { SidebarTrigger } from '@/components/ui/sidebar';
 import { writeLastMailRoute } from '@/lib/launch-route';
+import { navigationConfig } from '@/config/navigation';
+import { useAISidebar } from '@/hooks/use-ai-sidebar';
 import { Outlet, useLocation } from 'react-router';
 import { lazy, Suspense, useEffect } from 'react';
 
@@ -43,11 +45,27 @@ export default function MailLayout() {
     writeLastMailRoute(`${location.pathname}${location.search}`);
   }, [location.pathname, location.search]);
 
+  const mobileSection = navigationConfig.mail.sections
+    .flatMap((section) => section.items)
+    .find(
+      (item) =>
+        item.id !== 'email' &&
+        (location.pathname === item.url || location.pathname.startsWith(`${item.url}/`)),
+    );
+
   return (
     <>
       <AppSidebar />
-      <div className="bg-sidebar dark:bg-sidebar w-full">
-        <Outlet />
+      <div className="bg-sidebar flex h-dvh min-h-0 min-w-0 flex-1 flex-col">
+        {mobileSection && (
+          <div className="bg-background flex shrink-0 items-center gap-2 border-b px-3 py-2 md:hidden">
+            <SidebarTrigger className="size-10" />
+            <span className="text-sm font-medium">{mobileSection.title}</span>
+          </div>
+        )}
+        <div className="min-h-0 min-w-0 flex-1 overflow-hidden [&>div]:max-h-full">
+          <Outlet />
+        </div>
       </div>
       <OnboardingWrapper />
       <ConnectionWrapper />
