@@ -1,3 +1,4 @@
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import {
   Bell,
   Docx,
@@ -41,6 +42,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { useTRPC, useTRPCClient } from '@/providers/query-provider';
 import { EmailVerificationBadge } from './email-verification-badge';
+import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
 import type { Sender, ParsedMessage, Attachment } from '@/types';
 import { useActiveConnection } from '@/hooks/use-connections';
 import { useAttachments } from '@/hooks/use-attachments';
@@ -59,7 +61,6 @@ import { m } from '@/paraglide/messages';
 import { useParams } from 'react-router';
 import { FileText } from 'lucide-react';
 import { Button } from '../ui/button';
-import { useQueryState } from 'nuqs';
 import { Badge } from '../ui/badge';
 import { format } from 'date-fns';
 import posthog from 'posthog-js';
@@ -347,10 +348,17 @@ const MailAssistantCard = ({
   onAskAI: () => void;
   onResearch: (query: string) => void;
 }) => {
+  const { requestNavigation } = useReplyNavigation();
   const [threadId] = useQueryState('threadId');
-  const [mode, setMode] = useQueryState('mode');
-  const [, setDraftId] = useQueryState('draftId');
-  const [activeReplyId, setActiveReplyId] = useQueryState('activeReplyId');
+  const [mode] = useQueryState('mode');
+  const [activeReplyId] = useQueryState('activeReplyId');
+  const [, setReplyState] = useQueryStates({
+    mode: parseAsString,
+    activeReplyId: parseAsString,
+    replyDraftId: parseAsString,
+    draftId: parseAsString,
+    isComposeOpen: parseAsString,
+  });
   const { data: replyThread, latestDraft, refetch: refetchReplyThread } = useThread(threadId);
   const client = useTRPCClient();
   const queryClient = useQueryClient();
@@ -458,8 +466,13 @@ const MailAssistantCard = ({
     try {
       const result = await applyPreparedAction({ actionId });
       if (result.draftId) {
-        setDraftId(result.draftId);
-        setMode('reply');
+        if (draftRequestRef.current.mode && draftRequestRef.current.activeReplyId) return;
+        await requestNavigation(() => setReplyState((current) => ({
+          draftId: current.isComposeOpen ? current.draftId : null,
+          replyDraftId: result.draftId,
+          mode: 'reply',
+          activeReplyId: replyThread?.latest?.id ?? latestMessage.id,
+        })));
       }
       toast.success(successMessage);
       await assistantQuery.refetch();
@@ -512,11 +525,12 @@ const MailAssistantCard = ({
       const openDraft = async (draftId: string) => {
         await queryClient.fetchQuery(trpc.drafts.get.queryOptions({ id: draftId }));
         if (!isCurrentRequest()) return;
-        await Promise.all([
-          setDraftId(draftId),
-          setMode('reply'),
-          setActiveReplyId(replyMessageId),
-        ]);
+        await requestNavigation(() => setReplyState((current) => ({
+          draftId: current.isComposeOpen ? current.draftId : null,
+          replyDraftId: draftId,
+          mode: 'reply',
+          activeReplyId: replyMessageId,
+        })));
       };
       const findExistingDraft = async () => {
         const refreshed = await refetchReplyThread();
@@ -1252,7 +1266,13 @@ const MoreAboutQuery = ({
 const MailDisplay = ({ emailData, index, totalEmails, demo, threadAttachments }: Props) => {
   const [isCollapsed, setIsCollapsed] = useState<boolean>(false);
   const { data: threadData } = useThread(emailData.threadId ?? null);
-  const { data: messageAttachments } = useAttachments(emailData.id);
+  const {
+    data: messageAttachments,
+    isLoading: attachmentsLoading,
+    isError: attachmentsFailed,
+    isFetching: attachmentsFetching,
+    refetch: retryAttachments,
+  } = useAttachments(emailData.id);
   //   const [unsubscribed, setUnsubscribed] = useState(false);
   //   const [isUnsubscribing, setIsUnsubscribing] = useState(false);
   const [preventCollapse, setPreventCollapse] = useState(false);
@@ -1269,7 +1289,8 @@ const MailDisplay = ({ emailData, index, totalEmails, demo, threadAttachments }:
   const trpc = useTRPC();
   const { toggleOpen: toggleAISidebar } = useAISidebar();
 
-  const [activeReplyId, setActiveReplyId] = useQueryState('activeReplyId');
+  const { requestNavigation } = useReplyNavigation();
+  const [activeReplyId] = useQueryState('activeReplyId');
   const [threadId] = useQueryState('threadId');
   const { labels: threadLabels } = useThreadLabels(
     emailData.tags ? emailData.tags.map((l) => l.id) : [],
@@ -1295,7 +1316,20 @@ const MailDisplay = ({ emailData, index, totalEmails, demo, threadAttachments }:
     [emailData.id, threadData?.latest?.id],
   );
 
-  const [, setMode] = useQueryState('mode');
+  const [, setReplyState] = useQueryStates({
+    mode: parseAsString,
+    activeReplyId: parseAsString,
+    replyDraftId: parseAsString,
+    draftId: parseAsString,
+    isComposeOpen: parseAsString,
+  });
+  const openReply = (mode: 'reply' | 'replyAll' | 'forward') =>
+    requestNavigation(() => setReplyState((current) => ({
+      mode,
+      activeReplyId: emailData.id,
+      replyDraftId: null,
+      draftId: current.isComposeOpen ? current.draftId : null,
+    })));
 
   useEffect(() => {
     if (!demo) {
@@ -2275,6 +2309,19 @@ const MailDisplay = ({ emailData, index, totalEmails, demo, threadAttachments }:
                   />
                 ) : null}
                 {/* mail attachments */}
+                {attachmentsFailed ? (
+                  <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm">
+                    <p role="alert" className="text-destructive">
+                      Attachments could not be loaded in full.
+                    </p>
+                    <Button variant="outline" size="sm" disabled={attachmentsFetching}
+                      onClick={() => void retryAttachments()}>Retry attachments</Button>
+                  </div>
+                ) : attachmentsLoading && emailData.attachments?.length ? (
+                  <p role="status" className="text-muted-foreground px-4 py-3 text-sm">
+                    Loading attachments…
+                  </p>
+                ) : null}
                 {messageAttachments && messageAttachments.length > 0 ? (
                   <div className="mb-4 flex flex-wrap items-center gap-2 px-4 pt-4">
                     {messageAttachments.map((attachment) => (
@@ -2312,8 +2359,7 @@ const MailDisplay = ({ emailData, index, totalEmails, demo, threadAttachments }:
                     onClick={(e) => {
                       e.stopPropagation();
                       setIsCollapsed(false);
-                      setMode('reply');
-                      setActiveReplyId(emailData.id);
+                      void openReply('reply');
                     }}
                     icon={<Reply className="fill-muted-foreground dark:fill-[#9B9B9B]" />}
                     text={m['common.mail.reply']()}
@@ -2323,8 +2369,7 @@ const MailDisplay = ({ emailData, index, totalEmails, demo, threadAttachments }:
                     onClick={(e) => {
                       e.stopPropagation();
                       setIsCollapsed(false);
-                      setMode('replyAll');
-                      setActiveReplyId(emailData.id);
+                      void openReply('replyAll');
                     }}
                     icon={<ReplyAll className="fill-muted-foreground dark:fill-[#9B9B9B]" />}
                     text={m['common.mail.replyAll']()}
@@ -2334,8 +2379,7 @@ const MailDisplay = ({ emailData, index, totalEmails, demo, threadAttachments }:
                     onClick={(e) => {
                       e.stopPropagation();
                       setIsCollapsed(false);
-                      setMode('forward');
-                      setActiveReplyId(emailData.id);
+                      void openReply('forward');
                     }}
                     icon={<Forward className="fill-muted-foreground dark:fill-[#9B9B9B]" />}
                     text={m['common.mail.forward']()}

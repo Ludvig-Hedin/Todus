@@ -25,9 +25,10 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { useConnectionFilter } from '@/providers/connection-filter-provider';
 import { useActiveConnection, useConnections } from '@/hooks/use-connections';
+import { useConnectionFilter } from '@/providers/connection-filter-provider';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useDoState } from '@/components/mail/use-do-state';
@@ -96,6 +97,7 @@ function SyncingStatusIndicator({
 }
 
 export function NavUser() {
+  const { requestNavigation } = useReplyNavigation();
   const { data: session } = useSession();
   const { data } = useConnections();
   const [isRendered, setIsRendered] = useState(false);
@@ -143,20 +145,21 @@ export function NavUser() {
   const handleSetDefault = (connectionId: string) => async () => {
     if (connectionId === activeConnection?.id) return;
 
-    try {
-      setLoading(true, m['common.navUser.switchingAccounts']());
-      setThreadId(null);
-      await setDefaultConnection({ connectionId });
-      queryClient.clear();
-      await queryClient.refetchQueries({ queryKey: trpc.mail.listThreads.infiniteQueryKey() });
-    } catch (error) {
-      console.error('Error switching accounts:', error);
-      toast.error(m['common.navUser.failedToSwitchAccount']());
+    await requestNavigation(async () => {
+      try {
+        setLoading(true, m['common.navUser.switchingAccounts']());
+        setThreadId(null);
+        await setDefaultConnection({ connectionId });
+        await queryClient.resetQueries();
+      } catch (error) {
+        console.error('Error switching accounts:', error);
+        toast.error(m['common.navUser.failedToSwitchAccount']());
 
-      await refetchActiveConnection();
-    } finally {
-      setLoading(false);
-    }
+        await refetchActiveConnection();
+      } finally {
+        setLoading(false);
+      }
+    });
   };
 
   /** Toggle a connection's visibility in the unified view (click behavior) */
@@ -227,7 +230,7 @@ export function NavUser() {
                 </div>
               </DropdownMenuTrigger>
               <DropdownMenuContent
-                className="w-(--radix-dropdown-menu-trigger-width) ml-3 min-w-56 bg-popover font-medium"
+                className="w-(--radix-dropdown-menu-trigger-width) bg-popover ml-3 min-w-56 font-medium"
                 align="end"
                 side={'bottom'}
                 sideOffset={8}
@@ -259,10 +262,7 @@ export function NavUser() {
                         <div className="flex items-center justify-center gap-0.5 text-sm font-medium">
                           {activeAccount.name || session.user.name || 'User'}
                           {isPro && (
-                            <BadgeCheck
-                              className="h-4 w-4 text-background"
-                              fill="#1D9BF0"
-                            />
+                            <BadgeCheck className="text-background h-4 w-4" fill="#1D9BF0" />
                           )}
                         </div>
                         <div className="text-muted-foreground text-xs">{activeAccount.email}</div>
@@ -282,42 +282,42 @@ export function NavUser() {
                       .map((connection) => {
                         const isEnabled = enabledConnectionIds.has(connection.id);
                         return (
-                        <DropdownMenuItem
-                          key={connection.id}
-                          onClick={handleToggleVisibility(connection.id)}
-                          className="flex cursor-pointer items-center gap-3 py-1"
-                          style={{ opacity: isEnabled ? 1 : 0.5 }}
-                        >
-                          <div
-                            className="size-2 shrink-0 rounded-full"
-                            style={{ backgroundColor: connection.color ?? '#007AFF' }}
-                          />
-                          <Avatar className="size-7 rounded-lg">
-                            <AvatarImage
-                              className="rounded-lg"
-                              src={connection.picture || undefined}
-                              alt={connection.name || connection.email}
+                          <DropdownMenuItem
+                            key={connection.id}
+                            onClick={handleToggleVisibility(connection.id)}
+                            className="flex cursor-pointer items-center gap-3 py-1"
+                            style={{ opacity: isEnabled ? 1 : 0.5 }}
+                          >
+                            <div
+                              className="size-2 shrink-0 rounded-full"
+                              style={{ backgroundColor: connection.color ?? '#007AFF' }}
                             />
-                            <AvatarFallback className="rounded-lg text-[10px]">
-                              {(connection.name || connection.email)
-                                .split(' ')
-                                .map((n) => n[0])
-                                .join('')
-                                .toUpperCase()
-                                .slice(0, 2)}
-                            </AvatarFallback>
-                          </Avatar>
-                          <div className="-space-y-0.5">
-                            <p className="text-[12px]">{connection.name || connection.email}</p>
-                            {connection.name && (
-                              <p className="text-muted-foreground text-[11px]">
-                                {connection.email.length > 25
-                                  ? `${connection.email.slice(0, 25)}...`
-                                  : connection.email}
-                              </p>
-                            )}
-                          </div>
-                        </DropdownMenuItem>
+                            <Avatar className="size-7 rounded-lg">
+                              <AvatarImage
+                                className="rounded-lg"
+                                src={connection.picture || undefined}
+                                alt={connection.name || connection.email}
+                              />
+                              <AvatarFallback className="rounded-lg text-[10px]">
+                                {(connection.name || connection.email)
+                                  .split(' ')
+                                  .map((n) => n[0])
+                                  .join('')
+                                  .toUpperCase()
+                                  .slice(0, 2)}
+                              </AvatarFallback>
+                            </Avatar>
+                            <div className="-space-y-0.5">
+                              <p className="text-[12px]">{connection.name || connection.email}</p>
+                              {connection.name && (
+                                <p className="text-muted-foreground text-[11px]">
+                                  {connection.email.length > 25
+                                    ? `${connection.email.slice(0, 25)}...`
+                                    : connection.email}
+                                </p>
+                              )}
+                            </div>
+                          </DropdownMenuItem>
                         );
                       })}
                     <AddConnectionDialog />
@@ -375,7 +375,7 @@ export function NavUser() {
                   <DropdownMenuSeparator className="mt-1" />
                   <DropdownMenuItem onSelect={() => handleThemeToggle()} className="cursor-pointer">
                     <div className="flex w-full items-center gap-2">
-                    {resolvedTheme === 'dark' ? (
+                      {resolvedTheme === 'dark' ? (
                         <MoonIcon className="size-4 opacity-60" />
                       ) : (
                         <SunIcon className="size-4 opacity-60" />
@@ -429,9 +429,9 @@ export function NavUser() {
 
                   return (
                     <ContextMenu key={connection.id}>
-                      <ContextMenuTrigger asChild>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <ContextMenuTrigger asChild>
                             <button
                               type="button"
                               onClick={handleToggleVisibility(connection.id)}
@@ -451,7 +451,10 @@ export function NavUser() {
                                   className="size-7 rounded-[5px]"
                                   style={
                                     isEnabled && data.connections.length > 1
-                                      ? { outline: `2px solid ${connectionColor}`, outlineOffset: '1px' }
+                                      ? {
+                                          outline: `2px solid ${connectionColor}`,
+                                          outlineOffset: '1px',
+                                        }
                                       : undefined
                                   }
                                 >
@@ -471,31 +474,37 @@ export function NavUser() {
                                 </Avatar>
                                 {isDefault && data.connections.length > 1 && (
                                   <Star
-                                    className="absolute -bottom-1.5 -right-1.5 size-3 rounded-full bg-background"
+                                    className="bg-background absolute -bottom-1.5 -right-1.5 size-3 rounded-full"
                                     style={{ fill: connectionColor, color: connectionColor }}
                                   />
                                 )}
                               </div>
                             </button>
-                          </TooltipTrigger>
-                          <TooltipContent className="text-muted-foreground text-xs">
-                            <div>
-                              <p>{connection.email}</p>
-                              {data.connections.length > 1 && (
-                                <p className="text-[10px] opacity-60">
-                                  Click to {isEnabled ? 'hide' : 'show'} · Right-click for more
-                                </p>
-                              )}
-                            </div>
-                          </TooltipContent>
-                        </Tooltip>
-                      </ContextMenuTrigger>
+                          </ContextMenuTrigger>
+                        </TooltipTrigger>
+                        <TooltipContent className="text-muted-foreground text-xs">
+                          <div>
+                            <p>{connection.email}</p>
+                            {data.connections.length > 1 && (
+                              <p className="text-[10px] opacity-60">
+                                Click to {isEnabled ? 'hide' : 'show'} · Right-click for more
+                              </p>
+                            )}
+                          </div>
+                        </TooltipContent>
+                      </Tooltip>
                       <ContextMenuContent>
-                        <ContextMenuItem onClick={handleSetDefault(connection.id)} disabled={isDefault}>
+                        <ContextMenuItem
+                          onClick={handleSetDefault(connection.id)}
+                          disabled={isDefault}
+                        >
                           <Star className="mr-2 size-4" />
                           {isDefault ? 'Default account' : 'Set as default'}
                         </ContextMenuItem>
-                        <ContextMenuItem onClick={handleToggleVisibility(connection.id)} disabled={totalConnections <= 1}>
+                        <ContextMenuItem
+                          onClick={handleToggleVisibility(connection.id)}
+                          disabled={totalConnections <= 1}
+                        >
                           {isEnabled ? 'Hide from inbox' : 'Show in inbox'}
                         </ContextMenuItem>
                       </ContextMenuContent>
@@ -518,7 +527,7 @@ export function NavUser() {
                     </button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent
-                    className="ml-3 min-w-56 bg-popover font-medium"
+                    className="bg-popover ml-3 min-w-56 font-medium"
                     align="end"
                     side={'bottom'}
                     sideOffset={8}
@@ -570,7 +579,7 @@ export function NavUser() {
 
               {isPro ? (
                 <AddConnectionDialog>
-                  <Button className="hover:bg-accent flex h-7 w-7 cursor-pointer items-center justify-center rounded-[5px] border border-dashed bg-transparent px-0 text-foreground/60 transition-colors">
+                  <Button className="hover:bg-accent text-foreground/60 flex h-7 w-7 cursor-pointer items-center justify-center rounded-[5px] border border-dashed bg-transparent px-0 transition-colors">
                     <Plus className="size-4" />
                   </Button>
                 </AddConnectionDialog>
@@ -578,7 +587,7 @@ export function NavUser() {
                 <>
                   <Button
                     onClick={() => setPricingDialog('true')}
-                    className="hover:bg-accent flex h-7 w-7 cursor-pointer items-center justify-center rounded-[5px] border border-dashed bg-transparent px-0 text-foreground/60 transition-colors"
+                    className="hover:bg-accent text-foreground/60 flex h-7 w-7 cursor-pointer items-center justify-center rounded-[5px] border border-dashed bg-transparent px-0 transition-colors"
                   >
                     <Plus className="size-4" />
                   </Button>
@@ -599,7 +608,7 @@ export function NavUser() {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent
-                  className="ml-3 min-w-56 bg-popover font-medium"
+                  className="bg-popover ml-3 min-w-56 font-medium"
                   align="end"
                   side={'bottom'}
                   sideOffset={8}
@@ -616,7 +625,9 @@ export function NavUser() {
                   </div>
                   {import.meta.env.DEV && (
                     <>
-                      <p className="text-muted-foreground px-2 py-1 text-[11px] font-medium">Debug</p>
+                      <p className="text-muted-foreground px-2 py-1 text-[11px] font-medium">
+                        Debug
+                      </p>
                       <DropdownMenuItem onClick={handleCopyConnectionId}>
                         <div className="flex items-center gap-2">
                           <CopyCheckIcon size={16} className="opacity-60" />
@@ -699,24 +710,24 @@ export function NavUser() {
       {state !== 'collapsed' && (
         <div className="mt-1.5 flex items-center justify-between gap-2">
           <div className="mt-px flex flex-col items-start gap-0.5 space-y-0.5">
-            <div className="flex items-center gap-1 text-[13px] leading-none text-foreground">
+            <div className="text-foreground flex items-center gap-1 text-[13px] leading-none">
               <p className={cn('max-w-[14.5ch] truncate text-[13px]')}>
                 {activeAccount?.name || session.user.name || 'User'}
               </p>
-              {isPro ? (
-                <BadgeCheck className="h-4 w-4 text-background" fill="#1D9BF0" />
-              ) : null}
+              {isPro ? <BadgeCheck className="text-background h-4 w-4" fill="#1D9BF0" /> : null}
             </div>
-            <div className="h-5 max-w-[200px] overflow-hidden truncate text-xs font-normal leading-none text-muted-foreground">
+            <div className="text-muted-foreground h-5 max-w-[200px] overflow-hidden truncate text-xs font-normal leading-none">
               {activeAccount?.email || session.user.email}
             </div>
             {!isPro && (
               <button
                 onClick={() => setPricingDialog('true')}
-                className="flex h-5 items-center gap-1 rounded-full border px-1 pr-1.5 transition-colors hover:bg-accent"
+                className="hover:bg-accent flex h-5 items-center gap-1 rounded-full border px-1 pr-1.5 transition-colors"
               >
-                <BadgeCheck className="h-3.5 w-3.5 text-background" fill="#1D9BF0" />
-                <span className="text-muted-foreground text-[10px] uppercase tracking-wide">Get verified</span>
+                <BadgeCheck className="text-background h-3.5 w-3.5" fill="#1D9BF0" />
+                <span className="text-muted-foreground text-[10px] uppercase tracking-wide">
+                  Get verified
+                </span>
               </button>
             )}
           </div>

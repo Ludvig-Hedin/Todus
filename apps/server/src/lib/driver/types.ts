@@ -69,8 +69,22 @@ export interface ParsedDraft {
   to?: string[];
   subject?: string;
   content?: string;
+  fromEmail?: string;
+  threadId?: string | null;
+  headers?: { 'In-Reply-To'?: string; References?: string };
+  attachments?: {
+    filename: string;
+    mimeType: string;
+    body: string;
+    size: number;
+    attachmentId: string;
+    headers: { name: string; value: string }[];
+  }[];
   rawMessage?: {
+    id?: string | null;
     internalDate?: string | null;
+    threadId?: string | null;
+    payload?: { headers?: { name?: string | null; value?: string | null }[] } | null;
   };
   cc?: string[];
   bcc?: string[];

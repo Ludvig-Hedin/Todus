@@ -33,6 +33,7 @@ import { serializeSignedCookie } from 'better-call';
 
 import { recallWebhookRouter } from './routes/recall-webhook';
 import { autumnWebhookRouter } from './routes/autumn-webhook';
+import { createAuth, getTrustedOrigins } from './lib/auth';
 import { contextStorage } from 'hono/context-storage';
 import { getBrowserTimezone } from './lib/timezones';
 import { defaultUserSettings } from './lib/schemas';
@@ -40,15 +41,14 @@ import { createLocalJWKSet, jwtVerify } from 'jose';
 import { enableBrainFunction } from './lib/brain';
 import { env, setEnv, type ZeroEnv } from './env';
 import { trpcServer } from '@hono/trpc-server';
-import { agentsMiddleware } from 'hono-agents';
 import { ZeroMCP } from './routes/agent/mcp';
 import { publicRouter } from './routes/auth';
 import { WorkflowRunner } from './pipelines';
 import { autumnApi } from './routes/autumn';
 import { initTracing } from './lib/tracing';
+import { routeAgentRequest } from 'agents';
 import type { HonoContext } from './ctx';
 import { createDb, type DB } from './db';
-import { createAuth } from './lib/auth';
 import { aiRouter } from './routes/ai';
 import { appRouter } from './trpc';
 import { cors } from 'hono/cors';
@@ -1437,7 +1437,7 @@ const app = new Hono<HonoContext>()
       const auth = createAuth();
       const session = await auth.api.getMcpSession({ headers: request.headers });
       if (!session) {
-        console.log('Invalid auth provided', Array.from(request.headers.entries()));
+        console.log('Invalid MCP authentication');
         return new Response('Unauthorized', { status: 401 });
       }
       ctx.props = {
@@ -1468,7 +1468,7 @@ const app = new Hono<HonoContext>()
       const auth = createAuth();
       const session = await auth.api.getMcpSession({ headers: request.headers });
       if (!session) {
-        console.log('Invalid auth provided', Array.from(request.headers.entries()));
+        console.log('Invalid MCP authentication');
         return new Response('Unauthorized', { status: 401 });
       }
       ctx.props = {
@@ -1483,18 +1483,39 @@ const app = new Hono<HonoContext>()
   .route('/webhooks/recall', recallWebhookRouter)
   // Autumn webhooks: same reason — Autumn calls us server-to-server, no auth.
   .route('/webhooks/autumn', autumnWebhookRouter)
-  .use(
-    '*',
-    agentsMiddleware({
-      options: {
-        onBeforeConnect: (c) => {
-          if (!c.headers.get('Cookie')) {
-            return new Response('Unauthorized', { status: 401 });
-          }
-        },
-      },
-    }),
-  )
+  .use('*', async (c, next) => {
+    const authorizeAgent = async (request: Request, lobby: { party: string; name: string }) => {
+      // The SDK supplies normalized binding and instance names for both HTTP and WebSocket routes.
+      if (lobby.party !== 'zero-agent') return new Response('Forbidden', { status: 403 });
+      const origin = request.headers.get('Origin');
+      if (origin && !getTrustedOrigins(env).includes(origin)) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const auth = createAuth();
+      const authenticated = await auth.api.getSession({
+        headers: request.headers,
+        query: { disableCookieCache: true },
+      });
+      if (!authenticated?.user?.id) return new Response('Unauthorized', { status: 401 });
+      const { db, conn } = createDb(env.HYPERDRIVE.connectionString);
+      try {
+        const [owned] = await db
+          .select({ id: connection.id })
+          .from(connection)
+          .where(and(eq(connection.id, lobby.name), eq(connection.userId, authenticated.user.id)))
+          .limit(1);
+        if (!owned) return new Response('Forbidden', { status: 403 });
+      } finally {
+        await conn.end();
+      }
+    };
+    // hono-agents discards rejected WebSocket responses. Keep the SDK response unchanged.
+    const response = await routeAgentRequest(c.req.raw, env, {
+      onBeforeConnect: authorizeAgent,
+      onBeforeRequest: authorizeAgent,
+    });
+    return response ?? next();
+  })
   .get('/health', (c) => c.json({ message: 'Todus Server is Up!' }))
   // One-shot admin endpoint. Production DB lives behind Hyperdrive and the
   // direct connection string isn't available locally for `drizzle-kit migrate`,

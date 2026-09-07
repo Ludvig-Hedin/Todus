@@ -21,11 +21,13 @@ import { focusedIndexAtom, useMailNavigation } from '@/hooks/use-mail-navigation
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useActiveConnection, useConnections } from '@/hooks/use-connections';
 import { Check, Star, ChevronRight, ChevronLeft, Users } from 'lucide-react';
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import { useTRPC, AccountQueryProvider } from '@/providers/query-provider';
 // ParsedDraft import removed — Draft row reads from `$raw` shape served by
 // listDrafts (parsed message, not ParsedDraft). See `DraftRowSummary` below.
 import { ThreadContextMenu } from '@/components/context/thread-context';
 import { useOptimisticActions } from '@/hooks/use-optimistic-actions';
+import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
 import { useMail, type Config } from '@/components/mail/use-mail';
 import { type ThreadDestination } from '@/lib/thread-actions';
 import type { MailSelectMode, ThreadProps } from '@/types';
@@ -49,7 +51,6 @@ import { m } from '@/paraglide/messages';
 import { useParams } from 'react-router';
 import { Button } from '../ui/button';
 import { Avatar } from '../ui/avatar';
-import { useQueryState } from 'nuqs';
 import { useAtom } from 'jotai';
 import { toast } from 'sonner';
 
@@ -82,6 +83,7 @@ const ThreadContent = memo(
     isLoading: boolean;
     isFetching: boolean;
   }) {
+    const { requestNavigation } = useReplyNavigation();
     const [searchValue] = useSearchValue();
     const { folder } = useParams<{ folder: string }>();
     const [threadId] = useQueryState('threadId');
@@ -202,10 +204,12 @@ const ThreadContent = memo(
     const moveThreadTo = useCallback(
       async (destination: ThreadDestination) => {
         if (!idToUse) return;
-        handleNext(idToUse);
-        optimisticMoveThreadsTo([idToUse], folder ?? '', destination);
+        await requestNavigation(() => {
+          void handleNext(idToUse);
+          optimisticMoveThreadsTo([idToUse], folder ?? '', destination);
+        });
       },
-      [idToUse, folder, optimisticMoveThreadsTo, handleNext],
+      [idToUse, folder, optimisticMoveThreadsTo, handleNext, requestNavigation],
     );
 
     const { labels: threadLabels } = useThreadLabels(optimisticLabelIds);
@@ -592,19 +596,23 @@ const Draft = memo(
     // every drafts-folder mount (and broke batching because httpBatchLink had
     // maxItems: 1). Now we use the pre-parsed message the server already
     // hydrated as part of `listDrafts` — zero extra requests per row.
+    const { requestNavigation } = useReplyNavigation();
     const draft = message.$raw as DraftRowSummary | undefined;
     const recipient = draft?.to?.[0]?.email || draft?.to?.[0]?.name || 'No Recipient';
     const receivedOnTime = draft?.receivedOn ? Date.parse(draft.receivedOn) : Number.NaN;
-    const [, setComposeOpen] = useQueryState('isComposeOpen');
-    const [, setDraftId] = useQueryState('draftId');
+    const [, setComposeState] = useQueryStates({
+      isComposeOpen: parseAsString,
+      draftId: parseAsString,
+      replyDraftId: parseAsString,
+    });
     const { optimisticDeleteDraft } = useOptimisticActions();
     const optimisticState = useOptimisticThreadState(message.id);
 
     const handleMailClick = useCallback(() => {
-      setComposeOpen('true');
-      setDraftId(message.id);
-      return;
-    }, [message.id, setComposeOpen, setDraftId]);
+      void requestNavigation(async () => {
+        await setComposeState({ isComposeOpen: 'true', draftId: message.id, replyDraftId: null });
+      });
+    }, [message.id, setComposeState, requestNavigation]);
 
     const handleDeleteDraft = useCallback(
       (e: React.MouseEvent) => {
@@ -852,6 +860,7 @@ const PersonThreadsView = memo(function PersonThreadsView({
   name?: string | null;
   onBack: () => void;
 }) {
+  const { requestNavigation } = useReplyNavigation();
   const trpc = useTRPC();
   const { folder } = useParams<{ folder: string }>();
   const [, setThreadId] = useQueryState('threadId');
@@ -948,8 +957,10 @@ const PersonThreadsView = memo(function PersonThreadsView({
                   index={index}
                   onClick={(msg) => async () => {
                     const id = msg.threadId ?? msg.id;
-                    setThreadId(id);
-                    setDraftId(null);
+                    await requestNavigation(async () => {
+                      await setThreadId(id);
+                      await setDraftId(null);
+                    });
                   }}
                 />
               ) : (
@@ -971,6 +982,7 @@ const PersonThreadsView = memo(function PersonThreadsView({
 export const MailList = memo(
   function MailList() {
     const { folder } = useParams<{ folder: string }>();
+    const { requestNavigation } = useReplyNavigation();
     const { data: settingsData } = useSettings();
     const { data: activeConnection, isLoading: isConnectionLoading } = useActiveConnection();
     // A user can be authenticated *and* have provider accounts linked while
@@ -1053,8 +1065,7 @@ export const MailList = memo(
 
     const handleNavigateToThread = useCallback(
       (threadId: string | null) => {
-        setThreadId(threadId);
-        return;
+        void setThreadId(threadId);
       },
       [setThreadId],
     );
@@ -1153,17 +1164,18 @@ export const MailList = memo(
           return handleSelectMail(message);
         }
 
-        handleMouseEnter(message.id);
-
-        const messageThreadId = message.threadId ?? message.id;
-        const clickedIndex = itemsRef.current.findIndex((item) => item.id === messageThreadId);
-        setFocusedIndex(clickedIndex);
-        if (message.unread && autoRead) optimisticMarkAsRead([messageThreadId], true);
-        setThreadId(messageThreadId);
-        setDraftId(null);
-        // Don't clear activeReplyId - let ThreadDisplay handle Reply All auto-opening
+        await requestNavigation(async () => {
+          handleMouseEnter(message.id);
+          const messageThreadId = message.threadId ?? message.id;
+          const clickedIndex = itemsRef.current.findIndex((item) => item.id === messageThreadId);
+          setFocusedIndex(clickedIndex);
+          if (message.unread && autoRead) optimisticMarkAsRead([messageThreadId], true);
+          await setThreadId(messageThreadId);
+          await setDraftId(null);
+        });
       },
       [
+        requestNavigation,
         getSelectMode,
         handleSelectMail,
         handleMouseEnter,

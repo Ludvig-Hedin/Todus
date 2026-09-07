@@ -1,10 +1,11 @@
+import { restoreDraftAttachments } from '@/lib/restore-draft-attachments';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { constructReplyBody, constructForwardBody } from '@/lib/utils';
 import { useActiveConnection } from '@/hooks/use-connections';
 import { useEmailAliases } from '@/hooks/use-email-aliases';
-import { EmailComposer } from '../create/email-composer';
+import { EmailComposer, type EmailComposerHandle } from '../create/email-composer';
 import { useHotkeysContext } from 'react-hotkeys-hook';
 import { useTRPC } from '@/providers/query-provider';
-import { useEffect, useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { useUndoSend } from '@/hooks/use-undo-send';
 import { useSettings } from '@/hooks/use-settings';
@@ -15,24 +16,56 @@ import { serializeFiles } from '@/lib/schemas';
 import { useDraft } from '@/hooks/use-drafts';
 import emailAddresses from 'email-addresses';
 import type { Sender } from '@/types';
-import { useQueryState } from 'nuqs';
 import posthog from 'posthog-js';
 
 interface ReplyComposeProps {
-  messageId?: string;
+  messageId: string;
+  threadId: string;
+  mode: 'reply' | 'replyAll' | 'forward';
+  initialReplyDraftId: string | null;
+  composerRef: RefObject<EmailComposerHandle | null>;
+  onClose: () => void;
+  onDraftSaved: (id: string) => void;
 }
 
-export default function ReplyCompose({ messageId }: ReplyComposeProps) {
-  const [mode, setMode] = useQueryState('mode');
+export default function ReplyCompose({
+  messageId, threadId, mode, initialReplyDraftId, composerRef, onClose, onDraftSaved,
+}: ReplyComposeProps) {
   const { enableScope, disableScope } = useHotkeysContext();
   const aliasesQuery = useEmailAliases();
   const { data: aliases } = aliasesQuery;
-
-  const [draftId, setDraftId] = useQueryState('draftId');
-  const [threadId] = useQueryState('threadId');
-  const [, setActiveReplyId] = useQueryState('activeReplyId');
-  const { data: emailData, refetch, latestDraft } = useThread(threadId);
-  const { data: draft } = useDraft(draftId ?? null);
+  const replyMountedRef = useRef(false);
+  useEffect(() => {
+    replyMountedRef.current = true;
+    return () => { replyMountedRef.current = false; };
+  }, []);
+  const handleReplyDraftSaved = useCallback((id: string) => {
+    if (replyMountedRef.current) onDraftSaved(id);
+    return false;
+  }, [onDraftSaved]);
+  const closeReply = () => {
+    replyMountedRef.current = false;
+    onClose();
+  };
+  const { data: emailData, refetch } = useThread(threadId);
+  const draftQuery = useDraft(initialReplyDraftId);
+  const [draft, setInitialDraft] = useState<typeof draftQuery.data>();
+  const draftCandidate = draft ?? draftQuery.data;
+  const restoredAttachments = useMemo(() => {
+    try {
+      return { files: restoreDraftAttachments(draftCandidate?.attachments), error: null };
+    } catch (error) {
+      return {
+        files: [],
+        error: error instanceof Error ? error.message : 'Could not restore this draft.',
+      };
+    }
+  }, [draftCandidate?.attachments]);
+  useEffect(() => {
+    if (!draft && draftQuery.data && !draftQuery.isError && !restoredAttachments.error) {
+      setInitialDraft(draftQuery.data);
+    }
+  }, [draft, draftQuery.data, draftQuery.isError, restoredAttachments.error]);
   const trpc = useTRPC();
   const { mutateAsync: sendEmail } = useMutation(trpc.mail.send.mutationOptions());
   const { data: activeConnection } = useActiveConnection();
@@ -196,7 +229,7 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
 
               new Date(replyToMessage.receivedOn || '').toLocaleString(),
               { ...replyToMessage.sender, subject: replyToMessage.subject },
-              toRecipients,
+              replyToMessage.to,
               //   replyToMessage.decodedBody,
             )
           : constructReplyBody(
@@ -217,7 +250,7 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
         message: emailBody,
         attachments: await serializeFiles(data.attachments),
         fromEmail: fromEmail,
-        draftId: data.draftId ?? draftId ?? undefined,
+        draftId: data.draftId ?? initialReplyDraftId ?? undefined,
         headers: {
           'In-Reply-To': replyToMessage?.messageId ?? '',
           References: [
@@ -240,9 +273,8 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
 
       posthog.capture('Reply Email Sent');
 
-      // Reset states
-      setMode(null);
-      await refetch();
+      // The shared composer closes only after its send callback has completed.
+      void refetch();
 
       handleUndoSend(result, settings, {
         to: data.to,
@@ -305,6 +337,38 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
   };
 
   if (!mode || !emailData) return null;
+  const explicitDraftThreadId = draft?.threadId ?? draft?.rawMessage?.threadId;
+  const replyThreadId = replyToMessage?.threadId ?? threadId;
+  const wrongDraftThread = !!explicitDraftThreadId && explicitDraftThreadId !== replyThreadId;
+  if ((initialReplyDraftId && !draft) || restoredAttachments.error || wrongDraftThread) {
+    return (
+      <div className="text-muted-foreground flex items-center gap-2 rounded-2xl border p-4 text-sm">
+        <p
+          role={
+            draftQuery.isError || restoredAttachments.error || wrongDraftThread ? 'alert' : 'status'
+          }
+        >
+          {wrongDraftThread
+            ? 'This draft belongs to another thread. Open it from Drafts.'
+            : (restoredAttachments.error ??
+              (draftQuery.isError ? 'Could not load this reply draft.' : 'Loading reply draft…'))}
+        </p>
+        {(draftQuery.isError || restoredAttachments.error) && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={draftQuery.isFetching}
+            onClick={() => void draftQuery.refetch()}
+          >
+            Retry
+          </Button>
+        )}
+        <Button size="sm" variant="ghost" onClick={closeReply}>
+          Cancel
+        </Button>
+      </div>
+    );
+  }
   if (!activeConnection?.id || aliasesReadyFor !== activeConnection.id) {
     return (
       <div className="text-muted-foreground flex items-center gap-2 rounded-2xl border p-4 text-sm">
@@ -323,33 +387,37 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
             Retry
           </Button>
         )}
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => {
-            setMode(null);
-            setDraftId(null);
-            setActiveReplyId(null);
-          }}
-        >
+        <Button size="sm" variant="ghost" onClick={closeReply}>
           Cancel
         </Button>
       </div>
     );
   }
 
+  const replyHeaders = draft?.headers ?? {
+    'In-Reply-To': replyToMessage?.messageId,
+    References: [replyToMessage?.references, replyToMessage?.messageId].filter(Boolean).join(' '),
+  };
   return (
     <div className="w-full overflow-visible rounded-2xl border">
       <EmailComposer
+        ref={composerRef}
+        contextThreadId={threadId}
+        replyMessageId={messageId}
         editorClassName="min-h-[50px]"
         className="max-w-none! w-full overflow-visible pb-1"
         onSendEmail={handleSendEmail}
-        onClose={async () => {
-          setMode(null);
-          setDraftId(null);
-          setActiveReplyId(null);
+        onClose={closeReply}
+        initialDraftId={initialReplyDraftId}
+        initialThreadId={explicitDraftThreadId ?? replyThreadId ?? null}
+        initialDraftHeaders={{
+          ...(replyHeaders['In-Reply-To'] ? { 'In-Reply-To': replyHeaders['In-Reply-To'] } : {}),
+          ...(replyHeaders.References ? { References: replyHeaders.References } : {}),
         }}
-        initialMessage={draft?.content ?? latestDraft?.decodedBody}
+        onDraftSaved={handleReplyDraftSaved}
+        initialMessage={draft?.content ?? ''}
+        initialAttachments={restoredAttachments.files}
+        initialFromEmail={draft?.fromEmail}
         // Draft values (resumed reply) take precedence; otherwise use the
         // recipients derived from the original message for reply / reply-all.
         initialTo={draft?.to ? ensureEmailArray(draft.to) : computedTo}

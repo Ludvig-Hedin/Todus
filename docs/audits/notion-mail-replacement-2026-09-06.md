@@ -95,6 +95,10 @@ mail and bad suggestions against the boss's real workflow instead of copying cla
 - A rejected `mail.send` keeps the compose text and recipients. Replies rethrow failure.
 - Draft saves track every field, wait for in-flight saves and protect newer edits.
 - Close and draft switches use the same save guard. A failed save keeps the editor open.
+- A pinned reply dock survives reader and viewport changes. Account, message, files and
+  reply mode stay with that session. Keyboard transitions save before marking mail read.
+- Each draft session reads a fresh provider copy, then freezes its initial snapshot while
+  editing. An old cached copy cannot replace current text or hide a failed provider read.
 - One compose Sheet replaces the blank full-screen parent Dialog that blocked Send.
 - Saved draft send attempts use a deterministic user/account/draft identity across tabs.
 - A fixed per-account Durable Object records send state before provider I/O. A duplicate
@@ -120,6 +124,22 @@ mail and bad suggestions against the boss's real workflow instead of copying cla
   bypasses that outbound path to prevent a feedback loop.
 - Permanent deletion uses Google's thread endpoint before local cleanup. Message-level
   deletion semantics stay unchanged. See [Google thread deletion](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.threads/delete).
+
+- History pagination finishes before the saved sync point moves. Any failed mail update
+  leaves that retry point intact. Current Gmail snapshots replace unordered label replay.
+- Expired history triggers bounded, resumable recovery without dropping the local cache.
+  Recovery checks cached mail against Gmail and removes only confirmed missing threads.
+  A baseline cursor catches changes during the scan. See [Gmail sync requirements](https://developers.google.com/workspace/gmail/api/guides/sync)
+  and [history pagination](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.history/list).
+- A failed attachment fetch rejects the whole file response and offers Retry. Partial
+  downloads are no longer presented as a complete attachment list.
+
+- Mail sockets now stay active in the mail shell while AI is closed. Chat shares the
+  default account socket. Updates invalidate both inbox query types and account-owned
+  readers; mismatched account payloads are ignored.
+- Agent HTTP and socket requests require a fresh session and database ownership of the
+  named account. Supplied browser origins are checked. Shared anonymous agents are
+  refused, and invalid MCP requests no longer log authentication headers.
 
 ### Smart mail and appearance
 
@@ -163,9 +183,23 @@ They do not execute the backend, provider delivery, AI classification or sync qu
 | Read a fixed-width HTML message | Message stays inside its frame; nested review link opens correctly; no page overflow | [Desktop](assets/notion-mail-2026-09-07/mail-desktop-final.png), [phone](assets/notion-mail-2026-09-07/mail-mobile-final.png) |
 | Send rejected by API | Subject, body and saved draft remain open | [Rejected send](assets/notion-mail-2026-09-07/send-failure-final.png) |
 | Save rejected, then retry close | Error keeps changes; retry closes the editor; reopening restores changed subject and body | [Failed save](assets/notion-mail-2026-09-07/draft-save-failure-final.png), [restored phone draft](assets/notion-mail-2026-09-07/compose-mobile-final.png) |
+| Unrelated compose draft ID, then Reply | Reply uses the clicked sender with an empty body, not the unrelated draft | Local browser interaction |
+| Explicit reply draft with a file and alias | Saved body, attachment and sender alias restored | Local browser interaction |
+| Corrupt draft attachment | Error and Retry shown; no editable form mounts | [Phone file error](assets/notion-mail-2026-09-07/draft-file-error-mobile-final.png) |
+| Failed reply save, then thread or Calendar navigation | Original reply, account and file remain available | [Desktop](assets/notion-mail-2026-09-07/reply-save-failed-desktop-final.png), [phone](assets/notion-mail-2026-09-07/reply-save-failed-mobile-final.png) |
+| Failed autosave waits for action | One request after 6.5 seconds; editing permits one more attempt; Retry saves the body, file and alias | Browser request counts and visible save state |
+| Two thread choices while a save is pending | Latest target wins; one save retains the file | Local browser interaction |
+| Main compose opened above a failed-save reply | Closing the new compose leaves the original reply intact | Local browser interaction |
+| Draft changed in another client, then reopened | Fresh provider text replaces the prior session's saved text | Local intercepted provider response |
+| Fresh draft read fails | No editable form mounts from an old cached copy | Local browser interaction |
+| Browser Back would leave the app with an unsaved reply | Browser asks before leaving; cancelling retains the reply | Local browser interaction |
 | Prefilled message sent without editing | A draft is saved first; rejected send preserves the prefilled content | Browser interaction, no provider write |
 | Close a prefilled draft, then New email | Mailto fields clear; the next subject and body are empty; navigation has no false unload prompt | Browser interaction |
 | Mobile navigation to compose | Sidebar closes; subject field accepts input; one compose dialog remains after animation | Browser interaction |
+| Attachment fetch fails, then Retry succeeds | A visible error replaces a partial file list; Retry restores the file | [Attachment load error](assets/notion-mail-2026-09-07/attachment-load-failed-final.png) |
+| Default account switch with pending reply | Failure blocks the switch; success saves the original alias and file, then opens the new default socket | Local intercepted provider and socket checks |
+| Incoming socket event with AI closed | Inbox refetches; another account cannot refresh the open reader; mismatched payload is ignored | Intercepted WebSocket frames and API request counts |
+| Open AI with live mail connected | No additional socket is opened | Intercepted WebSocket connection count |
 | Auto-label rules | Full-width readable form on a phone | [Rules](assets/notion-mail-2026-09-07/auto-label-mobile-final.png) |
 | Pending and uncertain sends | Clear status and bounded dialog; uncertain delivery instructs checking Sent | [Outbox](assets/notion-mail-2026-09-07/outbox-mobile-final.png) |
 | Calendar create rejected | Title and guests remain in the form with a visible error | [Calendar](assets/notion-mail-2026-09-07/calendar-failure-mobile-final.png) |
@@ -177,6 +211,15 @@ The Reply-To parser import was changed to its supported CommonJS import shape af
 a real startup failure. Browser warnings from existing editor extensions remain;
 this run does not claim a clean console or a passing release gate.
 
+The draft follow-up gives replies a separate identity from standalone compose.
+Failed autosaves stop repeating the same request and show Retry save. Floating
+buttons stay hidden while a pinned reply remains open, including after URL changes.
+It also preserves provider sender/thread/reply headers, parses comma-separated
+addresses correctly, and restores every saved attachment before editing. Google
+Drafts fetch errors are visible. Unsupported MIME, charset or inline-image limits
+can prevent opening a draft; its provider copy remains intact. This is a known
+compatibility limit, not a guarantee that every Gmail draft opens.
+
 Additional source repairs cover bounded nested MIME inline images, safe unresolved
 image fallback, inline attachment downloads, alias-aware Reply-To recipients,
 account-owned smart reply queues and custom-label mapping between mailboxes.
@@ -185,6 +228,12 @@ complete empty result. These backend and cross-account behaviors still need the
 provider checks below.
 
 Before the CEO switches, prove these on a dedicated Google test account:
+
+- Check unauthenticated, expired-session and wrong-account HTTP/socket requests are
+  refused. Confirm normal owned-account connections and logout cleanup.
+- Recover an expired history cursor and an interrupted multi-page sync. Confirm external
+  archive/delete/label changes and new mail appear with the AI panel closed.
+
 
 1. Send, reply, reply-all and forward with plain text, HTML, CC/BCC, aliases and attachments.
    Confirm recipient receipt, Sent copy, correct headers and no duplicate delivery.

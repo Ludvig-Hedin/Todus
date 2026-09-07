@@ -1,9 +1,9 @@
-
-import { useCallback, useEffect, useRef } from 'react';
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import { useOptimisticActions } from './use-optimistic-actions';
+import { useCallback, useEffect, useRef } from 'react';
 import { useMail } from '@/components/mail/use-mail';
-import { useHotkeys } from 'react-hotkeys-hook';
 import { useSettings } from '@/hooks/use-settings';
+import { useHotkeys } from 'react-hotkeys-hook';
 import { atom, useAtom } from 'jotai';
 import { useQueryState } from 'nuqs';
 
@@ -18,6 +18,7 @@ export interface UseMailNavigationProps {
 }
 
 export function useMailNavigation({ items, containerRef, onNavigate }: UseMailNavigationProps) {
+  const { requestNavigation } = useReplyNavigation();
   const [, setMail] = useMail();
   const [focusedIndex, setFocusedIndex] = useAtom(focusedIndexAtom);
   const [command, setCommand] = useAtom(mailNavigationCommandAtom);
@@ -28,24 +29,17 @@ export function useMailNavigation({ items, containerRef, onNavigate }: UseMailNa
   itemsRef.current = items;
   const onNavigateRef = useRef(onNavigate);
   onNavigateRef.current = onNavigate;
-  const [threadId] = useQueryState('threadId');
   const [isCommandPaletteOpen] = useQueryState('isCommandPaletteOpen');
 
   const hoveredMailRef = useRef<string | null>(null);
   const keyboardActiveRef = useRef(false);
-  const lastMoveTime = useRef(0);
-
-  useEffect(() => {
-    if (!keyboardActiveRef.current) {
-      //   setFocusedIndex(null);
-    }
-  }, [items, setFocusedIndex]);
-
   const resetNavigation = useCallback(() => {
-    setFocusedIndex(null);
-    onNavigateRef.current(null);
-    keyboardActiveRef.current = false;
-  }, [setFocusedIndex, onNavigateRef]);
+    void requestNavigation(() => {
+      setFocusedIndex(null);
+      onNavigateRef.current(null);
+      keyboardActiveRef.current = false;
+    });
+  }, [requestNavigation, setFocusedIndex]);
 
   const getThreadElement = useCallback(
     (index: number | null) => {
@@ -77,113 +71,61 @@ export function useMailNavigation({ items, containerRef, onNavigate }: UseMailNa
   );
 
   const navigateToThread = useCallback(
-    (index: number) => {
-      if (index === null || !itemsRef.current[index]) return;
-
-      const message = itemsRef.current[index];
-      const threadId = message.id;
-
-      if (threadId) {
-        onNavigateRef.current(threadId);
-        // Mirror the click handler: only mark as read when the user has
-        // auto-read enabled AND the thread is actually unread. Previously
-        // every keyboard nav fired markAsRead unconditionally — generating
-        // useless API calls and silently overriding the user setting.
+    (index: number, behavior: ScrollBehavior = 'smooth') => {
+      const targetId = itemsRef.current[index]?.id;
+      if (!targetId) return;
+      void requestNavigation(() => {
+        // The list can change while Gmail saves the current reply.
+        const currentIndex = itemsRef.current.findIndex((item) => item.id === targetId);
+        const message = itemsRef.current[currentIndex];
+        if (!message) return;
+        onNavigateRef.current(targetId);
+        setFocusedIndex(currentIndex);
+        keyboardActiveRef.current = true;
+        scrollIntoView(currentIndex, behavior);
         const isUnread = message.hasUnread !== false && message.unread !== false;
-        if (autoRead && isUnread) {
-          optimisticMarkAsRead([threadId], true);
-        }
-      }
-
-      setMail((prev) => ({
-        ...prev,
-        bulkSelected: [],
-      }));
+        if (autoRead && isUnread) optimisticMarkAsRead([targetId], true);
+        setMail((prev) => ({ ...prev, bulkSelected: [] }));
+      });
     },
-    [autoRead, optimisticMarkAsRead, setMail],
+    [requestNavigation, setFocusedIndex, scrollIntoView, autoRead, optimisticMarkAsRead, setMail],
   );
 
   const navigateNext = useCallback(() => {
-    setFocusedIndex((prevIndex) => {
-      if (prevIndex === null) {
-        if (itemsRef.current.length > 0) {
-          const firstItem = itemsRef.current[0];
-          if (firstItem) {
-            onNavigateRef.current(firstItem.id);
-          }
-          scrollIntoView(0, 'auto');
-          return 0;
-        }
-        onNavigateRef.current(null);
-        return null;
-      }
-
-      if (prevIndex < itemsRef.current.length - 1) {
-        const newIndex = prevIndex;
-        const nextItem = itemsRef.current[prevIndex + 1];
-        if (nextItem) {
-          onNavigateRef.current(nextItem.id);
-        }
-        scrollIntoView(newIndex, 'auto');
-        return newIndex;
-      } else {
-        const newIndex = itemsRef.current.length > 1 ? prevIndex - 1 : null;
-
-        if (newIndex !== null) {
-          const nextItem = itemsRef.current[newIndex];
-          if (nextItem) {
-            onNavigateRef.current(nextItem.id);
-          }
-          scrollIntoView(newIndex, 'auto');
-          return newIndex;
-        } else {
-          onNavigateRef.current(null);
-          return null;
-        }
-      }
-    });
-  }, [onNavigateRef, scrollIntoView, setFocusedIndex]);
+    if (!itemsRef.current.length) return resetNavigation();
+    const nextIndex =
+      focusedIndex === null
+        ? 0
+        : focusedIndex < itemsRef.current.length - 1
+          ? focusedIndex + 1
+          : Math.max(0, focusedIndex - 1);
+    navigateToThread(nextIndex, 'auto');
+  }, [focusedIndex, navigateToThread, resetNavigation]);
 
   useEffect(() => {
     if (command === 'next') {
-      navigateNext();
       setCommand(null);
+      navigateNext();
     }
   }, [command, navigateNext, setCommand]);
 
-  const getHoveredIndex = useCallback(() => {
-    if (!hoveredMailRef.current) return -1;
-    return itemsRef.current.findIndex((item) => item.id === hoveredMailRef.current);
-  }, []);
-
   const moveFocus = useCallback(
     (direction: 'up' | 'down') => {
-      keyboardActiveRef.current = true;
-
-      setFocusedIndex((prevIndex) => {
-        let newIndex: number;
-        if (prevIndex === null) {
-          const hoveredIndex = getHoveredIndex();
-          if (hoveredIndex !== -1) {
-            newIndex = hoveredIndex;
-          } else {
-            newIndex = direction === 'up' ? itemsRef.current.length - 1 : 0;
-          }
-        } else {
-          newIndex =
-            direction === 'up'
-              ? Math.max(0, prevIndex - 1)
-              : Math.min(itemsRef.current.length - 1, prevIndex + 1);
-        }
-
-        if (newIndex === prevIndex && prevIndex !== null) return prevIndex;
-
-        scrollIntoView(newIndex, 'smooth');
-        navigateToThread(newIndex);
-        return newIndex;
-      });
+      const hoveredIndex = itemsRef.current.findIndex((item) => item.id === hoveredMailRef.current);
+      const nextIndex =
+        focusedIndex === null
+          ? hoveredIndex >= 0
+            ? hoveredIndex
+            : direction === 'up'
+              ? itemsRef.current.length - 1
+              : 0
+          : direction === 'up'
+            ? Math.max(0, focusedIndex - 1)
+            : Math.min(itemsRef.current.length - 1, focusedIndex + 1);
+      if (nextIndex === focusedIndex && focusedIndex !== null) return;
+      navigateToThread(nextIndex);
     },
-    [setFocusedIndex, getHoveredIndex, scrollIntoView, navigateToThread],
+    [focusedIndex, navigateToThread],
   );
 
   const handleArrowUp = useCallback(() => {
@@ -195,17 +137,10 @@ export function useMailNavigation({ items, containerRef, onNavigate }: UseMailNa
   }, [moveFocus]);
 
   const handleEnter = useCallback(() => {
-    if (focusedIndex === null) return;
+    if (focusedIndex !== null) navigateToThread(focusedIndex);
+  }, [focusedIndex, navigateToThread]);
 
-    const message = itemsRef.current[focusedIndex];
-    if (message) onNavigateRef.current(message.id);
-  }, [focusedIndex]);
-
-  const handleEscape = useCallback(() => {
-    setFocusedIndex(null);
-    onNavigateRef.current(null);
-    keyboardActiveRef.current = false;
-  }, [setFocusedIndex, onNavigateRef]);
+  const handleEscape = resetNavigation;
 
   useHotkeys('ArrowUp', handleArrowUp, { preventDefault: true, enabled: !isCommandPaletteOpen });
   useHotkeys('ArrowDown', handleArrowDown, {
@@ -217,74 +152,11 @@ export function useMailNavigation({ items, containerRef, onNavigate }: UseMailNa
   useHotkeys('Enter', handleEnter, { preventDefault: true, enabled: !isCommandPaletteOpen });
   useHotkeys('Escape', handleEscape, { preventDefault: true, enabled: !isCommandPaletteOpen });
 
-  const handleMouseEnter = useCallback(
-    (threadId: string) => {
-      hoveredMailRef.current = threadId;
+  const handleMouseEnter = useCallback((threadId: string) => {
+    hoveredMailRef.current = threadId;
 
-      if (keyboardActiveRef.current) {
-        // setFocusedIndex(null);
-        keyboardActiveRef.current = false;
-      }
-    },
-    [setFocusedIndex],
-  );
-
-  const fastScroll = useCallback(
-    (direction: 'up' | 'down') => {
-      setFocusedIndex((prev) => {
-        const { length } = itemsRef.current;
-        const newIndex =
-          direction === 'up'
-            ? prev === null
-              ? length - 1
-              : Math.max(0, prev - 1)
-            : prev === null
-              ? 0
-              : Math.min(length - 1, prev + 1);
-
-        if (newIndex !== prev || prev === null) {
-          scrollIntoView(newIndex, 'auto');
-        }
-        return newIndex;
-      });
-    },
-    [scrollIntoView, setFocusedIndex],
-  );
-
-  useEffect(() => {
-    let isProcessingKey = false;
-    const MOVE_DELAY = 100;
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (isCommandPaletteOpen) return;
-      if (!event.repeat) return;
-      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-
-      event.preventDefault();
-
-      const now = Date.now();
-      if (now - lastMoveTime.current < MOVE_DELAY) return;
-
-      if (isProcessingKey) return;
-      isProcessingKey = true;
-      lastMoveTime.current = now;
-
-      requestAnimationFrame(() => {
-        if (event.key === 'ArrowUp') {
-          fastScroll('up');
-        } else if (event.key === 'ArrowDown') {
-          fastScroll('down');
-        }
-        isProcessingKey = false;
-      });
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [fastScroll, isCommandPaletteOpen]);
+    keyboardActiveRef.current = false;
+  }, []);
 
   useEffect(() => {
     if (isCommandPaletteOpen) {

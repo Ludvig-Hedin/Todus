@@ -19,23 +19,13 @@ import { useSession } from '@/lib/auth-client';
 import { serializeFiles } from '@/lib/schemas';
 import { useDraft } from '@/hooks/use-drafts';
 
+import { restoreDraftAttachments } from '@/lib/restore-draft-attachments';
 import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
-import type { Attachment } from '@/types';
+import { Button } from '@/components/ui/button';
 import { X } from '../icons/icons';
 import posthog from 'posthog-js';
 import { toast } from 'sonner';
 import './prosemirror.css';
-
-// Define the draft type to include CC and BCC fields
-type DraftType = {
-  id: string;
-  content?: string;
-  subject?: string;
-  to?: string[];
-  cc?: string[];
-  bcc?: string[];
-  attachments?: File[];
-};
 
 type CreateEmailProps = {
   initialTo?: string;
@@ -124,8 +114,6 @@ function CreateEmailContent({
   const resolvedBody = queryBody ?? initialBody;
   const resolvedCc = queryCc ?? initialCc;
   const resolvedBcc = queryBcc ?? initialBcc;
-  const { data: draft, isLoading: isDraftLoading, error: draftError } = useDraft(activeDraftId);
-
   const [, setIsDraftFailed] = useState(false);
   const trpc = useTRPC();
   const { mutateAsync: sendEmail } = useMutation(trpc.mail.send.mutationOptions());
@@ -136,6 +124,7 @@ function CreateEmailContent({
     composeSession: parseAsString,
     threadId: parseAsString,
     activeReplyId: parseAsString,
+    replyDraftId: parseAsString,
     to: parseAsString,
     subject: parseAsString,
     body: parseAsString,
@@ -159,9 +148,25 @@ function CreateEmailContent({
   const [transitionRevision, setTransitionRevision] = useState(0);
   const [hasComposerMounted, setHasComposerMounted] = useState(false);
   const [isSwitchingSession, setIsSwitchingSession] = useState(false);
+  const {
+    data: loadedDraft,
+    isLoading: isDraftLoading,
+    error: draftError,
+    refetch: refetchDraft,
+  } = useDraft(activeDraftId, {
+    enabled: !!isComposeOpen && !hasComposerMounted,
+    sessionKey: composerKey,
+  });
+  const mountedDraftRef = useRef<typeof loadedDraft>();
+  const draft = hasComposerMounted ? mountedDraftRef.current : loadedDraft;
+  const loadedDraftRef = useRef(draft);
+  loadedDraftRef.current = draft;
   const registerComposer = useCallback((handle: EmailComposerHandle | null) => {
     composerRef.current = handle;
-    if (handle) setHasComposerMounted(true);
+    if (handle) {
+      mountedDraftRef.current = loadedDraftRef.current;
+      setHasComposerMounted(true);
+    }
   }, []);
   const handleDraftSaved = useCallback((id: string) => {
     if (!composeOpenRef.current) return false;
@@ -303,7 +308,16 @@ function CreateEmailContent({
 
       attachments: await serializeFiles(data.attachments),
       fromEmail: userName.trim() ? `${userName.replace(/[<>]/g, '')} <${fromEmail}>` : fromEmail,
-      draftId: data.draftId ?? draftId ?? undefined,
+      draftId: data.draftId ?? activeDraftId ?? undefined,
+      threadId: draft?.threadId ?? draft?.rawMessage?.threadId ?? undefined,
+      headers: {
+        ...(draft?.headers?.['In-Reply-To'] !== undefined
+          ? { 'In-Reply-To': draft.headers['In-Reply-To'] }
+          : {}),
+        ...(draft?.headers?.References !== undefined
+          ? { References: draft.headers.References }
+          : {}),
+      },
       scheduleAt: data.scheduleAt,
     });
 
@@ -371,6 +385,7 @@ function CreateEmailContent({
       composeSession: null,
       threadId: null,
       activeReplyId: null,
+      replyDraftId: null,
       to: null,
       subject: null,
       body: null,
@@ -403,8 +418,17 @@ function CreateEmailContent({
     }
   }, [isComposeOpen, activeUndoToken, ownerId]);
 
-  // Cast draft to our extended type that includes CC and BCC
-  const typedDraft = draft as unknown as DraftType;
+  const typedDraft = draft;
+  const restoredAttachments = useMemo(() => {
+    try {
+      return { files: restoreDraftAttachments(draft?.attachments), error: null };
+    } catch (error) {
+      return {
+        files: [],
+        error: error instanceof Error ? error.message : 'Could not restore this draft.',
+      };
+    }
+  }, [draft?.attachments]);
 
   const handleDialogClose = (open: boolean) => {
     if (!open && composerRef.current) {
@@ -414,25 +438,6 @@ function CreateEmailContent({
     if (open) void setIsComposeOpen('true');
     else closeComposer();
   };
-
-  const base64ToFile = (base64: string, filename: string, mimeType: string): File | null => {
-    try {
-      const byteString = atob(base64);
-      const byteArray = new Uint8Array(byteString.length);
-      for (let i = 0; i < byteString.length; i++) {
-        byteArray[i] = byteString.charCodeAt(i);
-      }
-      return new File([byteArray], filename, { type: mimeType });
-    } catch (error) {
-      console.error('Failed to convert base64 to file', error);
-      return null;
-    }
-  };
-
-  // convert the attachments into File[]
-  const files: File[] = ((typedDraft?.attachments as Attachment[] | undefined) || [])
-    .map((att: Attachment) => base64ToFile(att.body, att.filename, att.mimeType))
-    .filter((file): file is File => file !== null);
 
   return (
     <>
@@ -467,8 +472,19 @@ function CreateEmailContent({
                 </span>
               </button>
             </div>
-            {!isComposeOpen ? null : isSwitchingSession ||
-              (isDraftLoading && !hasComposerMounted) ? (
+            {!isComposeOpen ? null : !hasComposerMounted &&
+              (draftError || restoredAttachments.error) ? (
+              <div className="flex flex-wrap items-center gap-2 rounded-2xl border p-4">
+                <p role="alert" className="text-destructive text-sm">
+                  {restoredAttachments.error ??
+                    'Could not load this draft. Your saved draft is unchanged.'}
+                </p>
+                <Button variant="outline" size="sm" onClick={() => void refetchDraft()}>
+                  Retry
+                </Button>
+              </div>
+            ) : isSwitchingSession ||
+              ((isDraftLoading || (!!activeDraftId && !typedDraft)) && !hasComposerMounted) ? (
               <div className="flex h-[600px] w-full items-center justify-center rounded-2xl border">
                 <div className="text-center">
                   <div className="mx-auto mb-4 h-6 w-6 animate-spin rounded-full border-2 border-gray-300 border-t-blue-600"></div>
@@ -480,10 +496,12 @@ function CreateEmailContent({
                 key={composerKey}
                 ref={registerComposer}
                 onDraftSaved={handleDraftSaved}
-                initialDraftId={requestedDraftId}
+                initialDraftId={activeDraftId}
+                initialThreadId={typedDraft?.threadId ?? typedDraft?.rawMessage?.threadId ?? null}
+                initialDraftHeaders={typedDraft?.headers}
                 className="max-h-none min-h-0 max-w-none flex-1 rounded-2xl border"
                 onSendEmail={handleSendEmail}
-                initialMessage={undoEmailData?.message || typedDraft?.content || resolvedBody}
+                initialMessage={undoEmailData?.message ?? typedDraft?.content ?? resolvedBody}
                 initialTo={
                   undoEmailData?.to ||
                   typedDraft?.to?.map((e: string) => e.replace(/[<>]/g, '')) ||
@@ -500,13 +518,13 @@ function CreateEmailContent({
                   processInitialEmails(resolvedBcc)
                 }
                 onClose={closeComposer}
-                initialAttachments={undoEmailData?.attachments || files}
+                initialAttachments={undoEmailData?.attachments || restoredAttachments.files}
                 initialFromEmail={
                   undoEmailData?.fromEmail
                     ? processInitialEmails(undoEmailData.fromEmail)[0]
-                    : undefined
+                    : typedDraft?.fromEmail
                 }
-                initialSubject={undoEmailData?.subject || typedDraft?.subject || resolvedSubject}
+                initialSubject={undoEmailData?.subject ?? typedDraft?.subject ?? resolvedSubject}
                 autofocus={false}
                 settingsLoading={settingsLoading}
               />

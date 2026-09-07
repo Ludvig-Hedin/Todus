@@ -1,5 +1,7 @@
 import { useAISidebar, useAssistantDisplayMode } from '@/hooks/use-ai-sidebar';
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip';
+import { parseAsString, useQueryStates } from 'nuqs';
 
 // Sparkles constellation matching SF Symbol "sparkles" on iOS/macOS. Painted
 // with the same 4-stop linear gradient as `AssistantButton.swift` (151deg-ish:
@@ -45,13 +47,22 @@ const AIFabSparkleIcon = ({ size = 18 }: { size?: number }) => (
 // (sparkle icon + label, ultra-thick material background, subtle stroke + shadow).
 // Opens the assistant in whichever display mode the user last picked.
 const AIToggleButton = () => {
+  const { isReplyOpen } = useReplyNavigation();
   const { toggleOpen: toggleAISidebar, open: isSidebarOpen, setIsFullScreen } = useAISidebar();
   // We don't change the mode here, but reading it keeps the hook tree stable and lets
   // future iterations branch the icon by mode without another refactor.
   useAssistantDisplayMode(setIsFullScreen);
+  const [compose] = useQueryStates({
+    isComposeOpen: parseAsString,
+    mode: parseAsString,
+    activeReplyId: parseAsString,
+  });
 
   return (
-    !isSidebarOpen && (
+    !isSidebarOpen &&
+    !compose.isComposeOpen &&
+    !isReplyOpen &&
+    !(compose.mode && compose.activeReplyId) && (
       <div className="fixed bottom-5 right-5 z-50">
         <Tooltip>
           <TooltipTrigger asChild>

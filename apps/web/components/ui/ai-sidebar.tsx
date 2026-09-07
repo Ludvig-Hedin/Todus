@@ -46,13 +46,11 @@ import { GroupChatView } from '@/components/ui/group-chat-view';
 import { ModelSelector } from '@/components/ui/model-selector';
 import { useActiveConnection } from '@/hooks/use-connections';
 import { useSearchValue } from '@/hooks/use-search-value';
-import useSearchLabels from '@/hooks/use-labels-search';
 import { useNavigate, useParams } from 'react-router';
 import { AIChat } from '@/components/create/ai-chat';
 import { useTRPC } from '@/providers/query-provider';
 import { useSettings } from '@/hooks/use-settings';
 import { Tools } from '../../../server/src/types';
-import { useDoState } from '../mail/use-do-state';
 import { useBilling } from '@/hooks/use-billing';
 import { PromptsDialog } from './prompts-dialog';
 import { Button } from '@/components/ui/button';
@@ -60,10 +58,9 @@ import { useHotkeys } from 'react-hotkeys-hook';
 import { useLabels } from '@/hooks/use-labels';
 import { useAgentChat } from 'agents/ai-react';
 import type { MentionRef } from '@zero/shared';
-import { IncomingMessageType } from '../party';
 import { Gauge } from '@/components/ui/gauge';
 import { createPortal } from 'react-dom';
-import { useAgent } from 'agents/react';
+import { useMailAgent } from '@/providers/mail-realtime-provider';
 import { useQueryState } from 'nuqs';
 import { cn } from '@/lib/utils';
 import posthog from 'posthog-js';
@@ -710,7 +707,15 @@ function FloatingShell({ children }: FloatingShellProps) {
   );
 }
 
-function AISidebar({ className }: AISidebarProps) {
+function AISidebar(props: AISidebarProps) {
+  const shared = useMailAgent();
+  return shared ? <AISidebarContent key={`${shared.ownerId}:${shared.connectionId}`}
+    {...props} agent={shared.agent} /> : null;
+}
+
+function AISidebarContent({ className, agent }: AISidebarProps & {
+  agent: NonNullable<ReturnType<typeof useMailAgent>>['agent'];
+}) {
   const { open, setOpen, isFullScreen, setIsFullScreen, toggleViewMode, isSidebar, isPopup } =
     useAISidebar();
   const { displayMode, setDisplayMode } = useAssistantDisplayMode(setIsFullScreen);
@@ -735,54 +740,10 @@ function AISidebar({ className }: AISidebarProps) {
   const { refetch: refetchLabels } = useLabels();
   const [searchValue] = useSearchValue();
   const { data: activeConnection } = useActiveConnection();
-  const [, setDoState] = useDoState();
-  const { labels } = useSearchLabels();
   const [pendingMentions, setPendingMentions] = useState<MentionRef[]>([]);
-
-  const onMessage = useCallback(
-    (message: MessageEvent<string>) => {
-      try {
-        const parsedData = JSON.parse(message.data);
-        const { type } = parsedData;
-        if (type === IncomingMessageType.Mail_Get) {
-          const { threadId } = parsedData;
-          queryClient.invalidateQueries({
-            queryKey: trpc.mail.get.queryKey({ id: threadId }),
-          });
-        } else if (type === IncomingMessageType.Mail_List) {
-          const { folder } = parsedData;
-          queryClient.invalidateQueries({
-            queryKey: trpc.mail.listThreads.infiniteQueryKey({
-              folder,
-              labelIds: labels,
-              q: searchValue.value,
-            }),
-          });
-        } else if (type === IncomingMessageType.User_Topics) {
-          queryClient.invalidateQueries({
-            queryKey: trpc.labels.list.queryKey(),
-          });
-        } else if (type === IncomingMessageType.Do_State) {
-          const { isSyncing, syncingFolders, storageSize, counts, shards } = parsedData;
-          setDoState({ isSyncing, syncingFolders, storageSize, counts: counts ?? [], shards });
-        }
-      } catch (error) {
-        console.error('error parsing party message', error, { rawMessage: message.data });
-      }
-    },
-    [queryClient, trpc, labels, searchValue.value, setDoState],
-  );
 
   // User's AI provider/model preferences — passed to backend so it uses the right model
   const { data: userSettings } = useSettings();
-
-  const agent = useAgent({
-    agent: 'ZeroAgent',
-    name: String(activeConnection?.id ?? 'general'),
-    host: `${import.meta.env.VITE_PUBLIC_BACKEND_URL}`,
-    onError: (e) => console.error('[ZeroAgent] error:', e),
-    onMessage,
-  });
 
   const chatState = useAgentChat({
     getInitialMessages: async () => {

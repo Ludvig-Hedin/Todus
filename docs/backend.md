@@ -69,3 +69,25 @@ Typed in `src/env.ts`; non-secret values in `wrangler.jsonc` `vars`; secrets via
 ## Deploy
 
 `bun deploy:backend` → `wrangler deploy --env production` (staging via the `deploy:staging` script in `apps/server`). DB migrations: see [deployment.md](deployment.md).
+
+
+## Gmail recovery and live connection access (2026-09-07)
+
+`lib/gmail-history-sync.ts` applies current provider snapshots before moving the
+saved history cursor. Large or expired history starts a resumable full scan with
+100 threads per pass. Confirmed provider 404 responses remove cached copies;
+other failures keep the retry point. The final baseline cursor is followed by a
+delta sync so changes during the scan remain visible. Recovery does not run AI
+mail actions. New-message automation remains best effort.
+
+The connection-named workflow serializes these updates. Provider label replacement
+uses the installed synchronous Durable SQLite transaction API. Mail notifications
+include account identity for frontend cache updates.
+
+The SDK agent router requires a fresh Better Auth session and database ownership
+of the named connection for both HTTP and WebSocket access. Only the mail agent
+namespace is exposed. Supplied browser origins must match the existing trusted
+origin list. Invalid MCP authentication no longer logs request headers.
+
+These paths have source review. Worker retries, provider changes and socket access
+still require the live acceptance run in the [web assessment](audits/notion-mail-replacement-2026-09-06.md).

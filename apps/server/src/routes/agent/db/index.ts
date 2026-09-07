@@ -1,8 +1,8 @@
-import { eq, count, inArray, and, sql, desc, lt, like, or } from 'drizzle-orm';
+import { eq, count, inArray, and, sql, desc, lt, gt, like, or } from 'drizzle-orm';
 import type { DrizzleSqliteDODatabase } from 'drizzle-orm/durable-sqlite';
 import { threads, threadLabels, labels } from './schema';
-import type * as schema from './schema';
 import { getFolderTags } from '../../../lib/utils';
+import type * as schema from './schema';
 
 export type DB = DrizzleSqliteDODatabase<typeof schema>;
 
@@ -72,6 +72,57 @@ export async function create(db: DB, thread: InsertThread, labelIds?: string[]):
 
     return res;
   });
+}
+
+/** Provider snapshots replace provider labels while retaining labels stored only by this app. */
+export async function applyProviderSnapshot(
+  db: DB,
+  thread: InsertThread,
+  providerLabels: string[],
+  onlyIfExists: boolean,
+): Promise<boolean> {
+  let stored = false;
+  // Durable SQLite transactions are synchronous and do not return the callback's result.
+  db.transaction((tx) => {
+    const [existing] = tx
+      .select({ id: threads.id })
+      .from(threads)
+      .where(eq(threads.id, thread.id))
+      .all();
+    if (onlyIfExists && !existing) return;
+    const current = tx
+      .select({ id: threadLabels.labelId })
+      .from(threadLabels)
+      .where(eq(threadLabels.threadId, thread.id))
+      .all();
+    const localLabels = current
+      .filter(({ id }) => id === 'SNOOZED' || id === 'MUTE')
+      .map(({ id }) => id);
+    const labelIds = [...new Set([...providerLabels, ...localLabels])];
+    tx.insert(threads).values(thread).onConflictDoUpdate({ target: threads.id, set: thread }).run();
+    tx.delete(threadLabels).where(eq(threadLabels.threadId, thread.id)).run();
+    if (labelIds.length) {
+      tx.insert(labels)
+        .values(labelIds.map((id) => ({ id, name: id, color: '#000000' })))
+        .onConflictDoNothing()
+        .run();
+      tx.insert(threadLabels)
+        .values(labelIds.map((labelId) => ({ threadId: thread.id, labelId })))
+        .run();
+    }
+    stored = true;
+  });
+  return stored;
+}
+
+export async function listSyncThreadIds(db: DB, after?: string) {
+  const rows = await db
+    .select({ id: threads.id })
+    .from(threads)
+    .where(after ? gt(threads.id, after) : undefined)
+    .orderBy(threads.id)
+    .limit(100);
+  return rows.map(({ id }) => id);
 }
 
 export async function createLabel(db: DB, label: InsertLabel): Promise<Label> {
@@ -612,10 +663,7 @@ export async function listSendersForFolder(
       ? await baseQuery
           .innerJoin(threadLabels, eq(threads.id, threadLabels.threadId))
           .where(
-            and(
-              sql`${threads.latestSender} IS NOT NULL`,
-              inArray(threadLabels.labelId, labelTags),
-            ),
+            and(sql`${threads.latestSender} IS NOT NULL`, inArray(threadLabels.labelId, labelTags)),
           )
           .orderBy(desc(threads.latestReceivedOn))
           .limit(maxThreads)

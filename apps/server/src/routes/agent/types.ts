@@ -65,10 +65,12 @@ export type OutgoingMessage =
     }
   | {
       type: OutgoingMessageType.Mail_List;
+      connectionId?: string;
       folder: string;
     }
   | {
       type: OutgoingMessageType.Mail_Get;
+      connectionId?: string;
       threadId: string;
     }
   | {

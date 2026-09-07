@@ -33,8 +33,10 @@ import {
   useTRPC,
 } from '@/providers/query-provider';
 import { useOptimisticThreadState } from '@/components/mail/optimistic-thread-state';
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import { useMemo, type ReactNode, useState, useCallback } from 'react';
 import { useOptimisticActions } from '@/hooks/use-optimistic-actions';
+import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
 import { ExclamationCircle, Mail, Clock } from '../icons/icons';
 import { LabelDialog } from '@/components/labels/label-dialog';
 import { SnoozeDialog } from '@/components/mail/snooze-dialog';
@@ -49,7 +51,6 @@ import { useMail } from '../mail/use-mail';
 import { Checkbox } from '../ui/checkbox';
 import { m } from '@/paraglide/messages';
 import { useParams } from 'react-router';
-import { useQueryState } from 'nuqs';
 import { toast } from 'sonner';
 
 interface EmailAction {
@@ -288,10 +289,17 @@ export function ThreadContextMenu({
   const currentFolder = folder ?? '';
   const isArchiveFolder = currentFolder === FOLDERS.ARCHIVE;
   const isSnoozedFolder = currentFolder === FOLDERS.SNOOZED;
-  const [, setMode] = useQueryState('mode');
-  const [openThreadId, setThreadId] = useQueryState('threadId');
+  const { requestNavigation } = useReplyNavigation();
+  const [openThreadId] = useQueryState('threadId');
+  const [, setReplyState] = useQueryStates({
+    threadId: parseAsString,
+    mode: parseAsString,
+    activeReplyId: parseAsString,
+    replyDraftId: parseAsString,
+    draftId: parseAsString,
+    isComposeOpen: parseAsString,
+  });
   const { data: threadData } = useThread(threadId);
-  const [, setActiveReplyId] = useQueryState('activeReplyId');
   const optimisticState = useOptimisticThreadState(threadId);
   const trpc = useTRPC();
   const connectionId = useConnectionScope();
@@ -403,23 +411,23 @@ export function ThreadContextMenu({
     }
   };
 
-  const handleThreadReply = () => {
-    setMode('reply');
-    setThreadId(threadId);
-    if (threadData?.latest) setActiveReplyId(threadData?.latest?.id);
+  const openReply = (mode: 'reply' | 'replyAll' | 'forward') => {
+    const replyMessageId = threadData?.latest?.id;
+    if (!replyMessageId) return;
+    void requestNavigation(async () => {
+      await setReplyState((current) => ({
+        threadId,
+        mode,
+        activeReplyId: replyMessageId,
+        replyDraftId: null,
+        draftId: current.isComposeOpen ? current.draftId : null,
+      }));
+    });
   };
 
-  const handleThreadReplyAll = () => {
-    setMode('replyAll');
-    setThreadId(threadId);
-    if (threadData?.latest) setActiveReplyId(threadData?.latest?.id);
-  };
-
-  const handleThreadForward = () => {
-    setMode('forward');
-    setThreadId(threadId);
-    if (threadData?.latest) setActiveReplyId(threadData?.latest?.id);
-  };
+  const handleThreadReply = () => openReply('reply');
+  const handleThreadReplyAll = () => openReply('replyAll');
+  const handleThreadForward = () => openReply('forward');
 
   const handleOpenInNewTab = () => {
     window.open(`/mail/${folder ?? 'inbox'}?threadId=${encodeURIComponent(threadId)}`, '_blank');
@@ -480,8 +488,13 @@ export function ThreadContextMenu({
         bulkSelected: current.bulkSelected.filter((id) => !deleted.has(id)),
       }));
       if (openThreadId && deleted.has(openThreadId)) {
-        setThreadId(null);
-        setActiveReplyId(null);
+        void setReplyState((current) => ({
+          threadId: null,
+          mode: null,
+          activeReplyId: null,
+          replyDraftId: null,
+          draftId: current.isComposeOpen ? current.draftId : null,
+        }));
       }
       await Promise.all([
         listQueryClient.invalidateQueries({ queryKey: [['mail']] }),
@@ -494,10 +507,13 @@ export function ThreadContextMenu({
         throw new Error(`${deleted.size} deleted. ${failedCount} could not be deleted.`);
       return deleted.size;
     };
-    toast.promise(deleteTargets(), {
-      loading: 'Deleting…',
-      success: (count) => `${count} deleted`,
-      error: (error) => (error instanceof Error ? error.message : 'Could not delete these emails.'),
+    void requestNavigation(() => {
+      toast.promise(deleteTargets(), {
+        loading: 'Deleting…',
+        success: (count) => `${count} deleted`,
+        error: (error) =>
+          error instanceof Error ? error.message : 'Could not delete these emails.',
+      });
     });
   };
 

@@ -1,3 +1,4 @@
+import { ReplyNavigationProvider } from '@/providers/reply-navigation-provider';
 import { ConnectionFilterProvider } from '@/providers/connection-filter-provider';
 import { useKeyboardLayout } from '@/components/keyboard-layout-indicator';
 import { LoadingProvider } from '@/components/context/loading-context';
@@ -96,7 +97,7 @@ export function ClientProviders({ children }: PropsWithChildren) {
               <ConnectionFilterProvider>
                 <LoadingProvider>
                   <AppWarmup />
-                  {children}
+                  <ReplyNavigationProvider>{children}</ReplyNavigationProvider>
                   <Toaster />
                 </LoadingProvider>
               </ConnectionFilterProvider>

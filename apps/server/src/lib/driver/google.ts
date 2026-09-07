@@ -11,9 +11,10 @@ import {
 import { mapGoogleLabelColor, mapToGoogleLabelColor } from './google-label-color-map';
 import { inlineImageDataUrl, MAX_INLINE_IMAGE_BYTES } from '../inline-email-image';
 import { parseAddressList, parseFrom, wasSentWithTLS } from '../email-utils';
+import { parseAddressList as parseRawAddressList } from 'email-addresses';
 import type { IOutgoingMessage, Label, ParsedMessage } from '../../types';
+import type { MailManager, ManagerConfig, ParsedDraft } from './types';
 import { sanitizeTipTapHtml } from '../sanitize-tip-tap-html';
-import type { MailManager, ManagerConfig } from './types';
 import { type gmail_v1, gmail } from '@googleapis/gmail';
 import { OAuth2Client } from 'google-auth-library';
 import type { CreateDraftData } from '../schemas';
@@ -24,6 +25,19 @@ import * as cheerio from 'cheerio';
 import { env } from '../../env';
 import { Effect } from 'effect';
 import * as he from 'he';
+
+// Drafts must reject invalid recipients instead of substituting the reader's fallback sender.
+function draftAddresses(value: string) {
+  if (!value.trim()) return [];
+  const parsed = parseRawAddressList(value);
+  if (!parsed) throw new Error('A draft recipient could not be read. Check the email addresses.');
+  return parsed
+    .flatMap((entry) => (entry.type === 'group' ? entry.addresses : [entry]))
+    .map((entry) => {
+      if (!entry.address) throw new Error('A draft recipient is missing an email address.');
+      return { addr: entry.address, name: entry.name || undefined };
+    });
+}
 
 export class GoogleMailManager implements MailManager {
   private auth;
@@ -75,20 +89,46 @@ export class GoogleMailManager implements MailManager {
     return this.withErrorHandler(
       'listHistory',
       async () => {
-        const response = await this.gmail.users.history.list({
-          userId: 'me',
-          startHistoryId: historyId,
+        const history: gmail_v1.Schema$History[] = [];
+        const tokens = new Set<string>();
+        let pageToken: string | undefined;
+        let nextHistoryId = historyId;
+        for (let page = 0; page < 100; page++) {
+          const response = await this.gmail.users.history.list({
+            userId: 'me', startHistoryId: historyId, pageToken, maxResults: 500,
+          });
+          history.push(...(response.data.history ?? []));
+          nextHistoryId = response.data.historyId ?? nextHistoryId;
+          const next = response.data.nextPageToken;
+          if (!next) return { history: history as T[], historyId: nextHistoryId };
+          if (tokens.has(next)) throw new Error('Gmail history repeated a page token. Retry sync.');
+          tokens.add(next);
+          pageToken = next;
+        }
+        throw Object.assign(new Error('Gmail history requires a full sync.'), {
+          code: 'HISTORY_TOO_LARGE',
         });
-
-        const history = response.data.history || [];
-        const nextHistoryId = response.data.historyId || historyId;
-
-        return { history: history as T[], historyId: nextHistoryId };
       },
       { historyId },
     );
   }
-  public async getAttachment(messageId: string, attachmentId: string) {
+  public async getSyncHistoryId() {
+    const response = await this.gmail.users.getProfile({ userId: 'me' });
+    if (!response.data.historyId) throw new Error('Gmail did not return a sync checkpoint.');
+    return response.data.historyId;
+  }
+
+  public async listSyncThreads(pageToken?: string) {
+    const response = await this.gmail.users.threads.list({
+      userId: 'me', includeSpamTrash: true, maxResults: 100, pageToken,
+    });
+    return {
+      ids: (response.data.threads ?? []).map((thread) => thread.id).filter((id): id is string => !!id),
+      nextPageToken: response.data.nextPageToken ?? null,
+    };
+  }
+
+  public async getAttachment(messageId: string, attachmentId: string, requireData = false) {
     return this.withErrorHandler(
       'getAttachment',
       async () => {
@@ -98,6 +138,9 @@ export class GoogleMailManager implements MailManager {
           id: attachmentId,
         });
 
+        if (requireData && typeof response.data.data !== 'string') {
+          throw new Error('Draft attachment data is unavailable. Try loading the draft again.');
+        }
         const attachmentData = response.data.data || '';
 
         const base64 = fromBase64Url(attachmentData);
@@ -122,33 +165,36 @@ export class GoogleMailManager implements MailManager {
           attachmentParts.map(async (part, index) => {
             const attachmentId = part.body?.attachmentId;
             const embeddedData = part.body?.data;
-            if (!attachmentId && typeof embeddedData !== 'string') {
-              return null;
+            const size = part.body?.size;
+            if (typeof size !== 'number' || size < 0) {
+              throw new Error('An attachment has no valid size. Retry the download.');
             }
-
-            try {
-              const attachmentData = embeddedData
-                ? fromBase64Url(embeddedData)
+            const body = typeof embeddedData === 'string'
+              ? fromBase64Url(embeddedData)
+              : size === 0 ? ''
                 : attachmentId
-                  ? await this.getAttachment(messageId, attachmentId)
-                  : '';
-              return {
-                filename: part.filename || '',
-                mimeType: part.mimeType || '',
-                size: Number(part.body?.size || 0),
-                attachmentId: this.attachmentPartId(messageId, part, index),
-                headers:
-                  part.headers?.map((h) => ({
-                    name: h.name ?? '',
-                    value: h.value ?? '',
-                  })) ?? [],
-                body: attachmentData ?? '',
-              };
-            } catch {
-              return null;
+                  ? await this.getAttachment(messageId, attachmentId, true)
+                  : undefined;
+            if (
+              body === undefined ||
+              !/^[A-Za-z0-9+/]*={0,2}$/.test(body) ||
+              body.replace(/=+$/, '').length % 4 === 1 ||
+              Buffer.from(body, 'base64').length !== size
+            ) {
+              throw new Error('An attachment could not be downloaded in full. Retry the download.');
             }
+            return {
+              filename: part.filename || '',
+              mimeType: part.mimeType || '',
+              size,
+              attachmentId: this.attachmentPartId(messageId, part, index),
+              headers: part.headers?.map((header) => ({
+                name: header.name ?? '', value: header.value ?? '',
+              })) ?? [],
+              body,
+            };
           }),
-        ).then((attachments) => attachments.filter((a): a is NonNullable<typeof a> => a !== null));
+        );
 
         return attachments;
       },
@@ -658,44 +704,39 @@ export class GoogleMailManager implements MailManager {
 
         const drafts = await Promise.all(
           (res.data.drafts || []).map(async (draft) => {
-            if (!draft.id) return null;
-            try {
-              const msg = await this.gmail.users.drafts.get({
-                userId: 'me',
-                id: draft.id,
-                format: 'full',
-              });
-              const message = msg.data.message;
-              if (!message) return null;
+            if (!draft.id) throw new Error('A draft is missing its provider ID.');
+            const msg = await this.gmail.users.drafts.get({
+              userId: 'me',
+              id: draft.id,
+              format: 'full',
+            });
+            const message = msg.data.message;
+            if (!message?.id) throw new Error('A draft message could not be loaded.');
 
-              const parsed = this.parse(message);
-              const headers = message.payload?.headers || [];
-              const date = headers.find((h) => h.name?.toLowerCase() === 'date')?.value;
+            const parsed = this.parse(message);
+            const headers = message.payload?.headers || [];
+            const date = headers.find((h) => h.name?.toLowerCase() === 'date')?.value;
 
-              return {
-                ...parsed,
-                id: draft.id,
-                threadId: draft.message?.id,
-                receivedOn: date || new Date().toISOString(),
-              };
-            } catch {
-              return null;
-            }
+            return {
+              ...parsed,
+              id: draft.id,
+              threadId: message.threadId,
+              draftMessageId: message.id,
+              receivedOn: date || new Date().toISOString(),
+            };
           }),
         );
 
-        const sortedDrafts = [...drafts]
-          .filter((draft) => draft !== null)
-          .sort((a, b) => {
-            const dateA = new Date(a?.receivedOn || new Date()).getTime();
-            const dateB = new Date(b?.receivedOn || new Date()).getTime();
-            return dateB - dateA;
-          });
+        const sortedDrafts = [...drafts].sort((a, b) => {
+          const dateA = new Date(a?.receivedOn || new Date()).getTime();
+          const dateB = new Date(b?.receivedOn || new Date()).getTime();
+          return dateB - dateA;
+        });
 
         return {
           threads: sortedDrafts.map((draft) => ({
             id: draft.id,
-            historyId: draft.threadId ?? null,
+            historyId: draft.draftMessageId,
             $raw: draft,
           })),
           nextPageToken: res.data.nextPageToken ?? null,
@@ -708,23 +749,36 @@ export class GoogleMailManager implements MailManager {
     return this.withErrorHandler(
       'createDraft',
       async () => {
+        const existing = data.id
+          ? (
+              await this.gmail.users.drafts.get({
+                userId: 'me',
+                id: data.id,
+                format: 'full',
+              })
+            ).data.message
+          : undefined;
+        if (data.id && !existing) throw new Error('The original draft could not be loaded.');
+        const existingHeader = (name: string) =>
+          existing?.payload?.headers?.find((header) => header.name?.toLowerCase() === name)
+            ?.value ?? undefined;
         const { html: message, inlineImages } = await sanitizeTipTapHtml(data.message);
         const msg = createMimeMessage();
-        msg.setSender('me');
-        // name <email@example.com>
-        const to = data.to.split(', ').map((recipient: string) => {
-          if (recipient.includes('<')) {
-            const [name, email] = recipient.split('<');
-            return { addr: email.replace('>', ''), name: name.replace('>', '') };
-          }
-          return { addr: recipient };
-        });
-
-        msg.setTo(to);
-        if (data.cc)
-          msg.setCc(data.cc?.split(', ').map((recipient: string) => ({ addr: recipient })));
-        if (data.bcc)
-          msg.setBcc(data.bcc?.split(', ').map((recipient: string) => ({ addr: recipient })));
+        const sender = draftAddresses(
+          data.fromEmail ?? existingHeader('from') ?? this.config.auth.email,
+        );
+        if (sender.length !== 1) throw new Error('Choose one sender for this draft.');
+        msg.setSender(sender[0]!);
+        const to = draftAddresses(data.to);
+        const cc = draftAddresses(data.cc ?? '');
+        const bcc = draftAddresses(data.bcc ?? '');
+        if (to.length) msg.setTo(to);
+        if (cc.length) msg.setCc(cc);
+        if (bcc.length) msg.setBcc(bcc);
+        for (const name of ['In-Reply-To', 'References'] as const) {
+          const value = data.headers?.[name] ?? existingHeader(name.toLowerCase());
+          if (value) msg.setHeader(name, value.replace(/\r?\n[ \t]+/g, ' '));
+        }
 
         msg.setSubject(data.subject);
         msg.addMessage({
@@ -758,7 +812,9 @@ export class GoogleMailManager implements MailManager {
               base64Data = buffer.toString('base64');
             }
 
-            if (!base64Data) continue;
+            if (base64Data === undefined) {
+              throw new Error('A draft attachment could not be saved.');
+            }
 
             msg.addAttachment({
               filename: attachment.name,
@@ -778,7 +834,7 @@ export class GoogleMailManager implements MailManager {
         const requestBody = {
           message: {
             raw: encodedMessage,
-            threadId: data.threadId,
+            threadId: data.threadId ?? existing?.threadId,
           },
         };
 
@@ -1318,85 +1374,123 @@ export class GoogleMailManager implements MailManager {
     };
   }
 
-  private async parseDraft(draft: gmail_v1.Schema$Draft) {
-    if (!draft.message) return null;
-
-    const headers = draft.message.payload?.headers || [];
-    const to =
+  private async parseDraft(draft: gmail_v1.Schema$Draft): Promise<ParsedDraft | null> {
+    const message = draft.message;
+    if (!message?.id || !message.payload || !draft.id) return null;
+    const headers = message.payload.headers ?? [];
+    const header = (name: string) =>
       headers
-        .find((h) => h.name === 'To')
-        ?.value?.split(',')
-        .map((e) => e.trim())
-        .filter(Boolean) || [];
-
-    const subject = headers.find((h) => h.name === 'Subject')?.value;
-
-    const cc =
-      draft.message.payload?.headers?.find((h) => h.name === 'Cc')?.value?.split(',') || [];
-    const bcc =
-      draft.message.payload?.headers?.find((h) => h.name === 'Bcc')?.value?.split(',') || [];
-
-    const payload = draft.message.payload;
-    let content = '';
-    let attachments: {
-      filename: string;
-      mimeType: string;
-      size: number;
-      attachmentId: string;
-      headers: { name: string; value: string }[];
-      body: string;
-    }[] = [];
-
-    if (payload?.parts) {
-      //  Get body
-      const htmlPart = payload.parts.find((part) => part.mimeType === 'text/html');
-      if (htmlPart?.body?.data) {
-        content = fromBinary(htmlPart.body.data);
+        .filter((entry) => entry.name?.toLowerCase() === name)
+        .map((entry) => entry.value ?? '')
+        .join(name === 'references' ? ' ' : ', ');
+    const recipients = (name: string) => draftAddresses(header(name)).map((entry) => entry.addr);
+    const bodyParts = (part: gmail_v1.Schema$MessagePart): gmail_v1.Schema$MessagePart[] => {
+      const disposition =
+        part.headers?.find((entry) => entry.name?.toLowerCase() === 'content-disposition')?.value ??
+        '';
+      if (part.filename || /^attachment/i.test(disposition) || part.mimeType === 'message/rfc822')
+        return [];
+      if (part.mimeType === 'text/html' || part.mimeType === 'text/plain') return [part];
+      const children = (part.parts ?? []).map(bodyParts);
+      if (part.mimeType === 'multipart/alternative') {
+        return (
+          children.find((parts) => parts.some((child) => child.mimeType === 'text/html')) ??
+          children.find((parts) => parts.length) ??
+          []
+        );
       }
-
-      //  Get attachments
-      const attachmentParts = payload.parts.filter(
-        (part) => !!part.filename && !!part.body?.attachmentId,
-      );
-
-      attachments = await Promise.all(
-        attachmentParts.map(async (part) => {
-          try {
-            const attachmentData = await this.getAttachment(
-              draft.message!.id!,
-              part.body!.attachmentId!,
-            );
-            return {
-              filename: part.filename || '',
-              mimeType: part.mimeType || '',
-              size: Number(part.body?.size || 0),
-              attachmentId: part.body!.attachmentId!,
-              headers:
-                part.headers?.map((h) => ({
-                  name: h.name ?? '',
-                  value: h.value ?? '',
-                })) ?? [],
-              body: attachmentData ?? '',
-            };
-          } catch (e) {
-            console.error('Failed to get attachment', e);
-            return null;
-          }
-        }),
-      ).then((a) => a.filter((a): a is NonNullable<typeof a> => a !== null));
-    } else if (payload?.body?.data) {
-      content = fromBinary(payload.body.data);
+      return children.flat();
+    };
+    const loadPart = async (part: gmail_v1.Schema$MessagePart, allowEmptyBody = false) => {
+      const encoded =
+        typeof part.body?.data === 'string'
+          ? fromBase64Url(part.body.data)
+          : part.body?.attachmentId
+            ? await this.getAttachment(message.id!, part.body.attachmentId, true)
+            : allowEmptyBody && part.body?.size === 0
+              ? ''
+              : undefined;
+      if (
+        encoded === undefined ||
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) ||
+        encoded.replace(/=+$/, '').length % 4 === 1 ||
+        (part.body?.size != null && Buffer.from(encoded, 'base64').length !== part.body.size)
+      ) {
+        throw new Error('Draft content is incomplete. Try loading the draft again.');
+      }
+      return encoded;
+    };
+    const selectedBodyParts = bodyParts(message.payload);
+    const body = await Promise.all(
+      selectedBodyParts.map(async (part) => {
+        const contentType =
+          part.headers?.find((entry) => entry.name?.toLowerCase() === 'content-type')?.value ?? '';
+        const charset = /charset=["']?([^;"'\s]+)/i.exec(contentType)?.[1] ?? 'utf-8';
+        const decoded = new TextDecoder(charset, { fatal: true }).decode(
+          Buffer.from(await loadPart(part, true), 'base64'),
+        );
+        return part.mimeType === 'text/html'
+          ? decoded
+          : he.encode(decoded).replace(/\r?\n/g, '<br>');
+      }),
+    );
+    const originalContent = body.join('');
+    const content = await this.resolveInlineImages(
+      message.payload,
+      message.id,
+      originalContent,
+      { bytes: 4 * MAX_INLINE_IMAGE_BYTES, images: 40 },
+      (messageId, attachmentId) => this.getAttachment(messageId, attachmentId, true),
+      true,
+    );
+    const referencedCids = new Set<string>();
+    const $ = cheerio.load(originalContent);
+    $('img[src]').each((_, element) => {
+      const source = ($(element).attr('src') ?? '').trim();
+      if (/^cid:/i.test(source)) {
+        referencedCids.add(decodeURIComponent(source.slice(4)).replace(/^<|>$/g, '').trim());
+      }
+    });
+    const attachmentParts = this.findAttachments([message.payload], true).filter((part) => {
+      const cid = part.headers
+        ?.find((entry) => entry.name?.toLowerCase() === 'content-id')
+        ?.value?.trim()
+        .replace(/^<|>$/g, '')
+        .trim();
+      // Referenced image bytes are now in the editable HTML and will be embedded on save.
+      return !cid || !referencedCids.has(cid);
+    });
+    const attachments: NonNullable<ParsedDraft['attachments']> = [];
+    for (const [index, part] of attachmentParts.entries()) {
+      const attachmentBody = await loadPart(part);
+      attachments.push({
+        filename: part.filename || `attachment-${part.partId || index + 1}`,
+        mimeType: part.mimeType || 'application/octet-stream',
+        size: Buffer.from(attachmentBody, 'base64').length,
+        attachmentId: this.attachmentPartId(message.id, part, index),
+        headers: (part.headers ?? []).map((entry) => ({
+          name: entry.name ?? '',
+          value: entry.value ?? '',
+        })),
+        body: attachmentBody,
+      });
     }
-
+    const sender = recipients('from');
     return {
-      id: draft.id || '',
-      to,
-      subject: subject ? he.decode(subject).trim() : '',
+      id: draft.id,
+      to: recipients('to'),
+      cc: recipients('cc'),
+      bcc: recipients('bcc'),
+      subject: header('subject').trim(),
       content,
-      rawMessage: draft.message,
-      cc,
-      bcc,
       attachments,
+      fromEmail: sender[0],
+      threadId: message.threadId ?? null,
+      headers: {
+        'In-Reply-To': header('in-reply-to').replace(/\r?\n[ \t]+/g, ' ') || undefined,
+        References: header('references').replace(/\r?\n[ \t]+/g, ' ') || undefined,
+      },
+      rawMessage: message,
     };
   }
 
@@ -1452,6 +1546,7 @@ export class GoogleMailManager implements MailManager {
     html: string,
     budget: { bytes: number; images: number },
     fetchAttachment: (messageId: string, attachmentId: string) => Promise<string>,
+    strict = false,
   ): Promise<string> {
     if (!payload || !/cid:/i.test(html)) return html;
     const $ = cheerio.load(html);
@@ -1468,7 +1563,10 @@ export class GoogleMailManager implements MailManager {
       const cid = cidFromSource($(element).attr('src') ?? '');
       if (cid) references.set(cid, (references.get(cid) ?? 0) + 1);
     });
-    if (!references.size) return html;
+    if (!references.size) {
+      if (strict) throw new Error('This draft contains inline content that cannot be restored.');
+      return html;
+    }
     const parts = new Map<string, gmail_v1.Schema$MessagePart>();
     const queue = [{ part: payload, depth: 0 }];
     for (let index = 0; index < queue.length && index < 512; index++) {
@@ -1516,6 +1614,9 @@ export class GoogleMailManager implements MailManager {
           (messageId && part.body?.attachmentId
             ? await fetchAttachment(messageId, part.body.attachmentId)
             : '');
+        if (strict && size != null && Buffer.from(fromBase64Url(data), 'base64').length !== size) {
+          throw new Error('Draft inline attachment data is incomplete.');
+        }
         image = inlineImageDataUrl(part.mimeType ?? '', data);
       } catch {
         // The renderer shows an unavailable placeholder for unresolved CID references.
@@ -1534,7 +1635,11 @@ export class GoogleMailManager implements MailManager {
       const image = cid ? images.get(cid) : undefined;
       if (image) $(element).attr('src', image);
     });
-    return $.html();
+    const resolved = $.html();
+    if (strict && /cid:/i.test(resolved)) {
+      throw new Error('A draft inline attachment could not be restored. Try loading it again.');
+    }
+    return resolved;
   }
 
   private attachmentPartId(messageId: string, part: gmail_v1.Schema$MessagePart, index: number) {
@@ -1544,23 +1649,36 @@ export class GoogleMailManager implements MailManager {
     );
   }
 
-  private findAttachments(parts: gmail_v1.Schema$MessagePart[]): gmail_v1.Schema$MessagePart[] {
+  private findAttachments(
+    parts: gmail_v1.Schema$MessagePart[],
+    includeAll = false,
+  ): gmail_v1.Schema$MessagePart[] {
     let results: gmail_v1.Schema$MessagePart[] = [];
 
     for (const part of parts) {
-      if (part.filename && part.filename.length > 0) {
-        const contentDisposition =
-          part.headers?.find((h) => h.name?.toLowerCase() === 'content-disposition')?.value || '';
-        const isInline = contentDisposition.toLowerCase().includes('inline');
-        const hasContentId = part.headers?.some((h) => h.name?.toLowerCase() === 'content-id');
-
-        if (!isInline || (isInline && !hasContentId)) {
+      const contentDisposition =
+        part.headers?.find((header) => header.name?.toLowerCase() === 'content-disposition')
+          ?.value ?? '';
+      const isInline = contentDisposition.toLowerCase().includes('inline');
+      const hasContentId = part.headers?.some(
+        (header) => header.name?.toLowerCase() === 'content-id',
+      );
+      if (includeAll) {
+        if (
+          part.filename ||
+          /^attachment/i.test(contentDisposition) ||
+          hasContentId ||
+          part.mimeType === 'message/rfc822' ||
+          (!part.parts?.length && part.mimeType !== 'text/html' && part.mimeType !== 'text/plain')
+        ) {
           results.push(part);
         }
+      } else if (part.filename && (!isInline || !hasContentId)) {
+        results.push(part);
       }
 
       if (part.parts && Array.isArray(part.parts) && part.mimeType !== 'message/rfc822') {
-        results = results.concat(this.findAttachments(part.parts));
+        results = results.concat(this.findAttachments(part.parts, includeAll));
       }
     }
 

@@ -127,6 +127,18 @@ export const createDraftData = z.object({
   id: z.string().nullable(),
   threadId: z.string().nullable(),
   fromEmail: z.string().nullable(),
+  headers: z
+    .object({
+      'In-Reply-To': z
+        .string()
+        .regex(/^[^\r\n]*$/)
+        .optional(),
+      References: z
+        .string()
+        .regex(/^[^\r\n]*$/)
+        .optional(),
+    })
+    .optional(),
 });
 
 export type CreateDraftData = z.infer<typeof createDraftData>;
@@ -211,7 +223,9 @@ export const userSettingsSchema = z.object({
   imageCompression: z.enum(['low', 'medium', 'original']).default('medium'),
   autoRead: z.boolean().default(true),
   animations: z.boolean().default(false),
-  assistantAutomationPolicy: assistantAutomationPolicySchema.default(defaultAssistantAutomationPolicy),
+  assistantAutomationPolicy: assistantAutomationPolicySchema.default(
+    defaultAssistantAutomationPolicy,
+  ),
   calendarPreferences: calendarPreferencesSchema.default(defaultCalendarPreferences),
   // AI provider & model selection — allows users to choose their preferred LLM provider
   // and optionally use a local Ollama instance for privacy / cost / offline use.
@@ -298,11 +312,12 @@ export const defaultUserSettings: UserSettings = {
   calendarRemindersEnabled: true,
 };
 
-type DeepPartial<T> = T extends Array<infer U>
-  ? Array<DeepPartial<U>>
-  : T extends object
-    ? { [P in keyof T]?: DeepPartial<T[P]> }
-    : T;
+type DeepPartial<T> =
+  T extends Array<infer U>
+    ? Array<DeepPartial<U>>
+    : T extends object
+      ? { [P in keyof T]?: DeepPartial<T[P]> }
+      : T;
 
 type UserSettingsMergeInput = Omit<DeepPartial<UserSettings>, 'categories'> & {
   categories?: MailCategory[];

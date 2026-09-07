@@ -28,7 +28,6 @@ import {
 import { ShareConversationDialog } from '@/components/ai/share-conversation-dialog';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useRef, useEffect, useState, useCallback, useMemo, memo, type FormEvent, type ClipboardEvent } from 'react';
-import { useActiveConnection } from '@/hooks/use-connections';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { useTRPC } from '@/providers/query-provider';
 import { Textarea } from '@/components/ui/textarea';
@@ -38,7 +37,7 @@ import { useAgentChat } from 'agents/ai-react';
 import { formatDistanceToNow } from 'date-fns';
 import { authProxy } from '@/lib/auth-proxy';
 import type { Route } from './+types/page';
-import { useAgent } from 'agents/react';
+import { useMailAgent } from '@/providers/mail-realtime-provider';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
 
@@ -147,7 +146,14 @@ function toSafeISOString(value: unknown, fallback: Date = new Date()) {
 }
 
 export default function ChatPage() {
-  const { data: activeConnection } = useActiveConnection();
+  const shared = useMailAgent();
+  if (!shared) return <p role="status" className="text-muted-foreground p-4 text-sm">Connect an email account to open chat.</p>;
+  return <ChatPageContent key={`${shared.ownerId}:${shared.connectionId}`} agent={shared.agent} />;
+}
+
+function ChatPageContent({ agent }: {
+  agent: NonNullable<ReturnType<typeof useMailAgent>>['agent'];
+}) {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -252,14 +258,6 @@ export default function ChatPage() {
     },
     [conversationId, queryClient, refetchConversations, saveConversation, trpc.ai.getConversation],
   );
-
-  // Connect to the ZeroAgent Durable Object via WebSocket
-  const agent = useAgent({
-    agent: 'ZeroAgent',
-    name: String(activeConnection?.id ?? 'general'),
-    host: `${import.meta.env.VITE_PUBLIC_BACKEND_URL}`,
-    onError: (e) => console.error('Agent error:', e),
-  });
 
   const { messages, input, handleInputChange, append, setInput, status, stop, setMessages } =
     useAgentChat({

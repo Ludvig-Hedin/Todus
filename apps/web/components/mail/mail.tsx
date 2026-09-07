@@ -21,11 +21,13 @@ import { useCategorySettings, useDefaultCategoryId } from '@/hooks/use-categorie
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useActiveConnection, useConnections } from '@/hooks/use-connections';
 import { useConnectionFilter } from '@/providers/connection-filter-provider';
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import { useMutation, useQueries, useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AutoLabelDialog } from '@/components/labels/auto-label-dialog';
 import { useCommandPalette } from '../context/command-palette-context';
 import { useOptimisticActions } from '@/hooks/use-optimistic-actions';
+import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
 import { useHotkeys, useHotkeysContext } from 'react-hotkeys-hook';
 import { ThreadDisplay } from '@/components/mail/thread-display';
 import { Check, ChevronDown, RefreshCcw } from 'lucide-react';
@@ -49,7 +51,6 @@ import { qualifyThreadId } from '@zero/shared';
 import { Badge } from '@/components/ui/badge';
 import { m } from '@/paraglide/messages';
 import { isMac } from '@/lib/platform';
-import { useQueryState } from 'nuqs';
 import { cn } from '@/lib/utils';
 import { useAtom } from 'jotai';
 import { toast } from 'sonner';
@@ -628,21 +629,47 @@ export function MailLayout() {
   );
 }
 
-// Floating compose button for mobile — opens the compose dialog
+// Start a separate compose session from the mobile action.
 function ComposeFloatingButton() {
-  const [, setDialogOpen] = useQueryState('isComposeOpen');
-  const [, setDraftId] = useQueryState('draftId');
-  const [, setTo] = useQueryState('to');
-  const [, setActiveReplyId] = useQueryState('activeReplyId');
-  const [, setMode] = useQueryState('mode');
+  const { isReplyOpen } = useReplyNavigation();
+  const [composeState, setComposeState] = useQueryStates({
+    isComposeOpen: parseAsString,
+    draftId: parseAsString,
+    composeSession: parseAsString,
+    threadId: parseAsString,
+    activeReplyId: parseAsString,
+    replyDraftId: parseAsString,
+    mode: parseAsString,
+    to: parseAsString,
+    subject: parseAsString,
+    body: parseAsString,
+    cc: parseAsString,
+    bcc: parseAsString,
+  });
 
-  const handleCompose = async () => {
-    await setDraftId(null);
-    await setTo(null);
-    await setActiveReplyId(null);
-    await setMode(null);
-    await setDialogOpen('true');
+  const handleCompose = () => {
+    void setComposeState({
+      isComposeOpen: 'true',
+      draftId: null,
+      composeSession: crypto.randomUUID(),
+      threadId: null,
+      activeReplyId: null,
+      replyDraftId: null,
+      mode: null,
+      to: null,
+      subject: null,
+      body: null,
+      cc: null,
+      bcc: null,
+    });
   };
+
+  if (
+    composeState.isComposeOpen ||
+    isReplyOpen ||
+    (composeState.mode && composeState.activeReplyId)
+  )
+    return null;
 
   return (
     <button

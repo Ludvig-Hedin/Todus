@@ -78,6 +78,8 @@ type ThreadContent = {
 export interface EmailComposerHandle {
   requestClose: () => void;
   saveDraft: () => Promise<boolean>;
+  hasPendingChanges: () => boolean;
+  focus: () => void;
 }
 
 interface EmailComposerProps {
@@ -89,6 +91,10 @@ interface EmailComposerProps {
   initialAttachments?: File[];
   initialFromEmail?: string;
   initialDraftId?: string | null;
+  initialThreadId?: string | null;
+  contextThreadId?: string | null;
+  replyMessageId?: string | null;
+  initialDraftHeaders?: { 'In-Reply-To'?: string; References?: string };
   onDraftSaved?: (id: string) => boolean | void;
   replyingTo?: string;
   onSendEmail: (data: {
@@ -135,6 +141,10 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
       initialAttachments = [],
       initialFromEmail,
       initialDraftId,
+      initialThreadId,
+      contextThreadId,
+      replyMessageId,
+      initialDraftHeaders,
       onDraftSaved,
       onSendEmail,
       onClose,
@@ -150,16 +160,16 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     const { data: settings } = useSettings();
     const { isOnline } = useNetworkStatus();
     const [draftId, setDraftId] = useQueryState('draftId');
+    const effectiveInitialDraftId = initialDraftId !== undefined ? initialDraftId : draftId;
     const initialUnsavedContent =
-      !draftId &&
-      !initialDraftId &&
+      !effectiveInitialDraftId &&
       Boolean(
         initialMessage.trim() ||
-          initialSubject.trim() ||
-          initialTo.length ||
-          initialCc.length ||
-          initialBcc.length ||
-          initialAttachments.length,
+        initialSubject.trim() ||
+        initialTo.length ||
+        initialCc.length ||
+        initialBcc.length ||
+        initialAttachments.length,
       );
     const [showCc, setShowCc] = useState(initialCc.length > 0);
     const [showBcc, setShowBcc] = useState(initialBcc.length > 0);
@@ -167,12 +177,15 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     const [isSavingDraft, setIsSavingDraft] = useState(false);
     const [hasUnsavedChanges, setHasUnsavedChanges] = useState(initialUnsavedContent);
     const revisionRef = useRef(0);
+    const [editRevision, setEditRevision] = useState(0);
+    const [failedSaveRevision, setFailedSaveRevision] = useState<number | null>(null);
     const dirtyRef = useRef(initialUnsavedContent);
     const resettingRef = useRef(false);
     const saveInFlightRef = useRef<Promise<boolean> | null>(null);
     const markDirty = useCallback(() => {
       if (resettingRef.current) return;
       revisionRef.current += 1;
+      setEditRevision(revisionRef.current);
       dirtyRef.current = true;
       setHasUnsavedChanges(true);
     }, []);
@@ -183,12 +196,14 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     // without it, pasting an image into the search bar or another open composer
     // would attach the file to every EmailComposer on the page.
     const composerRootRef = useRef<HTMLDivElement>(null);
-    const [threadId] = useQueryState('threadId');
-    const draftThreadIdRef = useRef(threadId);
+    const [requestedThreadId] = useQueryState('threadId');
+    const threadId = contextThreadId !== undefined ? contextThreadId : requestedThreadId;
+    const draftThreadIdRef = useRef(initialThreadId !== undefined ? initialThreadId : threadId);
+    const draftHeadersRef = useRef(initialDraftHeaders);
     const [isComposeOpen, setIsComposeOpen] = useQueryState('isComposeOpen');
     const { data: emailData } = useThread(threadId ?? null);
     const { data: sendingSession } = useSession();
-    const savedDraftIdRef = useRef(draftId ?? initialDraftId ?? null);
+    const savedDraftIdRef = useRef(effectiveInitialDraftId ?? null);
     const [aiGeneratedMessage, setAiGeneratedMessage] = useState<string | null>(null);
     const [aiIsLoading, setAiIsLoading] = useState(false);
     const [isGeneratingSubject, setIsGeneratingSubject] = useState(false);
@@ -200,7 +215,8 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     const [imageQuality, setImageQuality] = useState<ImageQuality>(
       settings?.settings?.imageCompression || 'medium',
     );
-    const [activeReplyId] = useQueryState('activeReplyId');
+    const [requestedReplyId] = useQueryState('activeReplyId');
+    const activeReplyId = replyMessageId !== undefined ? replyMessageId : requestedReplyId;
     const [toggleToolbar, setToggleToolbar] = useState(false);
     const [isTemplateMenuOpen, setIsTemplateMenuOpen] = useState(false);
     const [includeSignature, setIncludeSignature] = useState(true);
@@ -561,6 +577,7 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
       if (!hasAnyContent && !savedDraftIdRef.current) {
         dirtyRef.current = false;
         setHasUnsavedChanges(false);
+        setFailedSaveRevision(null);
         return true;
       }
 
@@ -573,6 +590,7 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
         message,
         id: savedDraftIdRef.current,
         threadId: draftThreadIdRef.current || null,
+        headers: draftHeadersRef.current,
         fromEmail: values.fromEmail || null,
       };
       const save = (async () => {
@@ -583,6 +601,7 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
             attachments: await serializeFiles(files),
           });
           if (!response?.id) throw new Error('The draft was not saved.');
+          setFailedSaveRevision(null);
           savedDraftIdRef.current = response.id;
           const updateComposeUrl = onDraftSaved?.(response.id) !== false;
           // Provider success saves the draft. The URL must not delay a subsequent close.
@@ -597,6 +616,7 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
           setHasUnsavedChanges(!savedLatest);
           return savedLatest;
         } catch (error) {
+          setFailedSaveRevision(savedRevision);
           console.error('Error saving draft:', error);
           toast.error('Failed to save draft. Your changes are still here.');
           return false;
@@ -643,27 +663,50 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     };
 
     const handleClose = useCallback(() => {
-      if (isLoading) return;
+      if (isLoading || aiGeneratedMessage || aiIsLoading || isGeneratingSubject) {
+        toast.info('Finish the current send or AI action before closing this draft.');
+        return;
+      }
       if (dirtyRef.current || saveInFlightRef.current) {
         setShowLeaveConfirmation(true);
       } else {
         onClose?.();
       }
-    }, [isLoading, onClose]);
+    }, [aiGeneratedMessage, aiIsLoading, isGeneratingSubject, isLoading, onClose]);
 
     useImperativeHandle(
       ref,
       () => ({
         requestClose: handleClose,
         saveDraft: () => {
-          if (isLoading) {
-            toast.info('Wait for the current action to finish before opening another draft.');
+          if (isLoading || aiGeneratedMessage || aiIsLoading || isGeneratingSubject) {
+            toast.info('Finish the current send or AI action before leaving this draft.');
             return Promise.resolve(false);
           }
           return saveDraft();
         },
+        hasPendingChanges: () =>
+          Boolean(
+            dirtyRef.current ||
+            saveInFlightRef.current ||
+            isLoading ||
+            aiGeneratedMessage ||
+            aiIsLoading ||
+            isGeneratingSubject,
+          ),
+        focus: () => {
+          editor.commands.focus();
+        },
       }),
-      [handleClose, isLoading, saveDraft],
+      [
+        aiGeneratedMessage,
+        aiIsLoading,
+        editor,
+        handleClose,
+        isGeneratingSubject,
+        isLoading,
+        saveDraft,
+      ],
     );
 
     useEffect(() => {
@@ -709,15 +752,30 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
       };
     }, [editor, showLeaveConfirmation]);
 
+    const previouslyOnline = useRef(isOnline);
+    useEffect(() => {
+      if (isOnline && !previouslyOnline.current) setFailedSaveRevision(null);
+      previouslyOnline.current = isOnline;
+    }, [isOnline]);
+
     useEffect(() => {
       if (!hasUnsavedChanges || isSavingDraft || isLoading || !isOnline) return;
+      if (failedSaveRevision === editRevision) return;
 
       const autoSaveTimer = setTimeout(() => {
         void saveDraft();
       }, 3000);
 
       return () => clearTimeout(autoSaveTimer);
-    }, [hasUnsavedChanges, isSavingDraft, isLoading, isOnline, saveDraft]);
+    }, [
+      editRevision,
+      failedSaveRevision,
+      hasUnsavedChanges,
+      isSavingDraft,
+      isLoading,
+      isOnline,
+      saveDraft,
+    ]);
 
     useEffect(() => {
       const handlePasteFiles = (event: ClipboardEvent) => {
@@ -1245,7 +1303,26 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
                 isSaving={isSavingDraft}
                 hasUnsavedChanges={hasUnsavedChanges}
                 lastSavedAt={lastSavedAt}
+                saveFailed={failedSaveRevision !== null}
               />
+              {failedSaveRevision !== null && hasUnsavedChanges && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={
+                    !isOnline ||
+                    isSavingDraft ||
+                    isLoading ||
+                    aiIsLoading ||
+                    isGeneratingSubject ||
+                    aiGeneratedMessage !== null
+                  }
+                  onClick={() => void saveDraft()}
+                >
+                  Retry save
+                </Button>
+              )}
             </div>
           </div>
           <div className="flex items-start justify-start gap-2">
@@ -1477,10 +1554,12 @@ function DraftSaveStatus({
   isSaving,
   hasUnsavedChanges,
   lastSavedAt,
+  saveFailed,
 }: {
   isSaving: boolean;
   hasUnsavedChanges: boolean;
   lastSavedAt: number | null;
+  saveFailed: boolean;
 }) {
   if (!isSaving && lastSavedAt === null && !hasUnsavedChanges) return null;
 
@@ -1490,7 +1569,7 @@ function DraftSaveStatus({
     label = 'Saving draft…';
     busy = true;
   } else if (hasUnsavedChanges) {
-    label = 'Unsaved changes';
+    label = saveFailed ? 'Draft not saved' : 'Unsaved changes';
   } else if (lastSavedAt !== null) {
     label = 'Draft saved';
   } else {

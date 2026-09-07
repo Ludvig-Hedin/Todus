@@ -323,3 +323,21 @@ These enable the PRD goal: "Tasks can be linked back to emails or events."
 | Create | Floating FAB → bottom sheet | Keyboard shortcut → modal |
 | Calendar | CalendarKit (UIKit bridge) | System calendar integration |
 | Offline | SwiftData + EventKit local | Web app requires connection (macOS app is an Electron WebView wrapping the web app, so it also requires connection) |
+
+
+## 11. Web mail replacement acceptance (2026-09-07)
+
+The web app must support a founder's daily Gmail and calendar work before cutover.
+Sorting adds useful labels while uncertain mail remains visible in Inbox. AI replies
+remain drafts until the user sends them. See the [feature comparison](docs/audits/notion-mail-replacement-2026-09-06.md).
+
+- A reply stays attached to its original account and message while the reader changes.
+  Navigation waits for a successful save. Failed saves keep the reply available.
+- Opening a saved draft reads the latest provider copy before editing. A missing file
+  or failed read cannot become an empty draft that overwrites existing content.
+- Keyboard navigation cannot mark a different email read before a pending save succeeds.
+- Gmail history pages and retry points must prevent skipped changes. Provider deletions
+  and label changes must be reflected without replaying stale label state.
+- Real acceptance requires received test mail, correct Sent copies and attachments,
+  interrupted-send recovery, sync recovery and guest calendar updates. Local fixtures
+  and source review do not meet this requirement by themselves.

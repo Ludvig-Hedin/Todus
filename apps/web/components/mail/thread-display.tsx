@@ -1,3 +1,4 @@
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import {
   Archive,
   ArchiveX,
@@ -24,6 +25,7 @@ import { useOptimisticThreadState } from '@/components/mail/optimistic-thread-st
 import { useCreateTaskFromThread } from '@/hooks/use-create-task-from-thread';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useOptimisticActions } from '@/hooks/use-optimistic-actions';
+import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
 import { focusedIndexAtom } from '@/hooks/use-mail-navigation';
 import { type ThreadDestination } from '@/lib/thread-actions';
 import { handleUnsubscribe } from '@/lib/email-utils.client';
@@ -41,14 +43,12 @@ import { parseThreadIdentity } from '@zero/shared';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Button } from '@/components/ui/button';
 import { cleanHtml } from '@/lib/email-utils';
-import ReplyCompose from './reply-composer';
 import { APP_NAME } from '@/lib/branding';
 import { NotesPanel } from './note-panel';
 import { cn, FOLDERS } from '@/lib/utils';
 import { m } from '@/paraglide/messages';
 import MailDisplay from './mail-display';
 import { useParams } from 'react-router';
-import { useQueryState } from 'nuqs';
 import { format } from 'date-fns';
 import { useAtom } from 'jotai';
 import { toast } from 'sonner';
@@ -187,6 +187,7 @@ export function ThreadDisplay() {
 }
 
 function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[1] }) {
+  const { requestNavigation } = useReplyNavigation();
   const client = useTRPCClient();
   const isMobile = useIsMobile();
   const { toggleOpen: toggleAISidebar } = useAISidebar();
@@ -220,9 +221,23 @@ function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[
     }, []);
   }, [emailData?.messages]);
 
-  const [mode, setMode] = useQueryState('mode');
-  const [activeReplyId, setActiveReplyId] = useQueryState('activeReplyId');
-  const [, setDraftId] = useQueryState('draftId');
+  const [mode] = useQueryState('mode');
+  const [activeReplyId] = useQueryState('activeReplyId');
+  const [, setReplyState] = useQueryStates({
+    mode: parseAsString,
+    activeReplyId: parseAsString,
+    replyDraftId: parseAsString,
+    draftId: parseAsString,
+    isComposeOpen: parseAsString,
+  });
+  const clearReply = useCallback(() => {
+    void setReplyState((current) => ({
+      mode: null,
+      activeReplyId: null,
+      replyDraftId: null,
+      draftId: current.isComposeOpen ? current.draftId : null,
+    }));
+  }, [setReplyState]);
 
   const [focusedIndex, setFocusedIndex] = useAtom(focusedIndexAtom);
   const trpc = useTRPC();
@@ -241,9 +256,7 @@ function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[
 
       const nextThread = items[nextIndex];
       if (nextThread) {
-        setMode(null);
-        setActiveReplyId(null);
-        setDraftId(null);
+        clearReply();
         setThreadId(nextThread.id);
         setFocusedIndex(focusedIndex + 1);
         if (animationsEnabled) {
@@ -251,17 +264,7 @@ function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[
         }
       }
     }
-  }, [
-    items,
-    id,
-    focusedIndex,
-    setThreadId,
-    setFocusedIndex,
-    setMode,
-    setActiveReplyId,
-    setDraftId,
-    animationsEnabled,
-  ]);
+  }, [items, id, focusedIndex, setThreadId, setFocusedIndex, clearReply, animationsEnabled]);
 
   const handleUnsubscribeProcess = () => {
     if (!emailData?.latest) return;
@@ -274,28 +277,24 @@ function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[
   const isInArchive = folder === FOLDERS.ARCHIVE;
   const isInSpam = folder === FOLDERS.SPAM;
   const isInBin = folder === FOLDERS.BIN;
-  const handleClose = useCallback(() => {
-    setThreadId(null);
-    setMode(null);
-    setActiveReplyId(null);
-    setDraftId(null);
+  const handleClose = useCallback(() => requestNavigation(() => {
+    void setThreadId(null);
+    clearReply();
     setIsNotesOpen(false);
-  }, [setThreadId, setMode, setActiveReplyId, setDraftId]);
+  }), [setThreadId, clearReply, requestNavigation]);
 
   const { optimisticMoveThreadsTo } = useOptimisticActions();
 
   const moveThreadTo = useCallback(
-    async (destination: ThreadDestination) => {
+    async (destination: ThreadDestination) => requestNavigation(() => {
       if (!id) return;
 
-      setMode(null);
-      setActiveReplyId(null);
-      setDraftId(null);
+      clearReply();
 
       optimisticMoveThreadsTo([id], folder, destination);
       handleNext();
-    },
-    [id, folder, optimisticMoveThreadsTo, handleNext, setMode, setActiveReplyId, setDraftId],
+    }),
+    [id, folder, optimisticMoveThreadsTo, handleNext, clearReply, requestNavigation],
   );
 
   const { optimisticToggleStar } = useOptimisticActions();
@@ -875,8 +874,13 @@ function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    setMode('replyAll');
-                    setActiveReplyId(emailData?.latest?.id ?? '');
+                    if (!emailData?.latest?.id) return;
+                    void requestNavigation(() => setReplyState((current) => ({
+                      mode: 'replyAll',
+                      activeReplyId: emailData.latest?.id ?? null,
+                      replyDraftId: null,
+                      draftId: current.isComposeOpen ? current.draftId : null,
+                    })));
                   }}
                   className="bg-mainBlue hover:bg-mainBlue/90 inline-flex h-8 cursor-pointer items-center justify-center gap-1 overflow-hidden rounded-full px-3 transition-colors duration-100"
                 >
@@ -1066,8 +1070,6 @@ function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[
                       isFullscreen={isFullscreen}
                       totalReplies={emailData?.totalReplies}
                       allThreadAttachments={allThreadAttachments}
-                      mode={mode || undefined}
-                      activeReplyId={activeReplyId || undefined}
                       isMobile={isMobile}
                     />
                   </motion.div>
@@ -1078,22 +1080,11 @@ function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[
                   isFullscreen={isFullscreen}
                   totalReplies={emailData?.totalReplies}
                   allThreadAttachments={allThreadAttachments}
-                  mode={mode || undefined}
-                  activeReplyId={activeReplyId || undefined}
                   isMobile={isMobile}
                 />
               )}
 
-              {mode &&
-                activeReplyId &&
-                activeReplyId === emailData.messages[emailData.messages.length - 1]?.id && (
-                  <div
-                    className="border-border bg-panelLight dark:bg-panelDark sticky bottom-0 z-10 border-t px-4 py-2"
-                    id={`reply-composer-${activeReplyId}`}
-                  >
-                    <ReplyCompose messageId={activeReplyId} />
-                  </div>
-                )}
+
             </div>
           </>
         )}
@@ -1107,8 +1098,6 @@ interface MessageListProps {
   isFullscreen: boolean;
   totalReplies?: number;
   allThreadAttachments?: Attachment[];
-  mode?: string;
-  activeReplyId?: string;
   isMobile: boolean;
 }
 
@@ -1117,15 +1106,11 @@ const MessageList = ({
   isFullscreen,
   totalReplies,
   allThreadAttachments,
-  mode,
-  activeReplyId,
   isMobile,
 }: MessageListProps) => (
   <ScrollArea className={cn('flex-1', isMobile ? 'h-[calc(100%-1px)]' : 'h-full')} type="auto">
     <div className="pb-4">
       {(messages || []).map((message, index) => {
-        const isLastMessage = index === messages.length - 1;
-        const isReplyingToThisMessage = mode && activeReplyId === message.id;
 
         return (
           <div
@@ -1141,11 +1126,7 @@ const MessageList = ({
               totalEmails={totalReplies}
               threadAttachments={index === 0 ? allThreadAttachments : undefined}
             />
-            {isReplyingToThisMessage && !isLastMessage && (
-              <div className="px-4 py-2" id={`reply-composer-${message.id}`}>
-                <ReplyCompose messageId={message.id} />
-              </div>
-            )}
+
           </div>
         );
       })}

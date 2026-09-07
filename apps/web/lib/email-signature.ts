@@ -7,18 +7,20 @@ export function loadAccountSignature(connectionId?: string | null): string {
   }
 }
 
+const htmlEntities: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+export function escapeEmailText(text: string): string {
+  return text.replace(/[&<>"']/g, (character) => htmlEntities[character] ?? character);
+}
+
 export function buildEmailSignature(text: string, includeTodus: boolean): string {
-  const escaped = text.trim().replace(
-    /[&<>"']/g,
-    (character) =>
-      ({
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;',
-      })[character]!,
-  );
+  const escaped = escapeEmailText(text.trim());
   const personal = escaped
     ? `<p style="white-space:pre-wrap">${escaped.replace(/\r?\n/g, '<br>')}</p>`
     : '';

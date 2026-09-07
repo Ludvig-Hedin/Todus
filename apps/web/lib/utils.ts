@@ -1,3 +1,4 @@
+import { escapeEmailText } from './email-signature';
 import { isToday, isThisMonth, differenceInCalendarMonths } from 'date-fns';
 import { getBrowserTimezone } from './timezones';
 import { formatInTimeZone } from 'date-fns-tz';
@@ -346,10 +347,12 @@ export const constructReplyBody = (
   formattedMessage: string,
   originalDate: string,
   originalSender: Sender | undefined,
-  otherRecipients: Sender[],
+  _otherRecipients: Sender[],
 ) => {
-  const senderName = originalSender?.name || originalSender?.email || 'Unknown Sender';
-  const recipientEmails = otherRecipients.map((r) => r.email).join(', ');
+  const senderName = escapeEmailText(
+    originalSender?.name || originalSender?.email || 'Unknown Sender',
+  );
+  const senderEmail = escapeEmailText(originalSender?.email || '');
 
   return `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
@@ -358,7 +361,7 @@ export const constructReplyBody = (
       </div>
       <div style="padding-left: 16px; border-left: 3px solid #e2e8f0; color: #64748b;">
         <div style="font-size: 12px;">
-          On ${originalDate}, ${senderName} ${recipientEmails ? `&lt;${recipientEmails}&gt;` : ''} wrote:
+          On ${escapeEmailText(originalDate)}, ${senderName} ${senderEmail ? `&lt;${senderEmail}&gt;` : ''} wrote:
         </div>
       </div>
     </div>
@@ -371,8 +374,11 @@ export const constructForwardBody = (
   originalSender: Sender | undefined,
   otherRecipients: Sender[],
 ) => {
-  const senderName = originalSender?.name || originalSender?.email || 'Unknown Sender';
-  const recipientEmails = otherRecipients.map((r) => r.email).join(', ');
+  const senderName = escapeEmailText(
+    originalSender?.name || originalSender?.email || 'Unknown Sender',
+  );
+  const senderEmail = escapeEmailText(originalSender?.email || '');
+  const recipientEmails = escapeEmailText(otherRecipients.map((r) => r.email).join(', '));
 
   return `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;">
@@ -382,9 +388,9 @@ export const constructForwardBody = (
       <div style="margin-top: 20px; border-top: 1px solid #e2e8f0; padding-top: 20px;">
         <div style="font-size: 12px; color: #64748b; margin-bottom: 10px;">
           ---------- Forwarded message ----------<br/>
-          From: ${senderName} ${originalSender?.email ? `&lt;${originalSender.email}&gt;` : ''}<br/>
-          Date: ${originalDate}<br/>
-          Subject: ${originalSender?.subject || 'No Subject'}<br/>
+          From: ${senderName} ${senderEmail ? `&lt;${senderEmail}&gt;` : ''}<br/>
+          Date: ${escapeEmailText(originalDate)}<br/>
+          Subject: ${escapeEmailText(originalSender?.subject || 'No Subject')}<br/>
           To: ${recipientEmails || 'No Recipients'}
         </div>
       </div>

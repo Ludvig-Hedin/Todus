@@ -93,3 +93,22 @@ Calendar edits preserve account and occurrence identity, merge guest changes wit
 provider conflict checks, support self RSVP, and retain forms on write failure.
 See the [replacement assessment](audits/notion-mail-replacement-2026-09-06.md) for
 feature limits and the required real provider acceptance run.
+
+
+## Reply and draft sessions (2026-09-07)
+
+A reply has its own `replyDraftId`; the standalone compose `draftId` cannot select it.
+The mail layout owns one reply dock so reader and viewport changes cannot unmount
+unsaved text. A shared navigation guard saves before list, keyboard, account and route
+changes. The dock pins account, thread and reply mode for its editing session.
+
+Each draft editor performs a fresh account-scoped provider read. The mounted editor
+keeps that snapshot while the user types. File decoding must succeed for every saved
+attachment before editing starts. Read or decoding failures show Retry.
+
+
+Live mail sockets belong to `MailRealtimeProvider`, mounted in the mail layout.
+Each enabled owned account and the default account share one socket with chat.
+Updates refresh the matching account reader and both single and unified inbox
+queries while the AI panel is closed. Reconnect invalidates missed data. Account
+switches reset live query observers so every consumer receives the new default.

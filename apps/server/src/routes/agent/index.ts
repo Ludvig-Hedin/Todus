@@ -15,6 +15,9 @@
  */
 
 import {
+  applyProviderSnapshot,
+  listSyncThreadIds,
+  type InsertThread,
   countThreads,
   countThreadsByLabels,
   deleteSpamThreads,
@@ -1710,6 +1713,20 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
   //     }
   //     return await this.getThreadFromDB(id, includeDrafts);
   //   }
+
+  public async applyProviderThreadSnapshot(
+    thread: InsertThread,
+    labelIds: string[],
+    onlyIfExists = true,
+  ) {
+    const stored = await applyProviderSnapshot(this.db, thread, labelIds, onlyIfExists);
+    if (stored) this.invalidateRecipientCache();
+    return stored;
+  }
+
+  public async listThreadIdsForSync(after?: string) {
+    return listSyncThreadIds(this.db, after);
+  }
 
   public async storeThreadInDB(
     threadData: {

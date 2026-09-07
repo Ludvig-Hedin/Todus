@@ -20,11 +20,12 @@ import {
   createDefaultWorkflows,
   type WorkflowContext,
 } from './thread-workflow-utils/workflow-engine';
+import { connectionToDriver, getThread, getZeroAgent, getZeroDB } from './lib/server-utils';
 import { getServiceAccount } from './lib/factories/google-subscription.factory';
-import { getThread, getZeroAgent, getZeroDB } from './lib/server-utils';
+import { syncGmailHistory } from './lib/gmail-history-sync';
+import { GoogleMailManager } from './lib/driver/google';
 import { DurableObject } from 'cloudflare:workers';
 import { bulkDeleteKeys } from './lib/bulk-delete';
-import { type gmail_v1 } from '@googleapis/gmail';
 import { Effect, Console, Logger } from 'effect';
 import { initTracing } from './lib/tracing';
 import { connection } from './db/schema';
@@ -97,6 +98,7 @@ export type ZeroWorkflowParams = {
   connectionId: string;
   historyId: string;
   nextHistoryId: string;
+  subscriptionName?: string;
 };
 
 export type ThreadWorkflowParams = {
@@ -153,12 +155,10 @@ export type ThreadWorkflowError =
 export type UnsupportedWorkflowError = { _tag: 'UnsupportedWorkflow'; workflowType: never };
 
 export type WorkflowError =
-  | MainWorkflowError
-  | ZeroWorkflowError
-  | ThreadWorkflowError
-  | UnsupportedWorkflowError;
+  MainWorkflowError | ZeroWorkflowError | ThreadWorkflowError | UnsupportedWorkflowError;
 
 export class WorkflowRunner extends DurableObject<ZeroEnv> {
+  private historyQueue: Promise<unknown> = Promise.resolve();
   constructor(state: DurableObjectState, env: ZeroEnv) {
     super(state, env);
   }
@@ -216,10 +216,16 @@ export class WorkflowRunner extends DurableObject<ZeroEnv> {
           connectionId,
           historyId: previousHistoryId || historyId,
           nextHistoryId: historyId,
+          subscriptionName: params.subscriptionName,
         };
 
         const result = yield* Effect.tryPromise({
-          try: async () => await this.runZeroWorkflow(zeroWorkflowParams),
+          try: async () => {
+            const runner = this.env.WORKFLOW_RUNNER.get(
+              this.env.WORKFLOW_RUNNER.idFromName(`gmail-history:${connectionId}`),
+            );
+            return runner.runZeroWorkflow(zeroWorkflowParams);
+          },
           catch: (error) => ({ _tag: 'WorkflowCreationFailed' as const, error }),
         });
 
@@ -254,348 +260,54 @@ export class WorkflowRunner extends DurableObject<ZeroEnv> {
     );
   }
 
-  public runZeroWorkflow(params: ZeroWorkflowParams) {
-    return Effect.gen(this, function* () {
-      yield* Console.log('[ZERO_WORKFLOW] Starting workflow with payload:', params);
-      const { connectionId, historyId, nextHistoryId } = params;
+  public runZeroWorkflow(params: ZeroWorkflowParams): Promise<string> {
+    const run = this.historyQueue.then(() => this.syncConnectionHistory(params));
+    this.historyQueue = run.catch(() => undefined);
+    return run;
+  }
 
-      const historyProcessingKey = `history_${connectionId}__${historyId}`;
-      const keysToDelete: string[] = [];
-
-      const lockAcquired = yield* Effect.tryPromise({
-        try: async () => {
-          return await this.ctx.blockConcurrencyWhile(async () => {
-            const existingLock = await this.env.gmail_processing_threads.get(historyProcessingKey);
-            if (existingLock) {
-              return false;
-            }
-
-            await this.env.gmail_processing_threads.put(historyProcessingKey, 'true', {
-              expirationTtl: 3600,
-            });
-            return true;
-          });
-        },
-        catch: (error) => ({ _tag: 'WorkflowCreationFailed' as const, error }),
-      });
-
-      if (!lockAcquired) {
-        yield* Console.log('[ZERO_WORKFLOW] History already being processed:', {
-          connectionId,
-          historyId,
-        });
-        return yield* Effect.fail({
-          _tag: 'HistoryAlreadyProcessing' as const,
-          connectionId,
-          historyId,
-        });
-      }
-
-      yield* Console.log(
-        '[ZERO_WORKFLOW] Acquired processing lock for history:',
-        historyProcessingKey,
-      );
-
-      const { db, conn } = createDb(this.env.HYPERDRIVE.connectionString);
-
-      const foundConnection = yield* Effect.tryPromise({
-        try: async () => {
-          console.log('[ZERO_WORKFLOW] Finding connection:', connectionId);
-          const [foundConnection] = await db
-            .select()
-            .from(connection)
-            .where(eq(connection.id, connectionId.toString()));
-          await conn.end();
-          if (!foundConnection) {
-            throw new Error(`Connection not found ${connectionId}`);
-          }
-          if (!foundConnection.accessToken || !foundConnection.refreshToken) {
-            throw new Error(`Connection is not authorized ${connectionId}`);
-          }
-          console.log('[ZERO_WORKFLOW] Found connection:', foundConnection.id);
-          return foundConnection;
-        },
-        catch: (error) => ({ _tag: 'DatabaseError' as const, error }),
-      });
-
-      yield* Effect.tryPromise({
-        try: async () => conn.end(),
-        catch: (error) => ({ _tag: 'DatabaseError' as const, error }),
-      });
-
-      const agent = yield* Effect.tryPromise({
-        try: async () => {
-          const { stub: agent } = await getZeroAgent(foundConnection.id);
-          return agent;
-        },
-        catch: (error) => ({ _tag: 'DatabaseError' as const, error }),
-      });
-
-      if (foundConnection.providerId === EProviders.google) {
-        yield* Console.log('[ZERO_WORKFLOW] Processing Google provider workflow');
-
-        const history = yield* Effect.tryPromise({
-          try: async () => {
-            console.log('[ZERO_WORKFLOW] Getting Gmail history with ID:', historyId);
-            const { history } = (await agent.listHistory(historyId.toString())) as {
-              history: gmail_v1.Schema$History[];
-            };
-            console.log('[ZERO_WORKFLOW] Found history entries:', history);
-            return history;
-          },
-          catch: (error) => ({ _tag: 'GmailApiError' as const, error }),
-        });
-
-        yield* Effect.tryPromise({
-          try: () => {
-            console.log('[ZERO_WORKFLOW] Updating next history ID:', nextHistoryId);
-            return this.env.gmail_history_id.put(connectionId.toString(), nextHistoryId.toString());
-          },
-          catch: (error) => ({ _tag: 'WorkflowCreationFailed' as const, error }),
-        });
-
-        if (!history.length) {
-          yield* Console.log('[ZERO_WORKFLOW] No history found, skipping');
-          // Add the history processing key to cleanup list
-          keysToDelete.push(historyProcessingKey);
-          return 'No history found';
-        }
-
-        // Extract thread IDs from history and track label changes
-        const threadsAdded = new Set<string>();
-        const threadLabelChanges = new Map<
-          string,
-          { addLabels: Set<string>; removeLabels: Set<string> }
-        >();
-
-        // Optimal single-pass functional processing
-        const processLabelChange = (
-          labelChange: { message?: gmail_v1.Schema$Message; labelIds?: string[] | null },
-          isAddition: boolean,
-        ) => {
-          const threadId = labelChange.message?.threadId;
-          if (!threadId || !labelChange.labelIds?.length) return;
-
-          let changes = threadLabelChanges.get(threadId);
-          if (!changes) {
-            changes = { addLabels: new Set<string>(), removeLabels: new Set<string>() };
-            threadLabelChanges.set(threadId, changes);
-          }
-
-          const targetSet = isAddition ? changes.addLabels : changes.removeLabels;
-          labelChange.labelIds.forEach((labelId) => targetSet.add(labelId));
-        };
-
-        history.forEach((historyItem) => {
-          // Extract thread IDs from messages
-          historyItem.messagesAdded?.forEach((msg) => {
-            if (msg.message?.labelIds?.includes('DRAFT')) return;
-            // if (msg.message?.labelIds?.includes('SPAM')) return;
-            if (msg.message?.threadId) {
-              threadsAdded.add(msg.message.threadId);
-            }
-          });
-
-          // Process label changes using shared helper
-          historyItem.labelsAdded?.forEach((labelAdded) => processLabelChange(labelAdded, true));
-          historyItem.labelsRemoved?.forEach((labelRemoved) =>
-            processLabelChange(labelRemoved, false),
-          );
-        });
-
-        yield* Console.log(
-          '[ZERO_WORKFLOW] Found unique thread IDs:',
-          Array.from(threadLabelChanges.keys()),
-          Array.from(threadsAdded),
-        );
-
-        if (threadsAdded.size > 0) {
-          const threadWorkflowParams = Array.from(threadsAdded);
-
-          // Sync threads with proper error handling - use allSuccesses to collect successful syncs
-          const syncResults = yield* Effect.allSuccesses(
-            threadWorkflowParams.map((threadId) =>
-              Effect.tryPromise({
-                try: async () => {
-                  const result = await agent.syncThread({ threadId });
-                  console.log(`[ZERO_WORKFLOW] Successfully synced thread ${threadId}`);
-                  return { threadId, result };
-                },
-                catch: (error) => {
-                  console.error(`[ZERO_WORKFLOW] Failed to sync thread ${threadId}:`, error);
-                  // Let this effect fail so allSuccesses will exclude it
-                  throw new Error(
-                    `Failed to sync thread ${threadId}: ${error instanceof Error ? error.message : String(error)}`,
-                  );
-                },
-              }),
-            ),
-            { concurrency: 6 }, // Limit concurrency to avoid rate limits
-          );
-
-          const syncedCount = syncResults.filter((result) => result.result.success).length;
-          const failedCount = threadWorkflowParams.length - syncedCount;
-
-          if (failedCount > 0) {
-            yield* Console.log(
-              `[ZERO_WORKFLOW] Warning: ${failedCount}/${threadWorkflowParams.length} thread syncs failed. Successfully synced: ${syncedCount}`,
-            );
-            // Continue with processing - sync failures shouldn't stop the entire workflow
-            // The thread processing will continue with whatever data is available
-          } else {
-            yield* Console.log(`[ZERO_WORKFLOW] Successfully synced all ${syncedCount} threads`);
-          }
-
-          yield* Console.log('[ZERO_WORKFLOW] Synced threads:', syncResults);
-
-          // Run thread workflow for each successfully synced thread
-          if (syncedCount > 0) {
-            yield* Effect.tryPromise({
-              try: () => agent.reloadFolder('inbox'),
-              catch: (error) => ({ _tag: 'GmailApiError' as const, error }),
-            }).pipe(
-              Effect.tap(() => Console.log('[ZERO_WORKFLOW] Successfully reloaded inbox folder')),
-              Effect.orElse(() =>
-                Effect.gen(function* () {
-                  yield* Console.log('[ZERO_WORKFLOW] Failed to reload inbox folder');
-                  return undefined;
-                }),
-              ),
-            );
-
-            yield* Console.log(
-              `[ZERO_WORKFLOW] Running thread workflows for ${syncedCount} synced threads`,
-            );
-
-            const threadWorkflowResults = yield* Effect.allSuccesses(
-              syncResults.map(({ threadId }) =>
-                this.runThreadWorkflow({
-                  connectionId,
-                  threadId,
-                  providerId: foundConnection.providerId,
-                }).pipe(
-                  Effect.tap(() =>
-                    Console.log(`[ZERO_WORKFLOW] Successfully ran thread workflow for ${threadId}`),
-                  ),
-                  Effect.tapError((error) =>
-                    Console.log(
-                      `[ZERO_WORKFLOW] Failed to run thread workflow for ${threadId}:`,
-                      error,
-                    ),
-                  ),
-                ),
-              ),
-              { concurrency: 6 }, // Limit concurrency to avoid overwhelming the system
-            );
-
-            const threadWorkflowSuccessCount = threadWorkflowResults.length;
-            const threadWorkflowFailedCount = syncedCount - threadWorkflowSuccessCount;
-
-            if (threadWorkflowFailedCount > 0) {
-              yield* Console.log(
-                `[ZERO_WORKFLOW] Warning: ${threadWorkflowFailedCount}/${syncedCount} thread workflows failed. Successfully processed: ${threadWorkflowSuccessCount}`,
-              );
-            } else {
-              yield* Console.log(
-                `[ZERO_WORKFLOW] Successfully ran all ${threadWorkflowSuccessCount} thread workflows`,
-              );
-            }
-          }
-        } else {
-          yield* Console.log('[ZERO_WORKFLOW] No new threads to process');
-        }
-
-        // Process label changes for threads
-        if (threadLabelChanges.size > 0) {
-          yield* Console.log(
-            `[ZERO_WORKFLOW] Processing label changes for ${threadLabelChanges.size} threads`,
-          );
-
-          // Process each thread's label changes
-          for (const [threadId, changes] of threadLabelChanges) {
-            const addLabels = Array.from(changes.addLabels);
-            const removeLabels = Array.from(changes.removeLabels);
-
-            // Only call if there are actual changes to make
-            if (addLabels.length > 0 || removeLabels.length > 0) {
-              yield* Console.log(
-                `[ZERO_WORKFLOW] Modifying labels for thread ${threadId}: +${addLabels.length} -${removeLabels.length}`,
-              );
-              yield* Effect.tryPromise({
-                try: () => agent.modifyThreadLabelsInDB(threadId, addLabels, removeLabels, false),
-                catch: (error) => ({ _tag: 'LabelModificationFailed' as const, error, threadId }),
-              }).pipe(
-                Effect.orElse(() =>
-                  Effect.gen(function* () {
-                    yield* Console.log(
-                      `[ZERO_WORKFLOW] Failed to modify labels for thread ${threadId}`,
-                    );
-                    return undefined;
-                  }),
-                ),
-              );
-            }
-          }
-
-          yield* Console.log('[ZERO_WORKFLOW] Completed label modifications');
-        } else {
-          yield* Console.log('[ZERO_WORKFLOW] No threads with label changes to process');
-        }
-
-        // Add history processing key to cleanup list
-        keysToDelete.push(historyProcessingKey);
-
-        // Bulk delete all collected keys
-        if (keysToDelete.length > 0) {
-          yield* Effect.tryPromise({
-            try: async () => {
-              console.log('[ZERO_WORKFLOW] Bulk deleting keys:', keysToDelete);
-              const result = await bulkDeleteKeys(keysToDelete);
-              console.log('[ZERO_WORKFLOW] Bulk delete result:', result);
-              return result;
-            },
-            catch: (error) => ({ _tag: 'WorkflowCreationFailed' as const, error }),
-          }).pipe(
-            Effect.orElse(() => Effect.succeed({ successful: 0, failed: keysToDelete.length })),
-          );
-        }
-
-        yield* Console.log('[ZERO_WORKFLOW] Processing complete');
-        return 'Zero workflow completed successfully';
-      } else {
-        yield* Console.log('[ZERO_WORKFLOW] Unsupported provider:', foundConnection.providerId);
-        return yield* Effect.fail({
-          _tag: 'UnsupportedProvider' as const,
-          providerId: foundConnection.providerId,
-        });
-      }
-    }).pipe(
-      Effect.tapError((error) => Console.log('[ZERO_WORKFLOW] Error in workflow:', error)),
-      Effect.catchAll((error) => {
-        // Clean up processing flag on error using bulk delete
-        return Effect.tryPromise({
-          try: async () => {
-            const errorCleanupKey = `history_${params.connectionId}__${params.historyId}`;
-            console.log(
-              '[ZERO_WORKFLOW] Clearing processing flag for history after error:',
-              errorCleanupKey,
-            );
-            const result = await bulkDeleteKeys([errorCleanupKey]);
-            console.log('[ZERO_WORKFLOW] Error cleanup result:', result);
-            return result;
-          },
-          catch: () => ({
-            _tag: 'WorkflowCreationFailed' as const,
-            error: 'Failed to cleanup processing flag',
-          }),
-        }).pipe(
-          Effect.orElse(() => Effect.succeed({ successful: 0, failed: 1 })),
-          Effect.flatMap(() => Effect.fail(error)),
-        );
-      }),
-      Effect.provide(loggerLayer),
-      Effect.runPromise,
+  private async syncConnectionHistory(params: ZeroWorkflowParams): Promise<string> {
+    const { connectionId, subscriptionName } = params;
+    if (!subscriptionName)
+      throw new Error('A Gmail sync continuation is missing its subscription.');
+    const { db, conn } = createDb(this.env.HYPERDRIVE.connectionString);
+    const foundConnection = await db.query.connection
+      .findFirst({
+        where: eq(connection.id, connectionId),
+      })
+      .finally(() => conn.end());
+    if (!foundConnection) throw new Error(`Connection ${connectionId} was not found.`);
+    const driver = connectionToDriver(foundConnection);
+    if (!(driver instanceof GoogleMailManager))
+      throw new Error('Gmail sync needs a Google account.');
+    const result = await syncGmailHistory({
+      connectionId,
+      driver,
+      env: this.env,
+      storage: this.ctx.storage,
+      enqueue: () =>
+        this.env.thread_queue.send({
+          providerId: EProviders.google,
+          historyId: params.nextHistoryId,
+          subscriptionName,
+        }),
+    });
+    // Automation remains best effort for new arrivals. Full recovery only refreshes mail data.
+    await Effect.runPromise(
+      Effect.allSuccesses(
+        result.newThreads.map((threadId) =>
+          Effect.tryPromise(() =>
+            this.runThreadWorkflow({
+              connectionId,
+              threadId,
+              providerId: EProviders.google,
+            }),
+          ),
+        ),
+        { concurrency: 4 },
+      ),
     );
+    return result.recovering ? 'Gmail recovery continued' : 'Gmail history synced';
   }
 
   public runThreadWorkflow(params: ThreadWorkflowParams) {
