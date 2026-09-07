@@ -137,6 +137,14 @@ A subtle, non-blocking "Offline" banner appears at the top of the screen when ne
 
 **Compose:** To field (with autocomplete), Subject, Body, Send button.
 
+**Web acceptance requirements (2026-09-06):** Account-pinned actions, full-form draft
+saves and one guarded compose pane are required. Outbox distinguishes queued mail
+from provider-confirmed Sent. An uncertain send must not auto-retry. Automatic labels
+add approved custom labels and leave uncertain mail visible. Email HTML stays isolated
+from app styles and has a text recovery path. See the
+[web replacement assessment](docs/audits/notion-mail-replacement-2026-09-06.md) for
+remaining feature gaps and the real Gmail/calendar acceptance checklist.
+
 ### 4.3 Calendar Tab
 **Purpose:** Orient in time — standard day/week view.
 

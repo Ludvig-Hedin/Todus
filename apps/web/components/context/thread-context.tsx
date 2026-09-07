@@ -25,16 +25,24 @@ import {
   Trash,
   FolderIcon,
 } from 'lucide-react';
+import {
+  getAccountQueryClient,
+  getScopedTRPCClient,
+  useConnectionScope,
+  useMailListQueryClient,
+  useTRPC,
+} from '@/providers/query-provider';
 import { useOptimisticThreadState } from '@/components/mail/optimistic-thread-state';
-import { LabelDialog } from '@/components/labels/label-dialog';
+import { useMemo, type ReactNode, useState, useCallback } from 'react';
 import { useOptimisticActions } from '@/hooks/use-optimistic-actions';
 import { ExclamationCircle, Mail, Clock } from '../icons/icons';
+import { LabelDialog } from '@/components/labels/label-dialog';
 import { SnoozeDialog } from '@/components/mail/snooze-dialog';
-import { type ThreadDestination } from '@/lib/thread-actions';
-import { useThread, useThreads } from '@/hooks/use-threads';
-import { useMemo, type ReactNode, useState, useCallback } from 'react';
-import { useTRPC } from '@/providers/query-provider';
 import { useMutation, useQuery } from '@tanstack/react-query';
+import { type ThreadDestination } from '@/lib/thread-actions';
+import { parseThreadIdentity } from '@zero/shared';
+import type { Label as LabelType } from '@/types';
+import { useThread } from '@/hooks/use-threads';
 import { useLabels } from '@/hooks/use-labels';
 import { FOLDERS, LABELS } from '@/lib/utils';
 import { useMail } from '../mail/use-mail';
@@ -43,7 +51,6 @@ import { m } from '@/paraglide/messages';
 import { useParams } from 'react-router';
 import { useQueryState } from 'nuqs';
 import { toast } from 'sonner';
-import type { Label as LabelType } from '@/types';
 
 interface EmailAction {
   id: string;
@@ -63,6 +70,8 @@ interface EmailContextMenuProps {
   isSent?: boolean;
   isBin?: boolean;
   refreshCallback?: () => void;
+  isLoading?: boolean;
+  isFetching?: boolean;
 }
 
 /**
@@ -72,8 +81,16 @@ interface EmailContextMenuProps {
  * as metadata because Gmail lives outside our DB and `listContents` renders
  * from that cache.
  */
-const SaveToFolderList = ({ threadId, bulkSelected }: { threadId: string; bulkSelected: string[] }) => {
+const SaveToFolderList = ({
+  threadId,
+  bulkSelected,
+}: {
+  threadId: string;
+  bulkSelected: string[];
+}) => {
   const trpc = useTRPC();
+  const connectionId = useConnectionScope();
+  const listQueryClient = useMailListQueryClient();
   const { data: foldersData } = useQuery(trpc.folders.list.queryOptions());
   const { data: thread } = useThread(threadId);
   const addItem = useMutation(trpc.folders.addItem.mutationOptions());
@@ -92,24 +109,33 @@ const SaveToFolderList = ({ threadId, bulkSelected }: { threadId: string; bulkSe
   const handleSave = async (folderId: string, folderName: string) => {
     const latest = thread?.latest;
     try {
-      await Promise.all(
-        targetThreadIds.map((id) =>
-          addItem.mutateAsync({
+      const results = await Promise.allSettled(
+        targetThreadIds.map(async (id) => {
+          const identity = parseThreadIdentity(id);
+          const accountId = identity.connectionId ?? connectionId;
+          if (!accountId) throw new Error('The email account is still loading. Please try again.');
+          return addItem.mutateAsync({
             folderId,
             itemType: 'email',
-            itemId: id,
-            // Only the right-clicked thread has loaded metadata; bulk rows fall
-            // back to the id, which `listContents` renders as the title.
-            metadata:
-              id === threadId && latest
+            itemId: identity.threadId,
+            metadata: {
+              connectionId: accountId,
+              ...(id === threadId && latest
                 ? {
-                    title: latest.subject ?? id,
+                    title: latest.subject ?? identity.threadId,
                     subtitle: latest.sender?.name || latest.sender?.email || null,
                   }
-                : {},
-          }),
-        ),
+                : {}),
+            },
+          });
+        }),
       );
+      await Promise.all([
+        listQueryClient.invalidateQueries(trpc.folders.listContents.queryFilter({ folderId })),
+        listQueryClient.invalidateQueries(trpc.folders.summary.queryFilter()),
+      ]);
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure?.status === 'rejected') throw failure.reason;
       toast.success(
         targetThreadIds.length === 1
           ? `Saved to ${folderName}`
@@ -117,7 +143,7 @@ const SaveToFolderList = ({ threadId, bulkSelected }: { threadId: string; bulkSe
       );
     } catch (error) {
       console.error('Failed to save thread to folder:', error);
-      toast.error('Could not save to that folder');
+      toast.error(error instanceof Error ? error.message : 'Could not save to that folder');
     }
   };
 
@@ -137,18 +163,51 @@ const SaveToFolderList = ({ threadId, bulkSelected }: { threadId: string; bulkSe
   );
 };
 
-const LabelsList = ({ threadId, bulkSelected, onCreateLabel }: { threadId: string; bulkSelected: string[]; onCreateLabel: () => void }) => {
+const LabelsList = ({
+  threadId,
+  bulkSelected,
+  onCreateLabel,
+}: {
+  threadId: string;
+  bulkSelected: string[];
+  onCreateLabel: () => void;
+}) => {
   const { userLabels: labels } = useLabels();
+  const connectionId = useConnectionScope();
   const { optimisticToggleLabel } = useOptimisticActions();
   const targetThreadIds = bulkSelected.length > 0 ? bulkSelected : [threadId];
 
   const { data: thread } = useThread(threadId);
   const rightClickedThreadOptimisticState = useOptimisticThreadState(threadId);
 
+  const targetsMatchAccount = () => {
+    try {
+      const sourceAccount = parseThreadIdentity(threadId).connectionId ?? connectionId;
+      return (
+        !!sourceAccount &&
+        targetThreadIds.every(
+          (id) => (parseThreadIdentity(id).connectionId ?? connectionId) === sourceAccount,
+        )
+      );
+    } catch {
+      return false;
+    }
+  };
+  if (!targetsMatchAccount()) {
+    return (
+      <ContextMenuItem disabled className="max-w-64 whitespace-normal font-normal">
+        Select emails from this account only to use its labels.
+      </ContextMenuItem>
+    );
+  }
   if (!labels || !thread) return null;
 
   const handleToggleLabel = (labelId: string) => {
     if (!labelId) return;
+    if (!targetsMatchAccount()) {
+      toast.error('Select emails from this account only to use its labels.');
+      return;
+    }
 
     // Determine current label state considering optimistic updates
     let hasLabel = thread!.labels?.some((l) => l.id === labelId) ?? false;
@@ -169,10 +228,7 @@ const LabelsList = ({ threadId, bulkSelected, onCreateLabel }: { threadId: strin
   // If no labels exist, show create label button
   if (!labels || labels.length === 0) {
     return (
-      <ContextMenuItem 
-        onClick={onCreateLabel}
-        className="font-normal"
-      >
+      <ContextMenuItem onClick={onCreateLabel} className="font-normal">
         <Plus className="mr-2 h-4 w-4 opacity-60" />
         {m['common.mail.createNewLabel']()}
       </ContextMenuItem>
@@ -224,19 +280,22 @@ export function ThreadContextMenu({
   isSpam = false,
   isSent = false,
   isBin = false,
+  isLoading = false,
+  isFetching = false,
 }: EmailContextMenuProps) {
   const { folder } = useParams<{ folder: string }>();
   const [mail, setMail] = useMail();
-  const [{ isLoading, isFetching }] = useThreads();
   const currentFolder = folder ?? '';
   const isArchiveFolder = currentFolder === FOLDERS.ARCHIVE;
   const isSnoozedFolder = currentFolder === FOLDERS.SNOOZED;
   const [, setMode] = useQueryState('mode');
-  const [, setThreadId] = useQueryState('threadId');
+  const [openThreadId, setThreadId] = useQueryState('threadId');
   const { data: threadData } = useThread(threadId);
   const [, setActiveReplyId] = useQueryState('activeReplyId');
   const optimisticState = useOptimisticThreadState(threadId);
   const trpc = useTRPC();
+  const connectionId = useConnectionScope();
+  const listQueryClient = useMailListQueryClient();
   const { refetch: refetchLabels } = useLabels();
   const {
     optimisticMoveThreadsTo,
@@ -248,7 +307,6 @@ export function ThreadContextMenu({
     optimisticSnooze,
     optimisticUnsnooze,
   } = useOptimisticActions();
-  const { mutateAsync: deleteThread } = useMutation(trpc.mail.delete.mutationOptions());
   const { mutateAsync: createLabel } = useMutation(trpc.labels.create.mutationOptions());
 
   const { isUnread, isStarred, isImportant } = useMemo(() => {
@@ -364,7 +422,7 @@ export function ThreadContextMenu({
   };
 
   const handleOpenInNewTab = () => {
-    window.open(`/mail/${folder}?threadId=${threadId}`, '_blank');
+    window.open(`/mail/${folder ?? 'inbox'}?threadId=${encodeURIComponent(threadId)}`, '_blank');
   };
 
   const primaryActions: EmailAction[] = useMemo(
@@ -403,19 +461,44 @@ export function ThreadContextMenu({
 
   const handleDelete = () => () => {
     const targets = mail.bulkSelected.length ? mail.bulkSelected : [threadId];
-
-    toast.promise(
-      Promise.all(
-        targets.map(async (id) => {
-          return deleteThread({ id });
-        }),
-      ),
-      {
-        loading: 'Deleting...',
-        success: 'Deleted',
-        error: 'Failed to delete',
-      },
-    );
+    const deleteTargets = async () => {
+      // Resolve every identity before the first irreversible request.
+      const pinned = targets.map((id) => {
+        const identity = parseThreadIdentity(id);
+        const accountId = identity.connectionId ?? connectionId;
+        if (!accountId || !identity.threadId) throw new Error('The email account is unavailable.');
+        return { id, accountId, rawId: identity.threadId, client: getScopedTRPCClient(accountId) };
+      });
+      const results = await Promise.allSettled(
+        pinned.map(({ client, rawId }) => client.mail.delete.mutate({ id: rawId })),
+      );
+      const deleted = new Set(
+        pinned.filter((_, index) => results[index]?.status === 'fulfilled').map((item) => item.id),
+      );
+      setMail((current) => ({
+        ...current,
+        bulkSelected: current.bulkSelected.filter((id) => !deleted.has(id)),
+      }));
+      if (openThreadId && deleted.has(openThreadId)) {
+        setThreadId(null);
+        setActiveReplyId(null);
+      }
+      await Promise.all([
+        listQueryClient.invalidateQueries({ queryKey: [['mail']] }),
+        ...[...new Set(pinned.map((item) => item.accountId))].map((accountId) =>
+          getAccountQueryClient(accountId).invalidateQueries({ queryKey: [['mail']] }),
+        ),
+      ]);
+      const failedCount = results.length - deleted.size;
+      if (failedCount)
+        throw new Error(`${deleted.size} deleted. ${failedCount} could not be deleted.`);
+      return deleted.size;
+    };
+    toast.promise(deleteTargets(), {
+      loading: 'Deleting…',
+      success: (count) => `${count} deleted`,
+      error: (error) => (error instanceof Error ? error.message : 'Could not delete these emails.'),
+    });
   };
 
   const getActions = useMemo(() => {
@@ -562,22 +645,22 @@ export function ThreadContextMenu({
       name: data.name,
       color: {
         backgroundColor: data.color?.backgroundColor || '#202020',
-        textColor: data.color?.textColor || '#FFFFFF'
-      }
+        textColor: data.color?.textColor || '#FFFFFF',
+      },
     };
-    
+
     try {
       const promise = createLabel(labelData).then(async (result) => {
         await refetchLabels();
         return result;
       });
-      
+
       toast.promise(promise, {
         loading: m['common.labels.savingLabel'](),
         success: m['common.labels.saveLabelSuccess'](),
         error: m['common.labels.failedToSaveLabel'](),
       });
-      
+
       await promise;
     } catch (error) {
       console.error('Failed to create label:', error);
@@ -668,7 +751,11 @@ export function ThreadContextMenu({
               {m['common.mail.labels']()}
             </ContextMenuSubTrigger>
             <ContextMenuSubContent className="dark:bg-panelDark max-h-[520px] w-48 overflow-y-auto bg-white">
-              <LabelsList threadId={threadId} bulkSelected={mail.bulkSelected} onCreateLabel={handleOpenCreateLabel} />
+              <LabelsList
+                threadId={threadId}
+                bulkSelected={mail.bulkSelected}
+                onCreateLabel={handleOpenCreateLabel}
+              />
             </ContextMenuSubContent>
           </ContextMenuSub>
 

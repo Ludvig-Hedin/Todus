@@ -1,3 +1,5 @@
+import { resolveMailLabelFilter } from '../../lib/mail-label-filter';
+import { deliveryFingerprint, getDeliveryClient } from '../../lib/mail-delivery';
 import {
   forceReSync,
   getThreadsFromDB,
@@ -7,6 +9,10 @@ import {
   modifyThreadLabelsInDB,
   deleteAllSpam,
   reSyncThread,
+  connectionToDriver,
+  aggregateShardDataEffect,
+  getZeroSocketAgent,
+  sendDoState,
 } from '../../lib/server-utils';
 import {
   IGetThreadResponseSchema,
@@ -15,18 +21,18 @@ import {
   type ThreadSummary,
 } from '../../lib/driver/types';
 import { activeDriverProcedure, multiConnectionProcedure, router, privateProcedure } from '../trpc';
-import type { DeleteAllSpamResponse, IEmailSendBatch, IOutgoingMessage } from '../../types';
+import type { DeleteAllSpamResponse } from '../../types';
 import { updateWritingStyleMatrix } from '../../services/writing-style-service';
 import { getScheduledEmailStateTtlSeconds } from '../../lib/scheduled-email';
 import { EProviders, type ISubscribeBatch } from '../../types';
 import { processEmailHtml } from '../../lib/email-processor';
 import { defaultPageSize, FOLDERS } from '../../lib/utils';
-import { toAttachmentFiles } from '../../lib/attachments';
 import { serializedFileSchema } from '../../lib/schemas';
 import { getContext } from 'hono/context-storage';
 import { type HonoContext } from '../../ctx';
 import { TRPCError } from '@trpc/server';
 import { env } from '../../env';
+import { Effect } from 'effect';
 import { z } from 'zod';
 
 const senderSchema = z.object({
@@ -235,6 +241,7 @@ export const mailRouter = router({
         maxResults: z.number().optional().default(defaultPageSize),
         cursor: z.string().optional().default(''),
         labelIds: z.array(z.string()).optional().default([]),
+        labelSourceConnectionId: z.string().min(1).optional(),
       }),
     )
     .output(IGetThreadsResponseSchema)
@@ -262,7 +269,8 @@ export const mailRouter = router({
       let threadsResponse: IGetThreadsResponse;
 
       // Apply folder-to-label mapping when no search query is provided
-      const effectiveLabelIds = labelIds;
+      const effectiveLabelIds = await resolveMailLabelFilter(ctx.sessionUser.id, activeConnection.id, input.labelSourceConnectionId, labelIds);
+      if (effectiveLabelIds === null) return { threads: [], nextPageToken: null };
 
       if (q) {
         threadsResponse = await agent.rawListThreads({
@@ -471,6 +479,7 @@ export const mailRouter = router({
         /** Per-connection cursors for pagination */
         cursors: z.record(z.string(), z.string()).optional().default({}),
         labelIds: z.array(z.string()).optional().default([]),
+        labelSourceConnectionId: z.string().min(1).optional(),
         /** Filter to specific connection IDs (omit for all) */
         connectionIds: z.array(z.string()).optional(),
       }),
@@ -478,6 +487,14 @@ export const mailRouter = router({
     .query(async ({ ctx, input }) => {
       const { connections } = ctx;
       const { folder, q, maxResults, cursors, labelIds, connectionIds } = input;
+      if (!input.labelSourceConnectionId && labelIds.some((label) => label.startsWith('Label_'))) {
+        throw new TRPCError({ code: 'BAD_REQUEST', message: 'Choose the custom label again so its mailbox is known.' });
+      }
+
+      // A bad source filter is a request error, not an empty account in a partial result.
+      if (input.labelSourceConnectionId) {
+        await resolveMailLabelFilter(ctx.sessionUser.id, input.labelSourceConnectionId, input.labelSourceConnectionId, labelIds);
+      }
 
       // Filter to requested connections, or use all
       const targetConnections = connectionIds
@@ -513,11 +530,12 @@ export const mailRouter = router({
               exhausted: true,
             };
           }
-          const threadsResponse = await getThreadsFromDB(conn.id, {
+          const mappedLabels = await resolveMailLabelFilter(ctx.sessionUser.id, conn.id, input.labelSourceConnectionId, labelIds);
+          const threadsResponse = mappedLabels === null ? { threads: [], nextPageToken: null } : await getThreadsFromDB(conn.id, {
             folder,
             q,
             maxResults: perConnectionLimit,
-            labelIds,
+            labelIds: mappedLabels,
             pageToken: cursor,
           });
 
@@ -879,263 +897,155 @@ export const mailRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const { activeConnection, sessionUser } = ctx;
-      const executionCtx = getContext<HonoContext>().executionCtx;
-      const agent = await getZeroAgent(activeConnection.id, executionCtx);
-
-      const { draftId, scheduleAt, attachments, clientSendId, ...mail } = input as typeof input & {
-        scheduleAt?: string;
-        clientSendId?: string;
-      };
-
-      // Idempotency gate: if this clientSendId already completed a send for
-      // this connection, treat the retry as a success without re-sending.
-      const dedupeKey = clientSendId ? `send-dedupe:${activeConnection.id}:${clientSendId}` : null;
-      if (dedupeKey) {
-        const already = await env.pending_emails_status.get(dedupeKey);
-        if (already) {
-          return { success: true, deduplicated: true } as const;
-        }
-      }
-
+      const executionCtx = ctx.c.executionCtx;
+      const { clientSendId, scheduleAt, ...payload } = input;
       const db = await getZeroDB(sessionUser.id);
-      const userSettings = await db.findUserSettings();
-      const undoSendEnabled = userSettings?.settings?.undoSendEnabled ?? false;
-      const shouldSchedule = !!scheduleAt || undoSendEnabled;
-
-      const afterTask = async () => {
-        try {
-          console.warn('Saving writing style matrix...');
-          await updateWritingStyleMatrix(activeConnection.id, input.message);
-          console.warn('Saved writing style matrix.');
-        } catch (error) {
-          console.error('Failed to save writing style matrix', error);
-        }
-      };
-
-      if (shouldSchedule) {
-        const messageId = crypto.randomUUID();
-
-        // Validate scheduleAt if provided
-        let targetTime: number;
-        if (scheduleAt) {
-          const parsedTime = Date.parse(scheduleAt);
-          if (isNaN(parsedTime)) {
-            return { success: false, error: 'Invalid schedule date format' } as const;
-          }
-
-          const now = Date.now();
-
-          if (parsedTime <= now) {
-            return { success: false, error: 'Schedule time must be in the future' } as const;
-          }
-
-          targetTime = parsedTime;
-        } else {
-          targetTime = Date.now() + 15_000;
-        }
-
-        const rawDelaySeconds = Math.floor((targetTime - Date.now()) / 1000);
-        const maxQueueDelay = 43200; // 12 hours
-        const isLongTerm = rawDelaySeconds > maxQueueDelay;
-        const stateTtlSeconds = getScheduledEmailStateTtlSeconds(rawDelaySeconds);
-        if (stateTtlSeconds === null) {
-          return { success: false, error: 'Emails can be scheduled up to 364 days ahead' } as const;
-        }
-        // Payload, cancellation status, and the idempotency marker must all
-        // outlive the requested send time. A fixed 24h TTL silently dropped
-        // emails scheduled two or more days ahead.
-
-        const {
-          pending_emails_status: statusKV,
-          pending_emails_payload: payloadKV,
-          scheduled_emails: scheduledKV,
-          send_email_queue,
-        } = env;
-
-        try {
-          await statusKV.put(messageId, 'pending', {
-            expirationTtl: stateTtlSeconds,
-          });
-        } catch (error) {
-          console.error(`Failed to write pending status to KV for message ${messageId}`, error);
-          return { success: false, error: 'Failed to schedule email status' } as const;
-        }
-
-        const mailPayload = {
-          ...mail,
-          draftId,
-          attachments,
-          connectionId: activeConnection.id,
-        };
-
-        try {
-          await payloadKV.put(messageId, JSON.stringify(mailPayload), {
-            expirationTtl: stateTtlSeconds,
-          });
-        } catch (error) {
-          console.error(`Failed to write email payload to KV for message ${messageId}`, error);
-          return { success: false, error: 'Failed to schedule email payload' } as const;
-        }
-
-        if (isLongTerm) {
-          try {
-            await scheduledKV.put(
-              messageId,
-              JSON.stringify({
-                messageId,
-                connectionId: activeConnection.id,
-                sendAt: targetTime,
-              }),
-              { expirationTtl: Math.min(Math.ceil(rawDelaySeconds + 3600), 31556952) },
-            );
-          } catch (error) {
-            console.error(
-              `Failed to write long-term schedule to KV for message ${messageId}`,
-              error,
-            );
-            return { success: false, error: 'Failed to schedule email (long-term)' } as const;
-          }
-        } else {
-          const delaySeconds = rawDelaySeconds;
-          const queueBody: IEmailSendBatch = {
-            messageId,
-            connectionId: activeConnection.id,
-            sendAt: targetTime,
-          };
-          try {
-            await send_email_queue.send(queueBody, { delaySeconds });
-          } catch (error) {
-            console.error(`Failed to enqueue email send for message ${messageId}`, error);
-            return { success: false, error: 'Failed to enqueue email send' } as const;
-          }
-        }
-
-        ctx.c.executionCtx.waitUntil(afterTask());
-
-        // The send is now owned by the scheduler — a crash-retry with the same
-        // clientSendId must not enqueue it a second time.
-        if (dedupeKey) {
-          ctx.c.executionCtx.waitUntil(
-            env.pending_emails_status.put(dedupeKey, 'scheduled', {
-              expirationTtl: stateTtlSeconds,
-            }),
-          );
-        }
-
-        if (isLongTerm) {
-          return { success: true, scheduled: true, messageId, sendAt: targetTime };
-        } else {
-          return { success: true, queued: true, messageId, sendAt: targetTime };
-        }
+      const settings = await db.findUserSettings();
+      const delayed = Boolean(scheduleAt || settings?.settings?.undoSendEnabled);
+      const requestedTime = scheduleAt ? Date.parse(scheduleAt) : Date.now() + (delayed ? 15_000 : 0);
+      if (!Number.isFinite(requestedTime)) return { success: false as const, error: 'Invalid schedule date.' };
+      const delivery = await getDeliveryClient(activeConnection.id, executionCtx);
+      const messageId = `v2_${await deliveryFingerprint([activeConnection.id, clientSendId || crypto.randomUUID()])}`;
+      const previous = await delivery.getDeliveryStatus(messageId);
+      // Retrying an accepted schedule keeps its original time, including after that time has passed.
+      if (!previous && scheduleAt && requestedTime <= Date.now()) {
+        return { success: false as const, error: 'Schedule time must be in the future.' };
       }
-
-      const mailWithAttachments = {
-        ...mail,
-        attachments: toAttachmentFiles(attachments),
-      } as unknown as IOutgoingMessage;
-
-      if (draftId) {
-        await agent.stub.sendDraft(draftId, mailWithAttachments);
-      } else {
-        await agent.stub.create(mailWithAttachments);
+      const delay = Math.max(0, (requestedTime - Date.now()) / 1000);
+      if (getScheduledEmailStateTtlSeconds(delay) === null) {
+        return { success: false as const, error: 'Emails can be scheduled up to 364 days ahead.' };
       }
-
-      // Mark this clientSendId as delivered so a crash-retry of the same
-      // logical send is acknowledged instead of re-sent (24h window covers any
-      // realistic retry-after-relaunch).
-      if (dedupeKey) {
-        executionCtx.waitUntil(
-          env.pending_emails_status.put(dedupeKey, 'sent', { expirationTtl: 60 * 60 * 24 }),
-        );
+      const fingerprint = await deliveryFingerprint(payload);
+      const record = await delivery.prepareDelivery({
+        messageId, fingerprint, subject: payload.subject, recipients: payload.to.map((to) => to.email),
+        sendAt: requestedTime, scheduleKey: scheduleAt ?? null,
+      });
+      if (record.status === 'sent') return { success: true as const, messageId, status: record.status };
+      if (record.status !== 'pending') {
+        return { success: false as const, messageId, error: record.status === 'cancelled'
+          ? 'This send was cancelled. Start a new message to send it again.'
+          : 'Delivery is not confirmed. Check Outbox and Sent before sending again.' };
       }
-
-      console.log('[send] input.threadId:', input);
-
-      if (input.threadId)
-        ctx.c.executionCtx.waitUntil(reSyncThread(activeConnection.id, input.threadId));
-      ctx.c.executionCtx.waitUntil(afterTask());
+      // Retain the recoverable payload before starting provider I/O or scheduling work.
+      await env.pending_emails_payload.put(messageId, JSON.stringify({ ...payload, connectionId: activeConnection.id }));
+      if (delayed || record.sendAt > Date.now()) {
+        const remaining = Math.max(0, Math.ceil((record.sendAt - Date.now()) / 1000));
+        if (remaining > 43_200) {
+          await env.scheduled_emails.put(messageId, JSON.stringify({ messageId, connectionId: activeConnection.id, sendAt: record.sendAt }));
+        } else {
+          // A lost queue response can be retried with the same operation. Duplicate deliveries cannot send twice.
+          await env.send_email_queue.send({ messageId, connectionId: activeConnection.id, sendAt: record.sendAt }, { delaySeconds: remaining });
+        }
+        return { success: true as const, queued: true as const, messageId, sendAt: record.sendAt, status: 'pending' as const };
+      }
+      const result = await delivery.deliverMail(messageId, fingerprint, payload);
+      if (result.status !== 'sent') {
+        return { success: false as const, messageId, error: 'Delivery is not confirmed. Check Outbox and Sent before sending again.' };
+      }
+      executionCtx.waitUntil(env.pending_emails_payload.delete(messageId));
+      executionCtx.waitUntil(updateWritingStyleMatrix(activeConnection.id, input.message).catch(() => {}));
+      if (input.threadId) executionCtx.waitUntil(reSyncThread(activeConnection.id, input.threadId));
+      return { success: true as const, messageId, status: result.status };
+    }),
+  deliveries: activeDriverProcedure
+    .input(z.object({ before: z.string().optional() }).optional())
+    .query(async ({ ctx, input }) => {
+      const delivery = await getDeliveryClient(ctx.activeConnection.id, ctx.c.executionCtx);
+      const page = await delivery.listDeliveries(input?.before);
+      return { ...page, deliveries: page.deliveries.map(({ fingerprint: _fingerprint, ...record }) => record) };
+    }),
+  retryDelivery: activeDriverProcedure
+    .input(z.object({ messageId: z.string().min(1).max(128) }))
+    .mutation(async ({ ctx, input }) => {
+      const delivery = await getDeliveryClient(ctx.activeConnection.id, ctx.c.executionCtx);
+      const record = await delivery.getDeliveryStatus(input.messageId);
+      if (!record || record.status !== 'pending') throw new TRPCError({ code: 'BAD_REQUEST', message: 'Only a pending send can be retried. Check Sent for an uncertain delivery.' });
+      const payload = await env.pending_emails_payload.get(input.messageId);
+      if (!payload || JSON.parse(payload).connectionId !== ctx.activeConnection.id) throw new TRPCError({ code: 'BAD_REQUEST', message: 'The saved message is unavailable. Your draft may still be in Drafts.' });
+      const remaining = Math.max(0, Math.ceil((record.sendAt - Date.now()) / 1000));
+      const queued = { messageId: input.messageId, connectionId: ctx.activeConnection.id, sendAt: record.sendAt };
+      if (remaining > 43_200) await env.scheduled_emails.put(input.messageId, JSON.stringify(queued));
+      else await env.send_email_queue.send(queued, { delaySeconds: remaining });
       return { success: true };
     }),
   unsend: activeDriverProcedure
-    .input(
-      z.object({
-        messageId: z.string(),
-      }),
-    )
+    .input(z.object({ messageId: z.string().min(1).max(128) }))
     .mutation(async ({ input, ctx }) => {
-      const { messageId } = input;
-      const { activeConnection } = ctx;
-      const {
-        pending_emails_status: statusKV,
-        pending_emails_payload: payloadKV,
-        scheduled_emails: scheduledKV,
-      } = env;
-
-      const scheduledData = await scheduledKV.get(messageId);
-      // Short-term queue entries do not have a scheduledKV row, so keep their
-      // cancellation marker for the maximum 12h queue delay plus retry
-      // retention. Long-term entries use their exact remaining delay.
-      let cancellationDelaySeconds = 12 * 60 * 60;
-      if (scheduledData) {
-        try {
-          const { connectionId, sendAt } = JSON.parse(scheduledData) as {
-            connectionId: string;
-            sendAt?: number;
-          };
-          if (connectionId !== activeConnection.id) {
-            return {
-              success: false,
-              error: "Unauthorized: Cannot cancel another user's scheduled email",
-            } as const;
-          }
-          if (typeof sendAt === 'number') {
-            cancellationDelaySeconds = Math.max(0, (sendAt - Date.now()) / 1000);
-          }
-        } catch (error) {
-          console.error('Failed to parse scheduled data for ownership verification:', error);
-          return { success: false, error: 'Invalid scheduled email data' } as const;
+      const delivery = await getDeliveryClient(ctx.activeConnection.id, ctx.c.executionCtx);
+      if (!(await delivery.getDeliveryStatus(input.messageId))) {
+        // Older queued mail has KV state only. Import it before the atomic cancellation.
+        const saved = await env.pending_emails_payload.get(input.messageId, 'json');
+        if (!saved || typeof saved !== 'object' || !('connectionId' in saved) || saved.connectionId !== ctx.activeConnection.id) {
+          return { success: false as const, error: 'Cancellation could not be confirmed. Check Sent.' };
         }
-      }
-
-      const payloadData = await payloadKV.get(messageId);
-      if (payloadData) {
-        try {
-          const payload = JSON.parse(payloadData);
-          if (payload.connectionId && payload.connectionId !== activeConnection.id) {
-            return {
-              success: false,
-              error: "Unauthorized: Cannot cancel another user's queued email",
-            } as const;
-          }
-        } catch (error) {
-          console.error('Failed to parse payload data:', error);
-          return { success: false, error: 'Invalid payload data' } as const;
+        const { connectionId: _owner, ...payload } = saved as { connectionId: string } & import('../../types').IOutgoingMessage;
+        if (!Array.isArray(payload.to) || typeof payload.subject !== 'string') {
+          return { success: false as const, error: 'The saved send request is invalid.' };
         }
+        const schedule = await env.scheduled_emails.get<{ connectionId: string; sendAt: number }>(input.messageId, 'json');
+        if (schedule && schedule.connectionId !== ctx.activeConnection.id) {
+          return { success: false as const, error: 'This send belongs to another account.' };
+        }
+        await delivery.prepareDelivery({
+          messageId: input.messageId, fingerprint: await deliveryFingerprint(payload),
+          subject: payload.subject, recipients: payload.to.map((to) => to.email),
+          sendAt: schedule?.sendAt ?? Date.now(), scheduleKey: null,
+        });
       }
-
-      const cancellationTtl =
-        getScheduledEmailStateTtlSeconds(cancellationDelaySeconds) ?? 24 * 60 * 60;
-      await statusKV.put(messageId, 'cancelled', {
-        expirationTtl: cancellationTtl,
-      });
-
-      await payloadKV.delete(messageId);
-      await scheduledKV.delete(messageId); // Clean up long-term schedule if it exists
-
-      return { success: true };
+      const result = await delivery.cancelDelivery(input.messageId);
+      if (!result.success) return result;
+      // The durable cancellation is authoritative even if cleanup is temporarily unavailable.
+      ctx.c.executionCtx.waitUntil(Promise.all([
+        env.pending_emails_status.put(input.messageId, 'cancelled'),
+        env.scheduled_emails.delete(input.messageId),
+      ]));
+      return result;
     }),
   delete: activeDriverProcedure
     .input(
       z.object({
-        id: z.string(),
+        id: z.string().trim().min(1),
       }),
     )
     .mutation(async ({ input, ctx }) => {
       const { activeConnection } = ctx;
-      const executionCtx = getContext<HonoContext>().executionCtx;
-      const { exec, stub } = await getZeroAgent(activeConnection.id, executionCtx);
-      await exec(`DELETE FROM threads WHERE thread_id = ?`, input.id);
-      await stub.reloadFolder('bin');
+      const driver = connectionToDriver(activeConnection);
+      if (!driver.deleteThread) {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'Permanent thread deletion is not available for this mail provider.',
+        });
+      }
+      await driver.deleteThread(input.id);
+
+      // Repair every cached copy only after the provider confirms permanent deletion.
+      const cleanup = await Promise.allSettled([
+        Effect.runPromise(aggregateShardDataEffect(
+          activeConnection.id,
+          (shard) => Effect.tryPromise(async () => {
+            await shard.stub.deleteThread(input.id);
+            await shard.stub.reloadFolder('bin');
+          }),
+          () => undefined,
+        )),
+        env.THREADS_BUCKET.delete(`${activeConnection.id}/${input.id}.json`),
+      ]);
+      try {
+        const agent = await getZeroSocketAgent(activeConnection.id);
+        await agent.invalidateDoStateCache();
+        await sendDoState(activeConnection.id);
+      } catch {
+        throw new TRPCError({
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'The thread was deleted in Gmail, but the app could not refresh. Retry to finish cleanup.',
+        });
+      }
+      if (cleanup.some((result) => result.status === 'rejected')) {
+        throw new TRPCError({
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'The thread was deleted in Gmail, but local cleanup failed. Retry to finish cleanup.',
+        });
+      }
       return true;
     }),
   bulkDelete: activeDriverProcedure
@@ -1200,24 +1110,16 @@ export const mailRouter = router({
       }
 
       const wakeAtDate = new Date(input.wakeAt);
-      if (wakeAtDate <= new Date()) {
+      if (!Number.isFinite(wakeAtDate.getTime()) || wakeAtDate.getTime() <= Date.now()) {
         return { success: false, error: 'Snooze time must be in the future' };
       }
-
-      await Promise.all(
-        input.ids.map((threadId) =>
-          modifyThreadLabelsInDB(activeConnection.id, threadId, ['SNOOZED'], ['INBOX']),
-        ),
-      );
-
       const wakeAtIso = wakeAtDate.toISOString();
-      await Promise.all(
-        input.ids.map((threadId) =>
-          env.snoozed_emails.put(`${threadId}__${activeConnection.id}`, wakeAtIso, {
-            metadata: { wakeAt: wakeAtIso },
-          }),
-        ),
-      );
+      await Promise.all(input.ids.map(async (threadId) => {
+        await env.snoozed_emails.put(`${threadId}__${activeConnection.id}`, wakeAtIso, {
+          metadata: { wakeAt: wakeAtIso },
+        });
+        await modifyThreadLabelsInDB(activeConnection.id, threadId, ['SNOOZED'], ['INBOX']);
+      }));
 
       return { success: true };
     }),

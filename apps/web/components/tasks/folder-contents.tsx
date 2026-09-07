@@ -9,6 +9,7 @@
  */
 import { Calendar, FileText, Loader2, Mail, MessageSquare, X } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { parseThreadIdentity, qualifyThreadId } from '@zero/shared';
 import { useTRPC } from '@/providers/query-provider';
 import { Link } from 'react-router';
 import { toast } from 'sonner';
@@ -28,10 +29,20 @@ const isRemovable = (type: string): type is RemovableType =>
   (REMOVABLE_TYPES as readonly string[]).includes(type);
 
 /** Where each member type opens. Emails deep-link into the inbox thread view. */
-function hrefFor(type: string, id: string): string | null {
+function hrefFor(type: string, id: string, connectionId?: string): string | null {
   switch (type) {
-    case 'email':
-      return `/mail/inbox?threadId=${encodeURIComponent(id)}`;
+    case 'email': {
+      try {
+        const identity = parseThreadIdentity(id);
+        if (connectionId && identity.connectionId && connectionId !== identity.connectionId)
+          return null;
+        const accountId = connectionId ?? identity.connectionId;
+        if (!accountId) return null;
+        return `/mail/inbox?threadId=${encodeURIComponent(qualifyThreadId(accountId, identity.threadId))}`;
+      } catch {
+        return null;
+      }
+    }
     case 'event':
       return '/mail/calendar';
     case 'doc':
@@ -87,11 +98,14 @@ export function FolderContents({ folderId }: { folderId: string }) {
         <div className="scrollbar-none flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {items.map((item) => {
             const Icon = ICONS[item.type as keyof typeof ICONS] ?? FileText;
-            const href = hrefFor(item.type, item.id);
+            const href = hrefFor(item.type, item.id, item.connectionId);
             const chip = (
               <span className="flex min-w-0 items-center gap-1.5">
                 <Icon className="h-3 w-3 shrink-0 opacity-60" />
                 <span className="max-w-[220px] truncate">{item.title}</span>
+                {item.type === 'email' && !href && (
+                  <span className="text-xs">Remove and save again to link account</span>
+                )}
               </span>
             );
 

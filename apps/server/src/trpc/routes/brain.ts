@@ -1,16 +1,11 @@
-import { disableBrainFunction, getPrompts } from '../../lib/brain';
 import { EProviders, EPrompts, type ISubscribeBatch } from '../../types';
+import { disableBrainFunction, getPrompts } from '../../lib/brain';
+import { autoLabelRulesSchema } from '../../lib/auto-label-rules';
 import { activeConnectionProcedure, router } from '../trpc';
 import { setSubscribedState } from '../../lib/utils';
+import { defaultLabels } from '../../types';
 import { env } from '../../env';
 import { z } from 'zod';
-
-const labelSchema = z.object({
-  name: z.string(),
-  usecase: z.string(),
-});
-
-const labelsSchema = z.array(labelSchema);
 
 export const brainRouter = router({
   enableBrain: activeConnectionProcedure.mutation(async ({ ctx }) => {
@@ -62,25 +57,11 @@ export const brainRouter = router({
     if (!state || state === 'pending') return { enabled: false };
     return { enabled: true };
   }),
-  getLabels: activeConnectionProcedure
-    .output(
-      z.array(
-        z.object({
-          name: z.string(),
-          usecase: z.string(),
-        }),
-      ),
-    )
-    .query(async ({ ctx }) => {
-      const connection = ctx.activeConnection;
-      const labels = await env.connection_labels.get(connection.id);
-      try {
-        return labels ? (JSON.parse(labels) as z.infer<typeof labelsSchema>) : [];
-      } catch (error) {
-        console.error(`[GET_LABELS] Error parsing labels for ${connection.id}:`, error);
-        return [];
-      }
-    }),
+  getLabels: activeConnectionProcedure.output(autoLabelRulesSchema).query(async ({ ctx }) => {
+    const stored = await env.connection_labels.get(ctx.activeConnection.id);
+    // A missing record uses the same defaults as the worker. An empty list is deliberate.
+    return autoLabelRulesSchema.parse(stored === null ? defaultLabels : JSON.parse(stored));
+  }),
   getPrompts: activeConnectionProcedure.query(async ({ ctx }) => {
     const connection = ctx.activeConnection;
     return await getPrompts({ connectionId: connection.id });
@@ -104,15 +85,12 @@ export const brainRouter = router({
   updateLabels: activeConnectionProcedure
     .input(
       z.object({
-        labels: labelsSchema,
+        labels: autoLabelRulesSchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
       const connection = ctx.activeConnection;
-      console.log(input.labels);
-
-      const labels = labelsSchema.parse(input.labels);
-      console.log(labels);
+      const labels = autoLabelRulesSchema.parse(input.labels);
 
       await env.connection_labels.put(connection.id, JSON.stringify(labels));
       return { success: true };

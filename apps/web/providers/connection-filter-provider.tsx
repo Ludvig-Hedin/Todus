@@ -1,6 +1,14 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useConnections } from '@/hooks/use-connections';
 
 interface ConnectionFilterContextType {
@@ -38,9 +46,13 @@ export function ConnectionFilterProvider({ children }: { children: React.ReactNo
     return new Set<string>();
   });
 
-  // When connections load for the first time or new ones are added, enable them by default
+  const knownConnectionIds = useRef<Set<string> | null>(null);
+
+  // Preserve stored choices at first load; only enable newly connected accounts.
   useEffect(() => {
     if (allConnectionIds.length === 0) return;
+    const previousKnownIds = knownConnectionIds.current;
+    knownConnectionIds.current = new Set(allConnectionIds);
     setEnabledConnectionIds((prev) => {
       // If no stored state, enable all
       if (prev.size === 0) return new Set(allConnectionIds);
@@ -48,7 +60,7 @@ export function ConnectionFilterProvider({ children }: { children: React.ReactNo
       const updated = new Set(prev);
       let changed = false;
       for (const id of allConnectionIds) {
-        if (!updated.has(id)) {
+        if (previousKnownIds && !previousKnownIds.has(id) && !updated.has(id)) {
           updated.add(id);
           changed = true;
         }
@@ -60,6 +72,7 @@ export function ConnectionFilterProvider({ children }: { children: React.ReactNo
           changed = true;
         }
       }
+      if (updated.size === 0) return new Set(allConnectionIds);
       return changed ? updated : prev;
     });
   }, [allConnectionIds]);
@@ -72,29 +85,27 @@ export function ConnectionFilterProvider({ children }: { children: React.ReactNo
     } catch {}
   }, [enabledConnectionIds]);
 
-  const toggleConnection = useCallback(
-    (id: string) => {
-      setEnabledConnectionIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(id)) {
-          // Don't allow disabling the last connection
-          if (next.size <= 1) return prev;
-          next.delete(id);
-        } else {
-          next.add(id);
-        }
-        return next;
-      });
-    },
-    [],
-  );
+  const toggleConnection = useCallback((id: string) => {
+    setEnabledConnectionIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        // Don't allow disabling the last connection
+        if (next.size <= 1) return prev;
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
 
   const enableAll = useCallback(() => {
     setEnabledConnectionIds(new Set(allConnectionIds));
   }, [allConnectionIds]);
 
   const isUnifiedView = enabledConnectionIds.size > 1;
-  const isAllEnabled = allConnectionIds.length > 0 && allConnectionIds.every((id) => enabledConnectionIds.has(id));
+  const isAllEnabled =
+    allConnectionIds.length > 0 && allConnectionIds.every((id) => enabledConnectionIds.has(id));
 
   const value = useMemo(
     () => ({
@@ -105,7 +116,14 @@ export function ConnectionFilterProvider({ children }: { children: React.ReactNo
       isAllEnabled,
       totalConnections: allConnectionIds.length,
     }),
-    [enabledConnectionIds, toggleConnection, enableAll, isUnifiedView, isAllEnabled, allConnectionIds.length],
+    [
+      enabledConnectionIds,
+      toggleConnection,
+      enableAll,
+      isUnifiedView,
+      isAllEnabled,
+      allConnectionIds.length,
+    ],
   );
 
   return (

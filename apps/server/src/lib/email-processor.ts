@@ -1,4 +1,5 @@
 // @ts-ignore
+import { parseInlineImageDataUrl } from './inline-email-image';
 import { CssSanitizer } from '@barkleapp/css-sanitizer';
 import sanitizeHtml from 'sanitize-html';
 import * as cheerio from 'cheerio';
@@ -76,6 +77,44 @@ export function preprocessEmailHtml(html: string): string {
         'text-align',
         'border',
         'display',
+        'width',
+        'min-width',
+        'max-width',
+        'height',
+        'min-height',
+        'max-height',
+        'font-family',
+        'font-weight',
+        'font-style',
+        'line-height',
+        'letter-spacing',
+        'text-decoration',
+        'text-transform',
+        'white-space',
+        'vertical-align',
+        'border-collapse',
+        'border-spacing',
+        'border-radius',
+        'border-color',
+        'border-width',
+        'border-style',
+        'border-top',
+        'border-bottom',
+        'border-left',
+        'border-right',
+        'margin-top',
+        'margin-bottom',
+        'margin-left',
+        'margin-right',
+        'padding-top',
+        'padding-bottom',
+        'padding-left',
+        'padding-right',
+        'table-layout',
+        'overflow',
+        'overflow-wrap',
+        'word-break',
+        'box-sizing',
       ],
       disallowedAtRules: ['import', 'keyframes'],
       disallowedFunctions: ['expression', 'url'],
@@ -145,19 +184,23 @@ export function applyEmailPreferences(
 
   const $ = cheerio.load(preprocessedHtml);
 
-  // Handle image blocking if needed
-  if (!shouldLoadImages) {
-    $('img').each((_, el) => {
-      const $img = $(el);
-      const src = $img.attr('src');
-
-      // Allow CID images (inline attachments)
-      if (src && !src.startsWith('cid:')) {
-        hasBlockedImages = true;
-        $img.replaceWith(`<span style="display:none;"><!-- blocked image: ${src} --></span>`);
+  $('img').each((_, el) => {
+    const $img = $(el);
+    const src = $img.attr('src')?.trim() ?? '';
+    if (/^data:/i.test(src)) {
+      const image = parseInlineImageDataUrl(src);
+      if (image) {
+        $img.attr('src', image.url);
+        return;
       }
-    });
-  }
+    }
+    if (/^(?:cid|data):/i.test(src)) {
+      $img.replaceWith($('<span>').text('Inline image unavailable'));
+    } else if (src && !shouldLoadImages) {
+      hasBlockedImages = true;
+      $img.replaceWith('<span aria-hidden="true"></span>');
+    }
+  });
 
   const html = $.html();
 

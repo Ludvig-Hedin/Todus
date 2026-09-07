@@ -10,6 +10,14 @@
  * View mode persists to localStorage('calendar.viewMode').
  */
 import {
+  type EventFormValues,
+  buildCreatePayload,
+  buildUpdatePatch,
+  buildAttendeeChanges,
+  eventToFormValues,
+  emptyFormValues,
+} from '@/lib/calendar-event-form';
+import {
   format,
   isSameDay,
   startOfDay,
@@ -34,12 +42,25 @@ import {
   List,
   X,
 } from 'lucide-react';
+import {
+  EventEditDialog,
+  type EventDialogMode,
+  type EventResponseStatus,
+} from '@/components/calendar/event-edit-dialog';
+import {
+  CalendarGrid,
+  eventDaysInRange,
+  type CalendarGridMode,
+} from '@/components/calendar/calendar-grid';
+import { BackgroundRefreshIndicator } from '@/components/ui/background-refresh-indicator';
+import { Sheet, SheetContent, SheetTitle, SheetClose } from '@/components/ui/sheet';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState, useMemo, useRef, useCallback, useEffect } from 'react';
+import { useCalendarVisibility } from '@/lib/calendar-visibility';
+import { upsertTaskInTaskCaches } from '@/lib/task-cache';
 import { Separator } from '@/components/ui/separator';
-import { Sheet, SheetContent, SheetTitle, SheetClose } from '@/components/ui/sheet';
 import { useTRPC } from '@/providers/query-provider';
-import { BackgroundRefreshIndicator } from '@/components/ui/background-refresh-indicator';
+import { redirect, useNavigate } from 'react-router';
 import { Calendar } from '@/components/ui/calendar';
 import type { Outputs } from '@zero/server/trpc';
 import { Button } from '@/components/ui/button';
@@ -48,24 +69,8 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { authProxy } from '@/lib/auth-proxy';
 import type { Route } from './+types/page';
-import { redirect, useNavigate } from 'react-router';
 import { cn } from '@/lib/utils';
-import { upsertTaskInTaskCaches } from '@/lib/task-cache';
-import { parseEventStart } from '@/lib/calendar-utils';
 import { toast } from 'sonner';
-import {
-  CalendarGrid,
-  type CalendarGridMode,
-} from '@/components/calendar/calendar-grid';
-import { EventEditDialog, type EventDialogMode } from '@/components/calendar/event-edit-dialog';
-import {
-  type EventFormValues,
-  buildCreatePayload,
-  buildUpdatePatch,
-  eventToFormValues,
-  emptyFormValues,
-} from '@/lib/calendar-event-form';
-import { useCalendarVisibility } from '@/lib/calendar-visibility';
 
 type CalendarEvent = Outputs['calendar']['eventsMulti']['events'][number];
 
@@ -137,7 +142,7 @@ export default function CalendarPage() {
   const quickAddRef = useRef<HTMLInputElement>(null);
 
   // ── Tasks ──────────────────────────────────────────────────────────────────
-  const { data: tasksData, isLoading: tasksLoading, isFetching: isFetchingTasks } = useQuery(
+  const tasksQuery = useQuery(
     trpc.tasks.list.queryOptions(
       { limit: 500 },
       {
@@ -146,6 +151,7 @@ export default function CalendarPage() {
       },
     ),
   );
+  const { data: tasksData, isLoading: tasksLoading, isFetching: isFetchingTasks } = tasksQuery;
   const tasks = useMemo(() => tasksData?.tasks ?? [], [tasksData]);
 
   // ── Google Calendar events ─────────────────────────────────────────────────
@@ -176,12 +182,13 @@ export default function CalendarPage() {
 
   // Keep shared-calendar visibility consistent across accounts and Settings.
   const { isHidden, toggle: toggleCalendar } = useCalendarVisibility();
-  const { data: calendarGroupsData, isLoading: calendarGroupsLoading } = useQuery(
+  const calendarGroupsQuery = useQuery(
     trpc.calendar.calendarsMulti.queryOptions(undefined, {
       staleTime: 1000 * 60 * 10,
       refetchOnMount: false,
     }),
   );
+  const { data: calendarGroupsData, isLoading: calendarGroupsLoading } = calendarGroupsQuery;
   const calendarIds = useMemo(() => {
     if (!calendarGroupsData) return undefined;
     const ids: Record<string, string[]> = {};
@@ -206,7 +213,7 @@ export default function CalendarPage() {
     [calendarGroupsData],
   );
 
-  const { data: eventsData, isLoading: eventsLoading, isFetching: isFetchingEvents } = useQuery(
+  const eventsQuery = useQuery(
     trpc.calendar.eventsMulti.queryOptions(
       {
         timeMin: eventsTimeMin,
@@ -221,17 +228,19 @@ export default function CalendarPage() {
       },
     ),
   );
+  const { data: eventsData, isLoading: eventsLoading, isFetching: isFetchingEvents } = eventsQuery;
   const allEvents = useMemo<CalendarEvent[]>(() => eventsData?.events ?? [], [eventsData]);
   // scopeMissing = true means the token lacks calendar.readonly (needs re-auth)
   const scopeMissing = !!(eventsData?.scopeMissing || calendarGroupsData?.scopeMissing);
 
   // Active-account calendars remain the create-event picker source.
-  const { data: calendarsData } = useQuery(
+  const calendarsQuery = useQuery(
     trpc.calendar.calendars.queryOptions(undefined, {
       staleTime: 1000 * 60 * 10,
       refetchOnMount: false,
     }),
   );
+  const { data: calendarsData } = calendarsQuery;
   const calendars = useMemo(() => calendarsData?.calendars ?? [], [calendarsData]);
 
   // Only events on visible calendars reach the grid. Events without a
@@ -278,51 +287,140 @@ export default function CalendarPage() {
     calendarId: string;
     connectionId?: string;
     values: EventFormValues;
-  }>({ open: false, mode: 'create', eventId: null, calendarId: 'primary', values: emptyFormValues() });
+  }>({
+    open: false,
+    mode: 'create',
+    eventId: null,
+    calendarId: 'primary',
+    values: emptyFormValues(),
+  });
+
+  const [eventWriteError, setEventWriteError] = useState<string | null>(null);
+  const showEventWriteError = (message: string) => {
+    setEventWriteError(message);
+    toast.error(message);
+  };
 
   const editingCalendar = availableCalendars.find(
     (calendar) =>
       calendar.connectionId === eventDialog.connectionId && calendar.id === eventDialog.calendarId,
   );
+  const editingEvent = calendarEvents.find(
+    (event) =>
+      event.id === eventDialog.eventId &&
+      event.connectionId === eventDialog.connectionId &&
+      event.calendarId === eventDialog.calendarId,
+  );
+  const selfAttendee = editingEvent?.attendees?.find(
+    (attendee) =>
+      attendee.self &&
+      !attendee.organizer &&
+      attendee.email.toLowerCase() === editingEvent.connectionEmail.toLowerCase(),
+  );
+  const canEditGuests =
+    eventDialog.mode === 'create' ||
+    (!!editingEvent?.isOrganizer && !editingEvent.attendeesOmitted);
+  const canDeleteEvent =
+    !!editingEvent &&
+    !editingEvent.isRecurringMaster &&
+    (editingCalendar?.accessRole === 'owner' || editingCalendar?.accessRole === 'writer');
   const eventReadOnly =
     eventDialog.mode === 'create'
       ? !!calendarsData?.scopeMissing
       : !editingCalendar ||
+        !editingEvent ||
+        editingEvent.isRecurringMaster ||
+        (!editingEvent.isOrganizer && !editingEvent.guestsCanModify) ||
         (editingCalendar.accessRole !== 'owner' && editingCalendar.accessRole !== 'writer');
 
   const invalidateEvents = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: trpc.calendar.eventsMulti.queryKey() });
+    queryClient.invalidateQueries({ queryKey: trpc.calendar.events.queryKey() });
   }, [queryClient, trpc]);
 
   const createEvent = useMutation({
     ...trpc.calendar.createEvent.mutationOptions(),
-    onSuccess: () => {
+    onMutate: () => setEventWriteError(null),
+    onSuccess: (result) => {
+      if (result.scopeMissing || !result.event) {
+        showEventWriteError(
+          result.scopeMissing
+            ? 'Google Calendar needs write access. Reconnect your account and try again.'
+            : 'Event was not created. Your draft is still here.',
+        );
+        return;
+      }
       invalidateEvents();
       setEventDialog((p) => ({ ...p, open: false }));
       toast.success('Event created');
     },
-    onError: (err) => toast.error(err instanceof Error ? err.message : 'Could not create event'),
+    onError: (err) =>
+      showEventWriteError(err instanceof Error ? err.message : 'Could not create event'),
   });
 
   const updateEvent = useMutation({
     ...trpc.calendar.updateEvent.mutationOptions(),
-    onSuccess: () => {
+    onMutate: () => setEventWriteError(null),
+    onSuccess: (result) => {
+      if (result.scopeMissing || !result.event) {
+        showEventWriteError(
+          result.scopeMissing
+            ? 'Google Calendar needs write access. Reconnect your account and try again.'
+            : 'Event was not updated. Your changes are still here.',
+        );
+        return;
+      }
       invalidateEvents();
       setEventDialog((p) => ({ ...p, open: false }));
       toast.success('Event updated');
     },
-    onError: (err) => toast.error(err instanceof Error ? err.message : 'Could not update event'),
+    onError: (err) =>
+      showEventWriteError(err instanceof Error ? err.message : 'Could not update event'),
   });
 
   const deleteEvent = useMutation({
     ...trpc.calendar.deleteEvent.mutationOptions(),
-    onSuccess: () => {
+    onMutate: () => setEventWriteError(null),
+    onSuccess: (result) => {
+      if (result.scopeMissing || !result.success) {
+        showEventWriteError(
+          result.scopeMissing
+            ? 'Google Calendar needs write access. Reconnect your account and try again.'
+            : 'Event was not deleted. Please try again.',
+        );
+        return;
+      }
       invalidateEvents();
       setEventDialog((p) => ({ ...p, open: false }));
-      toast.success('Event deleted');
+      toast.success(
+        editingEvent?.isOrganizer ? 'Event deleted' : 'Event removed from your calendar',
+      );
     },
-    onError: (err) => toast.error(err instanceof Error ? err.message : 'Could not delete event'),
+    onError: (err) =>
+      showEventWriteError(err instanceof Error ? err.message : 'Could not delete event'),
   });
+
+  const respondToEvent = useMutation({
+    ...trpc.calendar.respondToEvent.mutationOptions(),
+    onMutate: () => setEventWriteError(null),
+    onSuccess: (result) => {
+      if (result.scopeMissing || !result.event) {
+        showEventWriteError(
+          'Your reply was not saved. Check Google Calendar access and try again.',
+        );
+        return;
+      }
+      invalidateEvents();
+      toast.success('Reply sent');
+    },
+    onError: (error) =>
+      showEventWriteError(error instanceof Error ? error.message : 'Could not send your reply'),
+  });
+  const eventWritePending =
+    createEvent.isPending ||
+    updateEvent.isPending ||
+    deleteEvent.isPending ||
+    respondToEvent.isPending;
 
   // Writable calendars the user can create events on. Read-only calendars
   // (reader / freeBusyReader) are excluded — Google rejects writes to them.
@@ -340,6 +438,9 @@ export default function CalendarPage() {
 
   const openCreateEvent = useCallback(
     (start?: Date, end?: Date) => {
+      if (eventWritePending) return;
+      respondToEvent.reset();
+      setEventWriteError(null);
       setEventDialog({
         open: true,
         mode: 'create',
@@ -348,13 +449,16 @@ export default function CalendarPage() {
         values: emptyFormValues({ start, end }),
       });
     },
-    [defaultCreateCalendarId],
+    [defaultCreateCalendarId, eventWritePending, respondToEvent.reset],
   );
 
   const openEditEvent = useCallback(
     (eventId: string) => {
+      if (eventWritePending) return;
       const ev = calendarEvents.find((event) => calendarEventKey(event) === eventId);
       if (!ev) return;
+      respondToEvent.reset();
+      setEventWriteError(null);
       setEventDialog({
         open: true,
         mode: 'edit',
@@ -368,30 +472,47 @@ export default function CalendarPage() {
           startTime: ev.startTime,
           endTime: ev.endTime,
           allDay: ev.allDay,
+          attendees: ev.attendees,
         }),
       });
     },
-    [calendarEvents],
+    [calendarEvents, eventWritePending, respondToEvent.reset],
   );
 
   const handleSaveEvent = useCallback(
     (values: EventFormValues) => {
-      if (eventDialog.mode === 'create') {
-        createEvent.mutate(buildCreatePayload(values, eventDialog.calendarId));
-      } else if (eventDialog.eventId) {
-        updateEvent.mutate({
-          calendarId: eventDialog.calendarId,
-          connectionId: eventDialog.connectionId,
-          eventId: eventDialog.eventId,
-          patch: buildUpdatePatch(values),
-        });
+      if (eventWritePending) return;
+      try {
+        if (eventDialog.mode === 'create') {
+          createEvent.mutate(buildCreatePayload(values, eventDialog.calendarId));
+        } else if (eventDialog.eventId) {
+          updateEvent.mutate({
+            calendarId: eventDialog.calendarId,
+            connectionId: eventDialog.connectionId,
+            eventId: eventDialog.eventId,
+            patch: buildUpdatePatch(values),
+            attendeeChanges: canEditGuests
+              ? buildAttendeeChanges(
+                  values.attendeeEmails ?? '',
+                  eventDialog.values.attendeeEmails ?? '',
+                )
+              : undefined,
+            sendUpdates: 'all',
+            occurrenceOnly: true,
+          });
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Enter valid event details');
       }
     },
     [
+      eventWritePending,
       eventDialog.mode,
       eventDialog.eventId,
       eventDialog.calendarId,
       eventDialog.connectionId,
+      eventDialog.values.attendeeEmails,
+      canEditGuests,
       createEvent,
       updateEvent,
     ],
@@ -408,20 +529,16 @@ export default function CalendarPage() {
     return set;
   }, [tasks]);
 
-  // Local-timezone safe event-start parser is now shared with the
-  // CalendarGrid component via `@/lib/calendar-utils` — keep one definition
-  // so the all-day-UTC-drift fix can't regress in only one place.
-
   // Dates that have calendar events
   const datesWithEvents = useMemo(() => {
     const set = new Set<string>();
+    const from = startOfDay(new Date(eventsTimeMin));
+    const to = new Date(eventsTimeMax);
     for (const event of calendarEvents) {
-      if (event.startTime) {
-        set.add(format(parseEventStart(event), 'yyyy-MM-dd'));
-      }
+      for (const day of eventDaysInRange(event, from, to)) set.add(format(day, 'yyyy-MM-dd'));
     }
     return set;
-  }, [calendarEvents, parseEventStart]);
+  }, [calendarEvents, eventsTimeMin, eventsTimeMax]);
 
   // Selected-week overview (Monday through Sunday).
   const weekDaysOverview = useMemo(() => {
@@ -479,6 +596,27 @@ export default function CalendarPage() {
   const isBackgroundRefreshing =
     (!!tasksData && !tasksLoading && isFetchingTasks) ||
     (!!eventsData && !eventsLoading && isFetchingEvents);
+
+  const loadWarnings = [
+    ...(calendarGroupsQuery.isError ? ['Could not load your calendars.'] : []),
+    ...(calendarsQuery.isError ? ['Could not load calendars for new events.'] : []),
+    ...(eventsQuery.isError ? ['Could not load calendar events.'] : []),
+    ...(tasksQuery.isError ? ['Could not load tasks.'] : []),
+    ...(calendarGroupsData?.groups
+      .filter((group) => group.error)
+      .map((group) => `Could not load calendars for ${group.connectionEmail}.`) ?? []),
+    ...(eventsData?.errors.map(
+      (error) => `Could not load some events for ${error.connectionEmail}.`,
+    ) ?? []),
+    ...(eventsData?.incomplete ?? []).map(
+      (calendar) => `Only some events were loaded for ${calendar}.`,
+    ),
+  ];
+  const isRetrying =
+    calendarGroupsQuery.isFetching ||
+    calendarsQuery.isFetching ||
+    eventsQuery.isFetching ||
+    tasksQuery.isFetching;
 
   const calendarSidebar = (
     <div className="flex min-h-0 flex-col overflow-y-auto p-4">
@@ -541,9 +679,7 @@ export default function CalendarPage() {
             >
               <span>{format(day, 'EEE, MMM d')}</span>
               <div className="flex items-center gap-1">
-                {hasEvent && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--mainBlue)]" />
-                )}
+                {hasEvent && <span className="h-1.5 w-1.5 rounded-full bg-[var(--mainBlue)]" />}
                 {dayTasks.length > 0 && (
                   <Badge variant="secondary" className="h-4 min-w-[1rem] px-1 text-[10px]">
                     {dayTasks.length}
@@ -632,7 +768,6 @@ export default function CalendarPage() {
         </>
       )}
     </div>
-
   );
 
   return (
@@ -641,9 +776,7 @@ export default function CalendarPage() {
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3.5 sm:px-6">
         <div className="flex items-center gap-2.5">
           <h1 className="text-[15px] font-semibold">Calendar</h1>
-          {isBackgroundRefreshing ? (
-            <BackgroundRefreshIndicator label="Updating calendar" />
-          ) : null}
+          {isBackgroundRefreshing ? <BackgroundRefreshIndicator label="Updating calendar" /> : null}
           {scopeMissing && (
             <span className="rounded-full bg-yellow-100 px-2 py-0.5 text-[11px] font-medium text-yellow-700 dark:bg-yellow-950/40 dark:text-yellow-400">
               Events need permission
@@ -674,32 +807,59 @@ export default function CalendarPage() {
             role="group"
             aria-label="Calendar view mode"
           >
-          {VIEW_MODES.map((mode) => {
-            const Icon = VIEW_MODE_ICONS[mode];
-            const active = viewMode === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setViewMode(mode)}
-                aria-pressed={active}
-                aria-label={`${VIEW_MODE_LABELS[mode]} view`}
-                className={cn(
-                  'flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors',
-                  'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                  active
-                    ? 'bg-background text-foreground shadow-sm'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{VIEW_MODE_LABELS[mode]}</span>
-              </button>
-            );
-          })}
+            {VIEW_MODES.map((mode) => {
+              const Icon = VIEW_MODE_ICONS[mode];
+              const active = viewMode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setViewMode(mode)}
+                  aria-pressed={active}
+                  aria-label={`${VIEW_MODE_LABELS[mode]} view`}
+                  className={cn(
+                    'flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors',
+                    'focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-1',
+                    active
+                      ? 'bg-background text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">{VIEW_MODE_LABELS[mode]}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
+
+      {loadWarnings.length > 0 && (
+        <div
+          role="alert"
+          className="bg-muted/30 flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-sm"
+        >
+          <div>
+            <p className="font-medium">
+              Calendar results are incomplete. Empty time may still be busy.
+            </p>
+            <p className="text-muted-foreground text-xs">{[...new Set(loadWarnings)].join(' ')}</p>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={isRetrying}
+            onClick={() => {
+              void calendarGroupsQuery.refetch();
+              void calendarsQuery.refetch();
+              void eventsQuery.refetch();
+              void tasksQuery.refetch();
+            }}
+          >
+            {isRetrying ? 'Retrying…' : 'Retry'}
+          </Button>
+        </div>
+      )}
 
       <div className="flex flex-1 overflow-hidden">
         {/* ── Left: Calendar picker + week overview ─────────────────────── */}
@@ -738,9 +898,11 @@ export default function CalendarPage() {
                 but tasks were still in flight. */}
             {calendarGroupsLoading || eventsLoading || tasksLoading ? (
               <div className="flex flex-col gap-2 p-6">
-                {['calendar-skeleton-1', 'calendar-skeleton-2', 'calendar-skeleton-3'].map((key) => (
-                  <div key={key} className="bg-muted/50 h-16 animate-pulse rounded-xl" />
-                ))}
+                {['calendar-skeleton-1', 'calendar-skeleton-2', 'calendar-skeleton-3'].map(
+                  (key) => (
+                    <div key={key} className="bg-muted/50 h-16 animate-pulse rounded-xl" />
+                  ),
+                )}
               </div>
             ) : (
               <CalendarGrid
@@ -757,7 +919,9 @@ export default function CalendarPage() {
                 onModeChange={setViewMode}
                 onCreateAt={(start, end) => openCreateEvent(start, end)}
                 onEventClick={openEditEvent}
-                onTaskClick={(taskId) => navigate(`/mail/tasks?taskId=${encodeURIComponent(taskId)}`)}
+                onTaskClick={(taskId) =>
+                  navigate(`/mail/tasks?taskId=${encodeURIComponent(taskId)}`)
+                }
               />
             )}
           </div>
@@ -766,15 +930,47 @@ export default function CalendarPage() {
 
       <EventEditDialog
         open={eventDialog.open}
-        onOpenChange={(open) => setEventDialog((p) => ({ ...p, open }))}
+        onOpenChange={(open) => {
+          if (!eventWritePending) setEventDialog((p) => ({ ...p, open }));
+        }}
         mode={eventDialog.mode}
         initialValues={eventDialog.values}
         readOnly={eventReadOnly}
         saving={createEvent.isPending || updateEvent.isPending}
         deleting={deleteEvent.isPending}
+        canDelete={canDeleteEvent}
+        deleteLabel={editingEvent?.isOrganizer ? 'Delete event' : 'Remove from calendar'}
+        error={eventWriteError}
+        canEditGuests={canEditGuests}
+        recurring={!!editingEvent?.recurringEventId}
+        responseStatus={
+          respondToEvent.data?.event &&
+          respondToEvent.variables?.eventId === eventDialog.eventId &&
+          respondToEvent.variables?.connectionId === eventDialog.connectionId &&
+          respondToEvent.variables?.calendarId === eventDialog.calendarId
+            ? respondToEvent.variables.responseStatus
+            : selfAttendee?.responseStatus
+        }
+        responding={respondToEvent.isPending}
+        onRespond={
+          selfAttendee && editingEvent && !editingEvent.isRecurringMaster
+            ? (responseStatus: EventResponseStatus) => {
+                if (eventWritePending) return;
+                respondToEvent.mutate({
+                  connectionId: editingEvent.connectionId,
+                  calendarId: editingEvent.calendarId,
+                  eventId: editingEvent.id,
+                  occurrenceOnly: true,
+                  responseStatus,
+                });
+              }
+            : undefined
+        }
         calendars={writableCalendars}
         calendarId={eventDialog.calendarId}
-        onCalendarChange={(calendarId) => setEventDialog((p) => ({ ...p, calendarId }))}
+        onCalendarChange={(calendarId) => {
+          if (!eventWritePending) setEventDialog((p) => ({ ...p, calendarId }));
+        }}
         onSave={handleSaveEvent}
         onDelete={
           eventDialog.eventId
@@ -783,6 +979,8 @@ export default function CalendarPage() {
                   calendarId: eventDialog.calendarId,
                   connectionId: eventDialog.connectionId,
                   eventId: eventDialog.eventId!,
+                  sendUpdates: 'all',
+                  occurrenceOnly: true,
                 })
             : undefined
         }

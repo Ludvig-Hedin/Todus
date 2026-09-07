@@ -68,7 +68,7 @@ Layout: [apps/web/app/(routes)/mail/layout.tsx](apps/web/app/(routes)/mail/layou
 | `/mail/chat` | [apps/web/app/(routes)/mail/chat/page.tsx](apps/web/app/(routes)/mail/chat/page.tsx) | Dedicated AI chat surface |
 | `/mail/search` | [apps/web/app/(routes)/mail/search/page.tsx](apps/web/app/(routes)/mail/search/page.tsx) | Search results page |
 | `/mail/tasks` | [apps/web/app/(routes)/mail/tasks/page.tsx](apps/web/app/(routes)/mail/tasks/page.tsx) | Tasks management |
-| `/mail/calendar` | [apps/web/app/(routes)/mail/calendar/page.tsx](apps/web/app/(routes)/mail/calendar/page.tsx) | Calendar view + event create/edit/delete (primary calendar) via `EventEditDialog` |
+| `/mail/calendar`                 | [apps/web/app/(routes)/mail/calendar/page.tsx](<apps/web/app/(routes)/mail/calendar/page.tsx>)                                   | Calendar views, account/secondary-calendar events, guest edits and RSVP via `EventEditDialog`  |
 | `/mail/meetings` | [apps/web/app/(routes)/mail/meetings/page.tsx](apps/web/app/(routes)/mail/meetings/page.tsx) | Recorded meetings list |
 | `/mail/meetings/:meetingId` | [apps/web/app/(routes)/mail/meetings/[meetingId]/page.tsx](apps/web/app/(routes)/mail/meetings/[meetingId]/page.tsx) | Meeting detail + transcript + AI summary |
 | `/mail/docs` | [apps/web/app/(routes)/mail/docs/page.tsx](apps/web/app/(routes)/mail/docs/page.tsx) | Documents list |
@@ -79,7 +79,7 @@ Folder validation (custom labels): hierarchical traversal inside `[folder]/page.
 
 ### 1.4 Settings
 
-Layout: [apps/web/app/(routes)/settings/layout.tsx](apps/web/app/(routes)/settings/layout.tsx). Index: [apps/web/app/(routes)/settings/page.tsx](apps/web/app/(routes)/settings/page.tsx).
+Layout: [apps/web/app/(routes)/settings/layout.tsx](<apps/web/app/(routes)/settings/layout.tsx>). Index: [apps/web/app/(routes)/settings/page.tsx](<apps/web/app/(routes)/settings/page.tsx>).
 
 | Route | File | Purpose |
 | --- | --- | --- |
@@ -113,7 +113,7 @@ Layout: [apps/web/app/(routes)/settings/layout.tsx](apps/web/app/(routes)/settin
 
 Gating: [apps/web/lib/developer-access.ts](apps/web/lib/developer-access.ts) → `isAllowlisted(email)` checks `VITE_TODUS_ALLOWLISTED_EMAILS` env (comma-separated, trimmed, lowercased).
 
-Manifest backing the design-system page: [apps/web/app/(routes)/settings/design-system/_components-manifest.tsx](apps/web/app/(routes)/settings/design-system/_components-manifest.tsx).
+Manifest backing the design-system page: [apps/web/app/(routes)/settings/design-system/\_components-manifest.tsx](<apps/web/app/(routes)/settings/design-system/_components-manifest.tsx>).
 
 ### 1.6 Components — Mail UI
 
@@ -124,7 +124,8 @@ Manifest backing the design-system page: [apps/web/app/(routes)/settings/design-
 | [mail.tsx](apps/web/components/mail/mail.tsx) | Mail layout container |
 | [mail-list.tsx](apps/web/components/mail/mail-list.tsx) | Thread list |
 | [mail-display.tsx](apps/web/components/mail/mail-display.tsx) | Thread display panel |
-| [mail-content.tsx](apps/web/components/mail/mail-content.tsx) | Body renderer |
+| [mail-content.tsx](apps/web/components/mail/mail-content.tsx)                         | Isolated HTML reader, remote-image permission, Retry and plain text |
+| [outbox-dialog.tsx](apps/web/components/mail/outbox-dialog.tsx)                       | Account send status, pending cancellation and queue retry           |
 | [mail-skeleton.tsx](apps/web/components/mail/mail-skeleton.tsx) | Loading skeleton |
 | [thread-display.tsx](apps/web/components/mail/thread-display.tsx) | Full conversation view |
 | [thread-subject.tsx](apps/web/components/mail/thread-subject.tsx) | Subject header |
@@ -333,9 +334,11 @@ All routers live under [apps/server/src/trpc/routes/](apps/server/src/trpc/route
 | `listThreads` | Paginated folder listing |
 | `listThreadsMulti` | Multi-connection folder listing |
 | `get` | Fetch full thread |
-| `send` | Send composed message |
-| `unsend` | Unsend (within window) |
-| `delete` | Trash a thread |
+| `send`                  | Durable per-account operation with duplicate delivery protection |
+| `deliveries`            | Paged account Outbox states                                      |
+| `retryDelivery`         | Requeue a pending saved operation                                |
+| `unsend`                | Atomically cancel before provider sending starts                 |
+| `delete`                | Permanently delete a provider thread, then clear local copies    |
 | `deleteAllSpam` | Empty spam folder |
 | `forceSync` | Trigger full SyncThreadsWorkflow |
 | `softSync` | Incremental sync (Gmail history API) |
@@ -379,7 +382,8 @@ All routers live under [apps/server/src/trpc/routes/](apps/server/src/trpc/route
 | `delete` | Disconnect an account |
 
 #### `calendar` — [calendar.ts](apps/server/src/trpc/routes/calendar.ts)
-`calendars` (list), `events` (per-calendar), `eventsMulti` (across calendars), `createEvent`, `updateEvent`, `deleteEvent`.
+
+`calendars` (list), `events` (per-calendar), `eventsMulti` (across calendars), `createEvent`, `updateEvent`, `deleteEvent`, `respondToEvent`. Web guest edits use conflict checks and notifications; RSVP updates only the connected attendee.
 
 #### `meet` — [meet.ts](apps/server/src/trpc/routes/meet.ts)
 | Procedure | Purpose |

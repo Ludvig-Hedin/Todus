@@ -34,9 +34,9 @@ import {
   startOfWeek,
   startOfYear,
 } from 'date-fns';
+import { parseEventStart as parseEventStartShared } from '@/lib/calendar-utils';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { cn } from '@/lib/utils';
-import { parseEventStart as parseEventStartShared } from '@/lib/calendar-utils';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -97,7 +97,33 @@ function parseEventEnd(event: CalendarGridEvent): Date {
   }
   // Default to 1h duration when not provided
   const start = parseEventStart(event);
-  return new Date(start.getTime() + 60 * 60 * 1000);
+  return event.allDay ? addDays(start, 1) : new Date(start.getTime() + 60 * 60 * 1000);
+}
+
+/** Calendar ends are exclusive, including all-day and midnight endings. */
+export function eventOverlapsDay(event: CalendarGridEvent, day: Date): boolean {
+  const start = parseEventStart(event).getTime();
+  const end = parseEventEnd(event).getTime();
+  const dayStart = startOfDay(day);
+  return (
+    Number.isFinite(start) &&
+    Number.isFinite(end) &&
+    end > start &&
+    start < addDays(dayStart, 1).getTime() &&
+    end > dayStart.getTime()
+  );
+}
+
+/** Parse each event once and enumerate only dates inside the visible range. */
+export function eventDaysInRange(event: CalendarGridEvent, from: Date, to: Date): Date[] {
+  const start = parseEventStart(event).getTime();
+  const end = parseEventEnd(event).getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return [];
+  const first = startOfDay(new Date(Math.max(start, from.getTime())));
+  const limit = Math.min(end, to.getTime());
+  const days: Date[] = [];
+  for (let day = first; day.getTime() < limit; day = addDays(day, 1)) days.push(day);
+  return days;
 }
 
 /** Mon..Sun array of 7 dates starting at the Monday of the week containing date. */
@@ -150,9 +176,7 @@ export function CalendarGrid(props: CalendarGridProps) {
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
       ) {
         return;
       }
@@ -184,7 +208,7 @@ export function CalendarGrid(props: CalendarGridProps) {
     <div
       ref={containerRef}
       tabIndex={0}
-      className="focus-visible:outline-none flex h-full w-full flex-col bg-background"
+      className="bg-background flex h-full w-full flex-col focus-visible:outline-none"
       aria-label={`Calendar (${mode} view)`}
     >
       {mode === 'day' && <DayView {...props} />}
@@ -241,18 +265,9 @@ function DayView({
           </div>
         </section>
       )}
-      <AllDayStrip
-        events={allDay}
-        gutter={TIME_GUTTER}
-        onEventClick={onEventClick}
-      />
+      <AllDayStrip events={allDay} gutter={TIME_GUTTER} onEventClick={onEventClick} />
       <div className="flex-1 overflow-y-auto">
-        <TimeGrid
-          days={[day]}
-          events={timed}
-          onCreateAt={onCreateAt}
-          onEventClick={onEventClick}
-        />
+        <TimeGrid days={[day]} events={timed} onCreateAt={onCreateAt} onEventClick={onEventClick} />
       </div>
     </div>
   );
@@ -332,20 +347,10 @@ function WeekView({
         })}
       </div>
 
-      <AllDayStrip
-        events={allDay}
-        gutter={TIME_GUTTER}
-        days={days}
-        onEventClick={onEventClick}
-      />
+      <AllDayStrip events={allDay} gutter={TIME_GUTTER} days={days} onEventClick={onEventClick} />
 
       <div className="flex-1 overflow-y-auto">
-        <TimeGrid
-          days={days}
-          events={timed}
-          onCreateAt={onCreateAt}
-          onEventClick={onEventClick}
-        />
+        <TimeGrid days={days} events={timed} onCreateAt={onCreateAt} onEventClick={onEventClick} />
       </div>
     </div>
   );
@@ -387,18 +392,14 @@ function TimeGrid({ days, events, onCreateAt, onEventClick }: TimeGridProps) {
             className="text-muted-foreground relative text-[10px] font-medium"
             style={{ height: HOUR_HEIGHT }}
           >
-            {hour > 0 && (
-              <span className="absolute -top-1.5 right-2">
-                {formatHourLabel(hour)}
-              </span>
-            )}
+            {hour > 0 && <span className="absolute -top-1.5 right-2">{formatHourLabel(hour)}</span>}
           </div>
         ))}
       </div>
 
       {/* Day columns */}
       {days.map((day) => {
-        const dayEvents = events.filter((e) => isSameDay(parseEventStart(e), day));
+        const dayEvents = events.filter((e) => eventOverlapsDay(e, day));
         const positioned = positionDayEvents(dayEvents, day);
         return (
           <div key={day.toISOString()} className="relative border-l">
@@ -410,7 +411,7 @@ function TimeGrid({ days, events, onCreateAt, onEventClick }: TimeGridProps) {
                 onClick={() => handleSlotClick(day, hour)}
                 aria-label={`Create event at ${formatHourLabel(hour)} on ${format(day, 'MMM d')}`}
                 className={cn(
-                  'block w-full border-b border-border/40 transition-colors',
+                  'border-border/40 block w-full border-b transition-colors',
                   'hover:bg-accent/30 focus-visible:bg-accent/40 focus-visible:outline-none',
                   onCreateAt ? 'cursor-pointer' : 'cursor-default',
                 )}
@@ -435,11 +436,11 @@ function TimeGrid({ days, events, onCreateAt, onEventClick }: TimeGridProps) {
                 className={cn(
                   'absolute overflow-hidden rounded-md border border-white/30 px-1.5 py-1 text-left',
                   'text-[11px] font-medium text-white shadow-sm transition-shadow',
-                  'hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  'focus-visible:ring-ring hover:shadow-md focus-visible:outline-none focus-visible:ring-2',
                 )}
                 style={{
                   top,
-                  height: Math.max(height, 16),
+                  height: Math.min(Math.max(height, 16), 24 * HOUR_HEIGHT - top),
                   left: `calc(${leftPct}% + 2px)`,
                   width: `calc(${widthPct}% - 4px)`,
                   backgroundColor: event.color ?? DEFAULT_EVENT_COLOR,
@@ -448,7 +449,9 @@ function TimeGrid({ days, events, onCreateAt, onEventClick }: TimeGridProps) {
                 <div className="line-clamp-1">{event.title}</div>
                 {height > 28 && (
                   <div className="line-clamp-1 text-[10px] opacity-90">
-                    {format(parseEventStart(event), 'h:mm a')}
+                    {parseEventStart(event) < day
+                      ? 'Continues'
+                      : format(parseEventStart(event), 'h:mm a')}
                   </div>
                 )}
               </button>
@@ -465,11 +468,7 @@ function NowIndicator() {
   const minutes = now.getHours() * 60 + now.getMinutes();
   const top = (minutes / 60) * HOUR_HEIGHT;
   return (
-    <div
-      className="pointer-events-none absolute left-0 right-0 z-10"
-      style={{ top }}
-      aria-hidden
-    >
+    <div className="pointer-events-none absolute left-0 right-0 z-10" style={{ top }} aria-hidden>
       <div className="bg-destructive h-px w-full opacity-80" />
       <div className="bg-destructive absolute -left-1 -top-1 h-2 w-2 rounded-full opacity-80" />
     </div>
@@ -493,11 +492,12 @@ function AllDayStrip({
   const cols = days ?? [];
   return (
     <div
-      className="grid shrink-0 border-b bg-muted/20"
+      className="bg-muted/20 grid shrink-0 border-b"
       style={{
-        gridTemplateColumns: cols.length > 0
-          ? `${gutter}px repeat(${cols.length}, minmax(0, 1fr))`
-          : `${gutter}px minmax(0, 1fr)`,
+        gridTemplateColumns:
+          cols.length > 0
+            ? `${gutter}px repeat(${cols.length}, minmax(0, 1fr))`
+            : `${gutter}px minmax(0, 1fr)`,
       }}
     >
       <div className="text-muted-foreground flex items-center justify-end pr-2 text-[10px] font-medium">
@@ -505,7 +505,7 @@ function AllDayStrip({
       </div>
       {cols.length > 0 ? (
         cols.map((d) => {
-          const dayEvents = events.filter((e) => isSameDay(parseEventStart(e), d));
+          const dayEvents = events.filter((e) => eventOverlapsDay(e, d));
           return (
             <div key={d.toISOString()} className="flex flex-col gap-0.5 border-l px-1 py-1">
               {dayEvents.map((e) => (
@@ -558,7 +558,7 @@ function MonthView({
   onEventClick,
 }: CalendarGridProps) {
   const days = useMemo(() => monthGridDays(selectedDate), [selectedDate]);
-  const eventsByDay = useMemo(() => groupEventsByDay(events), [events]);
+  const eventsByDay = useMemo(() => groupEventsByDay(events, days), [events, days]);
   const tasksByDay = useMemo(() => groupTasksByDay(tasks ?? []), [tasks]);
 
   return (
@@ -607,7 +607,7 @@ function MonthView({
                 'group relative flex min-w-0 flex-col gap-1 overflow-hidden border-b border-r p-1.5 text-left transition-colors',
                 'hover:bg-accent/30',
                 !inMonth && 'bg-muted/10 text-muted-foreground',
-                selected && 'ring-2 ring-inset ring-[var(--mainBlue)]/50',
+                selected && 'ring-[var(--mainBlue)]/50 ring-2 ring-inset',
               )}
             >
               <button
@@ -646,10 +646,8 @@ function MonthView({
                     }}
                     title={item.title}
                     className={cn(
-                      'pointer-events-auto focus-visible:ring-ring line-clamp-1 rounded px-1 py-0.5 text-left text-[10px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset',
-                      item.kind === 'event'
-                        ? 'text-white'
-                        : 'bg-accent text-accent-foreground',
+                      'focus-visible:ring-ring pointer-events-auto line-clamp-1 rounded px-1 py-0.5 text-left text-[10px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset',
+                      item.kind === 'event' ? 'text-white' : 'bg-accent text-accent-foreground',
                     )}
                     style={
                       item.kind === 'event'
@@ -684,25 +682,20 @@ function MonthView({
 
 // ─── Year View ───────────────────────────────────────────────────────────────
 
-function YearView({
-  selectedDate,
-  onSelectDate,
-  onModeChange,
-  events,
-  tasks,
-}: CalendarGridProps) {
-  const yearStart = startOfYear(selectedDate);
+function YearView({ selectedDate, onSelectDate, onModeChange, events, tasks }: CalendarGridProps) {
+  const yearStart = useMemo(() => startOfYear(selectedDate), [selectedDate]);
   const months = useMemo(
     () => Array.from({ length: 12 }, (_, i) => addMonths(yearStart, i)),
     [yearStart],
   );
   const eventDays = useMemo(() => {
     const set = new Set<string>();
-    for (const e of events) {
-      set.add(dateKey(parseEventStart(e)));
+    const end = addMonths(yearStart, 12);
+    for (const event of events) {
+      for (const day of eventDaysInRange(event, yearStart, end)) set.add(dateKey(day));
     }
     return set;
-  }, [events]);
+  }, [events, yearStart]);
   const taskDays = useMemo(() => {
     const set = new Set<string>();
     for (const t of tasks ?? []) {
@@ -760,7 +753,7 @@ function MiniMonth({
       <button
         type="button"
         onClick={() => onSelectMonth(startOfMonth(month))}
-        className="hover:text-[var(--mainBlue)] text-left text-[12px] font-semibold transition-colors"
+        className="text-left text-[12px] font-semibold transition-colors hover:text-[var(--mainBlue)]"
       >
         {format(month, 'MMMM')}
       </button>
@@ -784,7 +777,7 @@ function MiniMonth({
               className={cn(
                 'relative flex h-5 items-center justify-center rounded text-[10px] transition-colors',
                 inMonth ? 'text-foreground' : 'text-muted-foreground/40',
-                today && 'bg-[var(--mainBlue)] text-white font-semibold',
+                today && 'bg-[var(--mainBlue)] font-semibold text-white',
                 selected && !today && 'bg-accent font-semibold',
                 !today && !selected && inMonth && 'hover:bg-accent/50',
               )}
@@ -824,7 +817,10 @@ function ListView({
     const from = startOfDay(selectedDate);
     const to = addDays(from, AGENDA_DAYS);
 
-    const byDay = new Map<string, { day: Date; events: CalendarGridEvent[]; tasks: CalendarGridTask[] }>();
+    const byDay = new Map<
+      string,
+      { day: Date; events: CalendarGridEvent[]; tasks: CalendarGridTask[] }
+    >();
     const bucket = (day: Date) => {
       const key = dateKey(day);
       let entry = byDay.get(key);
@@ -836,9 +832,7 @@ function ListView({
     };
 
     for (const event of events) {
-      const start = parseEventStart(event);
-      if (start < from || start >= to) continue;
-      bucket(start).events.push(event);
+      for (const day of eventDaysInRange(event, from, to)) bucket(day).events.push(event);
     }
 
     for (const task of tasks ?? []) {
@@ -907,7 +901,11 @@ function ListView({
                   style={{ backgroundColor: event.color || DEFAULT_EVENT_COLOR }}
                 />
                 <span className="text-muted-foreground w-[86px] shrink-0 text-[12px] tabular-nums">
-                  {event.allDay ? 'All day' : format(parseEventStart(event), 'HH:mm')}
+                  {event.allDay
+                    ? 'All day'
+                    : parseEventStart(event) < group.day
+                      ? 'Continues'
+                      : format(parseEventStart(event), 'HH:mm')}
                 </span>
                 <span className="min-w-0 flex-1 truncate text-[13px]">{event.title}</span>
               </button>
@@ -951,7 +949,7 @@ function splitEventsForDay(
   const timed: CalendarGridEvent[] = [];
   const allDay: CalendarGridEvent[] = [];
   for (const e of events) {
-    if (!isSameDay(parseEventStart(e), day)) continue;
+    if (!eventOverlapsDay(e, day)) continue;
     if (e.allDay) allDay.push(e);
     else timed.push(e);
   }
@@ -965,21 +963,29 @@ function splitEventsForRange(
   const timed: CalendarGridEvent[] = [];
   const allDay: CalendarGridEvent[] = [];
   for (const e of events) {
-    const start = parseEventStart(e);
-    if (!days.some((d) => isSameDay(d, start))) continue;
+    if (!days.some((day) => eventOverlapsDay(e, day))) continue;
     if (e.allDay) allDay.push(e);
     else timed.push(e);
   }
   return { timed, allDay };
 }
 
-function groupEventsByDay(events: CalendarGridEvent[]): Map<string, CalendarGridEvent[]> {
+function groupEventsByDay(
+  events: CalendarGridEvent[],
+  days: Date[],
+): Map<string, CalendarGridEvent[]> {
   const map = new Map<string, CalendarGridEvent[]>();
-  for (const e of events) {
-    const key = dateKey(parseEventStart(e));
-    const list = map.get(key) ?? [];
-    list.push(e);
-    map.set(key, list);
+  const from = days[0];
+  const last = days.at(-1);
+  if (!from || !last) return map;
+  const to = addDays(last, 1);
+  for (const event of events) {
+    for (const day of eventDaysInRange(event, from, to)) {
+      const key = dateKey(day);
+      const dayEvents = map.get(key) ?? [];
+      dayEvents.push(event);
+      map.set(key, dayEvents);
+    }
   }
   return map;
 }
@@ -1031,7 +1037,7 @@ function positionDayEvents(events: CalendarGridEvent[], day: Date): PositionedEv
 
   for (const e of sorted) {
     const start = clampToDay(parseEventStart(e), day);
-    const end = clampToDay(parseEventEnd(e), day, true);
+    const end = clampToDay(parseEventEnd(e), day);
     const overlaps = currentEnd !== null && start < currentEnd;
     if (!overlaps) {
       if (current.length > 0) clusters.push(current);
@@ -1055,9 +1061,13 @@ function positionDayEvents(events: CalendarGridEvent[], day: Date): PositionedEv
     const colWidth = 100 / colCount;
     for (const s of cl) {
       const startMin = s.start.getHours() * 60 + s.start.getMinutes();
-      const endMin = Math.max(
-        startMin + 15,
-        s.end.getHours() * 60 + s.end.getMinutes(),
+      const dayEnd = addDays(startOfDay(day), 1);
+      const endMin = Math.min(
+        1440,
+        Math.max(
+          startMin + 15,
+          s.end >= dayEnd ? 1440 : s.end.getHours() * 60 + s.end.getMinutes(),
+        ),
       );
       result.push({
         event: s.event,
@@ -1071,10 +1081,10 @@ function positionDayEvents(events: CalendarGridEvent[], day: Date): PositionedEv
   return result;
 }
 
-function clampToDay(date: Date, day: Date, isEnd = false): Date {
+function clampToDay(date: Date, day: Date): Date {
   const dayStart = startOfDay(day);
   const dayEnd = addDays(dayStart, 1);
-  if (date < dayStart) return isEnd ? dayStart : dayStart;
+  if (date < dayStart) return dayStart;
   if (date > dayEnd) return dayEnd;
   return date;
 }

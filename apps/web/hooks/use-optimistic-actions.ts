@@ -1,12 +1,20 @@
 import { addOptimisticActionAtom, removeOptimisticActionAtom } from '@/store/optimistic-updates';
 import { optimisticActionsManager, type PendingAction } from '@/lib/optimistic-actions-manager';
-import { useMutation, useQueryClient, type InfiniteData } from '@tanstack/react-query';
+import { useQueryClient, type InfiniteData } from '@tanstack/react-query';
+import { useActiveConnection } from '@/hooks/use-connections';
+import { parseThreadIdentity } from '@zero/shared';
 
+import {
+  getAccountQueryClient,
+  getScopedTRPCClient,
+  useConnectionScope,
+  useMailListQueryClient,
+  useTRPC,
+} from '@/providers/query-provider';
+import { groupThreadIds, moveThreadsTo } from '@/lib/thread-actions';
 import { backgroundQueueAtom } from '@/store/backgroundQueue';
 import type { ThreadDestination } from '@/lib/thread-actions';
-import { useTRPC } from '@/providers/query-provider';
 import { useMail } from '@/components/mail/use-mail';
-import { moveThreadsTo } from '@/lib/thread-actions';
 import { m } from '@/paraglide/messages';
 import { useQueryState } from 'nuqs';
 import { useCallback } from 'react';
@@ -78,28 +86,85 @@ const actionEventNames: Record<ActionType, (params: ActionParams) => string> = {
 export function useOptimisticActions() {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
+  const listQueryClient = useMailListQueryClient();
+  const connectionId = useConnectionScope();
+  const { data: activeConnection } = useActiveConnection();
   const [, setBackgroundQueue] = useAtom(backgroundQueueAtom);
   const [, addOptimisticAction] = useAtom(addOptimisticActionAtom);
   const [, removeOptimisticAction] = useAtom(removeOptimisticActionAtom);
   const [threadId, setThreadId] = useQueryState('threadId');
   const [, setActiveReplyId] = useQueryState('activeReplyId');
   const [mail, setMail] = useMail();
-  const { mutateAsync: markAsRead } = useMutation(trpc.mail.markAsRead.mutationOptions());
-  const { mutateAsync: markAsUnread } = useMutation(trpc.mail.markAsUnread.mutationOptions());
-
-  const { mutateAsync: toggleStar } = useMutation(trpc.mail.toggleStar.mutationOptions());
-  const { mutateAsync: toggleImportant } = useMutation(trpc.mail.toggleImportant.mutationOptions());
-
-  const { mutateAsync: bulkDeleteThread } = useMutation(trpc.mail.bulkDelete.mutationOptions());
-  const { mutateAsync: snoozeThreads } = useMutation(trpc.mail.snoozeThreads.mutationOptions());
-  const { mutateAsync: unsnoozeThreads } = useMutation(trpc.mail.unsnoozeThreads.mutationOptions());
-  const { mutateAsync: modifyLabels } = useMutation(trpc.mail.modifyLabels.mutationOptions());
-
-  const { mutateAsync: deleteDraft } = useMutation(trpc.drafts.delete.mutationOptions());
+  const forEachAccount = useCallback(
+    async (
+      ids: string[],
+      action: (
+        client: ReturnType<typeof getScopedTRPCClient>,
+        rawIds: string[],
+      ) => Promise<unknown>,
+    ) => {
+      const results = await Promise.allSettled(
+        [...groupThreadIds(ids, connectionId)].map(async ([accountId, rawIds]) => {
+          const result = await action(getScopedTRPCClient(accountId), rawIds);
+          if (
+            result &&
+            typeof result === 'object' &&
+            'success' in result &&
+            result.success === false
+          ) {
+            throw new Error(
+              'error' in result ? String(result.error) : 'Could not save this change.',
+            );
+          }
+        }),
+      );
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure?.status === 'rejected') {
+        throw failure.reason;
+      }
+    },
+    [connectionId],
+  );
+  const markAsRead = useCallback(
+    ({ ids }: { ids: string[] }) =>
+      forEachAccount(ids, (client, rawIds) => client.mail.markAsRead.mutate({ ids: rawIds })),
+    [forEachAccount],
+  );
+  const markAsUnread = ({ ids }: { ids: string[] }) =>
+    forEachAccount(ids, (client, rawIds) => client.mail.markAsUnread.mutate({ ids: rawIds }));
+  const toggleStar = useCallback(
+    ({ ids }: { ids: string[] }) =>
+      forEachAccount(ids, (client, rawIds) => client.mail.toggleStar.mutate({ ids: rawIds })),
+    [forEachAccount],
+  );
+  const toggleImportant = useCallback(
+    ({ ids }: { ids: string[] }) =>
+      forEachAccount(ids, (client, rawIds) => client.mail.toggleImportant.mutate({ ids: rawIds })),
+    [forEachAccount],
+  );
+  const bulkDeleteThread = ({ ids }: { ids: string[] }) =>
+    forEachAccount(ids, (client, rawIds) => client.mail.bulkDelete.mutate({ ids: rawIds }));
+  const snoozeThreads = ({ ids, wakeAt }: { ids: string[]; wakeAt: string }) =>
+    forEachAccount(ids, (client, rawIds) =>
+      client.mail.snoozeThreads.mutate({ ids: rawIds, wakeAt }),
+    );
+  const unsnoozeThreads = ({ ids }: { ids: string[] }) =>
+    forEachAccount(ids, (client, rawIds) => client.mail.unsnoozeThreads.mutate({ ids: rawIds }));
+  const modifyLabels = ({
+    threadId,
+    ...labels
+  }: {
+    threadId: string[];
+    addLabels: string[];
+    removeLabels: string[];
+  }) =>
+    forEachAccount(threadId, (client, rawIds) =>
+      client.mail.modifyLabels.mutate({ threadId: rawIds, ...labels }),
+    );
 
   const updateThreadSummaries = useCallback(
     (threadIds: string[], updater: (thread: ThreadSummary) => ThreadSummary) => {
-      queryClient.setQueriesData(
+      listQueryClient.setQueriesData(
         {
           predicate: (query) => {
             const [routeKey, queryMeta] = query.queryKey as [unknown, { type?: string }?];
@@ -131,19 +196,24 @@ export function useOptimisticActions() {
         },
       );
     },
-    [queryClient],
+    [listQueryClient],
   );
 
   const updateThreadDetails = useCallback(
     (threadIds: string[], updater: (thread: ThreadDetail) => ThreadDetail) => {
       threadIds.forEach((threadId) => {
-        queryClient.setQueryData<ThreadDetail>(
-          trpc.mail.get.queryKey({ id: threadId }),
-          (current: ThreadDetail | undefined) => (current ? updater(current) : current),
-        );
+        const accountId = parseThreadIdentity(threadId).connectionId;
+        const clients = new Set([queryClient, listQueryClient]);
+        if (accountId) clients.add(getAccountQueryClient(accountId));
+        for (const client of clients) {
+          client.setQueryData<ThreadDetail>(
+            trpc.mail.get.queryKey({ id: threadId }),
+            (current: ThreadDetail | undefined) => (current ? updater(current) : current),
+          );
+        }
       });
     },
-    [queryClient, trpc],
+    [queryClient, listQueryClient, trpc],
   );
 
   const applyReadPatch = useCallback(
@@ -170,8 +240,8 @@ export function useOptimisticActions() {
                     (tag: { id: string; name: string; type: string }) => tag.id !== 'UNREAD',
                   )
                 : thread.latest.tags.some(
-                    (tag: { id: string; name: string; type: string }) => tag.id === 'UNREAD',
-                  )
+                      (tag: { id: string; name: string; type: string }) => tag.id === 'UNREAD',
+                    )
                   ? thread.latest.tags
                   : [...thread.latest.tags, { id: 'UNREAD', name: 'UNREAD', type: 'system' }],
             }
@@ -267,7 +337,7 @@ export function useOptimisticActions() {
     (folders: string[]) => {
       if (!folders.length) return;
       const folderSet = new Set(folders.filter(Boolean));
-      void queryClient.invalidateQueries({
+      void listQueryClient.invalidateQueries({
         predicate: (query) => {
           const key = query.queryKey as unknown[];
           if (!Array.isArray(key) || !Array.isArray(key[0])) return false;
@@ -278,8 +348,9 @@ export function useOptimisticActions() {
           // Walk the key shallowly looking for a matching folder value.
           for (const slice of key) {
             if (slice && typeof slice === 'object') {
-              const folder = (slice as { folder?: string; input?: { folder?: string } }).folder
-                ?? (slice as { input?: { folder?: string } }).input?.folder;
+              const folder =
+                (slice as { folder?: string; input?: { folder?: string } }).folder ??
+                (slice as { input?: { folder?: string } }).input?.folder;
               if (folder && folderSet.has(folder)) return true;
             }
           }
@@ -287,7 +358,7 @@ export function useOptimisticActions() {
         },
       });
     },
-    [queryClient],
+    [listQueryClient],
   );
 
   function createPendingAction({
@@ -363,6 +434,17 @@ export function useOptimisticActions() {
         } catch (undoError) {
           console.error('Rollback failed after action error:', undoError);
         }
+        // Other account groups may have succeeded. Fetch truth after the rollback.
+        void listQueryClient.invalidateQueries({ queryKey: [['mail']] });
+        for (const id of threadIds) {
+          try {
+            const accountId = parseThreadIdentity(id).connectionId ?? connectionId;
+            if (accountId)
+              void getAccountQueryClient(accountId).invalidateQueries({ queryKey: [['mail']] });
+          } catch {
+            // The failed action may itself contain an invalid identity.
+          }
+        }
         optimisticActionsManager.pendingActions.delete(pendingActionId);
         optimisticActionsManager.pendingActionsByType.get(type)?.delete(pendingActionId);
         const message = error instanceof Error && error.message ? error.message : null;
@@ -431,7 +513,14 @@ export function useOptimisticActions() {
         toastMessage: silent ? '' : 'Marked as read',
       });
     },
-    [addOptimisticAction, applyReadPatch, markAsRead, mail.bulkSelected.length, removeOptimisticAction, setMail],
+    [
+      addOptimisticAction,
+      applyReadPatch,
+      markAsRead,
+      mail.bulkSelected.length,
+      removeOptimisticAction,
+      setMail,
+    ],
   );
 
   function optimisticMarkAsUnread(threadIds: string[]) {
@@ -539,6 +628,7 @@ export function useOptimisticActions() {
           threadIds,
           currentFolder,
           destination,
+          connectionId,
         });
 
         if (mail.bulkSelected.length > 0) {
@@ -734,6 +824,12 @@ export function useOptimisticActions() {
 
   function optimisticDeleteDraft(draftId: string) {
     if (!draftId) return;
+    const draftConnectionId = connectionId ?? activeConnection?.id;
+    if (!draftConnectionId) {
+      toast.error('The draft account is still loading. Please try again.');
+      return;
+    }
+    const draftClient = getScopedTRPCClient(draftConnectionId);
 
     const optimisticId = addOptimisticAction({
       type: 'DELETE_DRAFT',
@@ -746,8 +842,13 @@ export function useOptimisticActions() {
       params: {} as any,
       optimisticId,
       execute: async () => {
-        await deleteDraft({ id: draftId });
-        await queryClient.invalidateQueries({ queryKey: trpc.drafts.list.queryKey() });
+        await draftClient.drafts.delete.mutate({ id: draftId });
+        await Promise.all([
+          listQueryClient.invalidateQueries({ queryKey: trpc.drafts.list.queryKey() }),
+          getAccountQueryClient(draftConnectionId).invalidateQueries({
+            queryKey: trpc.drafts.list.queryKey(),
+          }),
+        ]);
       },
       undo: () => {
         removeOptimisticAction(optimisticId);

@@ -9,7 +9,6 @@
  * calendar list in. When no list is supplied the picker is hidden and behavior
  * falls back to the parent's default calendar (backward compatible).
  */
-import { useEffect, useState } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -24,20 +23,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { type EventFormValues, bumpEndAfterStart, validateForm } from '@/lib/calendar-event-form';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
-import { Label } from '@/components/ui/label';
+import { Button } from '@/components/ui/button';
+import type { Inputs } from '@zero/server/trpc';
 import { Trash2, Loader2 } from 'lucide-react';
+import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
+import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import {
-  type EventFormValues,
-  bumpEndAfterStart,
-  validateForm,
-} from '@/lib/calendar-event-form';
 
 export type EventDialogMode = 'create' | 'edit';
+export type EventResponseStatus = Inputs['calendar']['respondToEvent']['responseStatus'];
 
 /** Minimal calendar shape the picker needs (subset of `calendar.calendars`). */
 export interface EventDialogCalendar {
@@ -57,6 +55,14 @@ interface EventEditDialogProps {
   readOnly?: boolean;
   saving?: boolean;
   deleting?: boolean;
+  canDelete?: boolean;
+  deleteLabel?: string;
+  error?: string | null;
+  canEditGuests?: boolean;
+  responseStatus?: string;
+  responding?: boolean;
+  onRespond?: (response: EventResponseStatus) => void;
+  recurring?: boolean;
   onSave: (values: EventFormValues) => void;
   onDelete?: () => void;
   /**
@@ -80,6 +86,14 @@ export function EventEditDialog({
   readOnly = false,
   saving = false,
   deleting = false,
+  canDelete = false,
+  deleteLabel = 'Delete event',
+  error,
+  canEditGuests = false,
+  responseStatus,
+  responding = false,
+  onRespond,
+  recurring = false,
   onSave,
   onDelete,
   calendars,
@@ -87,6 +101,7 @@ export function EventEditDialog({
   onCalendarChange,
 }: EventEditDialogProps) {
   const [values, setValues] = useState<EventFormValues>(initialValues);
+  const busy = saving || deleting || responding;
 
   // Only writable calendars can host new events. Show the picker only in
   // create mode, when not read-only, and when there's a real choice to make.
@@ -94,10 +109,7 @@ export function EventEditDialog({
     (c) => c.accessRole === 'owner' || c.accessRole === 'writer',
   );
   const showCalendarPicker =
-    mode === 'create' &&
-    !readOnly &&
-    !!onCalendarChange &&
-    writableCalendars.length > 1;
+    mode === 'create' && !readOnly && !!onCalendarChange && writableCalendars.length > 1;
 
   // Reset the form whenever the dialog (re)opens with new initial values.
   useEffect(() => {
@@ -112,6 +124,7 @@ export function EventEditDialog({
   };
 
   const handleSave = () => {
+    if (busy || readOnly) return;
     const error = validateForm(values);
     if (error) {
       toast.error(error);
@@ -121,18 +134,61 @@ export function EventEditDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[440px]">
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!busy) onOpenChange(next);
+      }}
+    >
+      <DialogContent
+        showOverlay
+        className="max-h-[90dvh] w-[calc(100%_-_2rem)] overflow-y-auto sm:max-w-[440px]"
+      >
         <DialogHeader>
           <DialogTitle className="text-[15px]">
             {mode === 'create' ? 'New event' : readOnly ? 'Event' : 'Edit event'}
           </DialogTitle>
         </DialogHeader>
 
+        {recurring && (
+          <p className="text-muted-foreground text-xs">
+            This event is part of a series. Changes and replies apply to this event only.
+          </p>
+        )}
+        {onRespond && (
+          <div className="space-y-2 rounded-lg border p-3">
+            <p className="text-sm font-medium">Going?</p>
+            <div className="flex gap-2">
+              {(
+                [
+                  ['accepted', 'Yes'],
+                  ['tentative', 'Maybe'],
+                  ['declined', 'No'],
+                ] as const
+              ).map(([response, label]) => (
+                <Button
+                  key={response}
+                  type="button"
+                  variant={responseStatus === response ? 'default' : 'outline'}
+                  size="sm"
+                  aria-pressed={responseStatus === response}
+                  disabled={busy || responseStatus === response}
+                  onClick={() => onRespond(response)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+            <p className="text-muted-foreground text-xs">
+              {responding ? 'Sending reply…' : 'Your reply will be sent to the organizer.'}
+            </p>
+          </div>
+        )}
+
         <div className="flex flex-col gap-3 py-1">
           <Input
             autoFocus={!readOnly}
-            disabled={readOnly}
+            disabled={readOnly || busy}
             value={values.title}
             onChange={(e) => set('title', e.target.value)}
             placeholder="Add a title"
@@ -146,6 +202,7 @@ export function EventEditDialog({
               </Label>
               <Select
                 value={calendarId}
+                disabled={busy}
                 onValueChange={(value) => onCalendarChange?.(value)}
               >
                 <SelectTrigger id="calendar-picker" aria-label="Calendar">
@@ -175,7 +232,7 @@ export function EventEditDialog({
             </Label>
             <Switch
               id="all-day"
-              disabled={readOnly}
+              disabled={readOnly || busy}
               checked={values.allDay}
               onCheckedChange={(checked) =>
                 setValues((prev) => bumpEndAfterStart({ ...prev, allDay: checked }))
@@ -188,7 +245,7 @@ export function EventEditDialog({
               <Label className="text-muted-foreground text-[11px]">Starts</Label>
               <Input
                 type="date"
-                disabled={readOnly}
+                disabled={readOnly || busy}
                 value={values.startDate}
                 onChange={(e) => handleStartChange('startDate', e.target.value)}
                 aria-label="Start date"
@@ -196,7 +253,7 @@ export function EventEditDialog({
               {!values.allDay && (
                 <Input
                   type="time"
-                  disabled={readOnly}
+                  disabled={readOnly || busy}
                   value={values.startTime}
                   onChange={(e) => handleStartChange('startTime', e.target.value)}
                   aria-label="Start time"
@@ -207,7 +264,7 @@ export function EventEditDialog({
               <Label className="text-muted-foreground text-[11px]">Ends</Label>
               <Input
                 type="date"
-                disabled={readOnly}
+                disabled={readOnly || busy}
                 value={values.endDate}
                 onChange={(e) => set('endDate', e.target.value)}
                 aria-label="End date"
@@ -215,7 +272,7 @@ export function EventEditDialog({
               {!values.allDay && (
                 <Input
                   type="time"
-                  disabled={readOnly}
+                  disabled={readOnly || busy}
                   value={values.endTime}
                   onChange={(e) => set('endTime', e.target.value)}
                   aria-label="End time"
@@ -224,15 +281,34 @@ export function EventEditDialog({
             </div>
           </div>
 
+          <div className="space-y-1">
+            <Label htmlFor="event-guests" className="text-xs">
+              Guests
+            </Label>
+            <Textarea
+              id="event-guests"
+              value={values.attendeeEmails ?? ''}
+              onChange={(event) => set('attendeeEmails', event.target.value)}
+              disabled={readOnly || busy || !canEditGuests}
+              placeholder="alex@example.com, sam@example.com"
+              rows={2}
+            />
+            <p className="text-muted-foreground text-xs">
+              {canEditGuests
+                ? 'Use commas or new lines. Saving or deleting an event sends updates to guests.'
+                : 'Only the organizer can change the guest list.'}
+            </p>
+          </div>
+
           <Input
-            disabled={readOnly}
+            disabled={readOnly || busy}
             value={values.location}
             onChange={(e) => set('location', e.target.value)}
             placeholder="Location (optional)"
             aria-label="Location"
           />
           <Textarea
-            disabled={readOnly}
+            disabled={readOnly || busy}
             value={values.description}
             onChange={(e) => set('description', e.target.value)}
             placeholder="Notes (optional)"
@@ -241,27 +317,38 @@ export function EventEditDialog({
           />
         </div>
 
+        {error && (
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
+        )}
+
         <DialogFooter className="flex items-center justify-between gap-2 sm:justify-between">
-          {mode === 'edit' && onDelete && !readOnly ? (
+          {mode === 'edit' && onDelete && canDelete ? (
             <Button
               variant="ghost"
               size="sm"
               className="text-destructive hover:text-destructive"
               onClick={onDelete}
-              disabled={deleting || saving}
-              aria-label="Delete event"
+              disabled={busy}
+              aria-label={deleteLabel}
+              title={deleteLabel}
             >
-              {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+              {deleting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Trash2 className="h-4 w-4" />
+              )}
             </Button>
           ) : (
             <span />
           )}
           <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+            <Button variant="outline" size="sm" onClick={() => onOpenChange(false)} disabled={busy}>
               {readOnly ? 'Close' : 'Cancel'}
             </Button>
             {!readOnly && (
-              <Button size="sm" onClick={handleSave} disabled={saving || deleting}>
+              <Button size="sm" onClick={handleSave} disabled={busy}>
                 {saving ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : mode === 'create' ? (

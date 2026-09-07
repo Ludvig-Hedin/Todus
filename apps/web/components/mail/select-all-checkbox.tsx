@@ -1,9 +1,13 @@
 import React, { useCallback, useMemo, useRef, useState, useEffect } from 'react';
+import { useConnectionFilter } from '@/providers/connection-filter-provider';
+import { getScopedTRPCClient } from '@/providers/query-provider';
+import { useActiveConnection } from '@/hooks/use-connections';
 import { useSearchValue } from '@/hooks/use-search-value';
-import { trpcClient } from '@/providers/query-provider';
+import useSearchLabels from '@/hooks/use-labels-search';
 import { useMail } from '@/components/mail/use-mail';
 import { Checkbox } from '@/components/ui/checkbox';
 import { useThreads } from '@/hooks/use-threads';
+import { qualifyThreadId } from '@zero/shared';
 import { useParams } from 'react-router';
 import { Check } from '../icons/icons';
 import { cn } from '@/lib/utils';
@@ -16,7 +20,27 @@ export default function SelectAllCheckbox({ className }: { className?: string })
   const { folder = 'inbox' } = useParams<{ folder: string }>() ?? {};
 
   const [isFetchingIds, setIsFetchingIds] = useState(false);
-  const allIdsCache = useRef<string[] | null>(null);
+  const { data: activeConnection } = useActiveConnection();
+  const { enabledConnectionIds } = useConnectionFilter();
+  const { labels, labelSourceConnectionId } = useSearchLabels();
+  const accountIds = useMemo(
+    () =>
+      folder === 'draft'
+        ? activeConnection
+          ? [activeConnection.id]
+          : []
+        : [...enabledConnectionIds].sort(),
+    [folder, activeConnection?.id, enabledConnectionIds],
+  );
+  const selectionScope = JSON.stringify([
+    folder,
+    query,
+    accountIds,
+    labels,
+    labelSourceConnectionId,
+  ]);
+  const scopeRef = useRef(selectionScope);
+  scopeRef.current = selectionScope;
 
   const checkboxRef = useRef<HTMLButtonElement>(null);
 
@@ -32,31 +56,37 @@ export default function SelectAllCheckbox({ className }: { className?: string })
   }, [mail.bulkSelected.length, isAllLoadedSelected]);
 
   const fetchAllMatchingThreadIds = useCallback(async (): Promise<string[]> => {
-    const ids: string[] = [];
-    let cursor = '';
-    const MAX_PER_PAGE = 500;
-
-    try {
-      while (true) {
-        const page = await trpcClient.mail.listThreads.query({
+    if (!accountIds.length) throw new Error('No mail account selected.');
+    const ids = new Set<string>();
+    for (const connectionId of accountIds) {
+      const client = getScopedTRPCClient(connectionId);
+      let cursor = '';
+      const seen = new Set<string>();
+      for (let count = 0; count < 200; count += 1) {
+        if (scopeRef.current !== selectionScope) throw new Error('Inbox changed. Select again.');
+        const page = await client.mail.listThreads.query({
           folder,
           q: query,
-          maxResults: MAX_PER_PAGE,
+          maxResults: 500,
           cursor,
+          labelIds: labels,
+          labelSourceConnectionId,
         });
-        if (page?.threads?.length) {
-          ids.push(...page.threads.map((t: { id: string }) => t.id));
+        page.threads.forEach((thread) =>
+          ids.add(folder === 'draft' ? thread.id : qualifyThreadId(connectionId, thread.id)),
+        );
+        if (!page.nextPageToken) break;
+        if (seen.has(page.nextPageToken) || count === 199) {
+          throw new Error(
+            'Could not select the complete mailbox. Narrow the filter and try again.',
+          );
         }
-        if (!page?.nextPageToken) break;
+        seen.add(page.nextPageToken);
         cursor = page.nextPageToken;
       }
-    } catch (err: any) {
-      console.error('Failed to fetch all thread IDs', err);
-      toast.error(err?.message ?? 'Failed to select all emails');
     }
-
-    return ids;
-  }, [folder, query]);
+    return [...ids];
+  }, [accountIds, folder, query, labels, labelSourceConnectionId, selectionScope]);
 
   const handleToggle = useCallback(() => {
     if (isFetchingIds) return;
@@ -75,28 +105,40 @@ export default function SelectAllCheckbox({ className }: { className?: string })
           label: 'Select all conversations',
           onClick: async () => {
             try {
-              if (!allIdsCache.current) {
-                setIsFetchingIds(true);
-                allIdsCache.current = await fetchAllMatchingThreadIds();
-                setIsFetchingIds(false);
-              }
-              const allIds = allIdsCache.current ?? [];
+              setIsFetchingIds(true);
+              const allIds = await fetchAllMatchingThreadIds();
+              if (scopeRef.current !== selectionScope) return;
               setMail((prev) => ({ ...prev, bulkSelected: allIds }));
             } catch (err) {
               console.error(err);
               setIsFetchingIds(false);
-              toast.error('Failed to select all conversations');
+              toast.error(
+                err instanceof Error ? err.message : 'Failed to select all conversations',
+              );
+            } finally {
+              setIsFetchingIds(false);
             }
           },
         },
         className: 'w-auto! whitespace-nowrap',
       },
     );
-  }, [isFetchingIds, mail.bulkSelected.length, loadedIds, fetchAllMatchingThreadIds, setMail]);
+  }, [
+    isFetchingIds,
+    mail.bulkSelected.length,
+    loadedIds,
+    fetchAllMatchingThreadIds,
+    setMail,
+    selectionScope,
+  ]);
 
   useEffect(() => {
-    allIdsCache.current = null;
-  }, [folder, query]);
+    scopeRef.current = selectionScope;
+    setMail((previous) => ({ ...previous, bulkSelected: [] }));
+    return () => {
+      scopeRef.current = '';
+    };
+  }, [selectionScope, setMail]);
 
   return (
     <div className="flex items-center gap-2">

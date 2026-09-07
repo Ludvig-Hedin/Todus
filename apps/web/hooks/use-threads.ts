@@ -1,17 +1,24 @@
-import { backgroundQueueAtom, isThreadInBackgroundQueueAtom } from '@/store/backgroundQueue';
+import {
+  getAccountQueryClient,
+  getScopedTRPCClient,
+  useTRPC,
+  useTRPCClient,
+} from '@/providers/query-provider';
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import type { IGetThreadResponse } from '../../server/src/lib/driver/types';
+import { backgroundQueueAtom, isThreadInBackgroundQueueAtom } from '@/store/backgroundQueue';
 import { useConnectionFilter } from '@/providers/connection-filter-provider';
+import type { IGetThreadResponse } from '../../server/src/lib/driver/types';
+import { parseThreadIdentity, qualifyThreadId } from '@zero/shared';
 import { useSearchValue } from '@/hooks/use-search-value';
-import { useTRPC, useTRPCClient } from '@/providers/query-provider';
+import { useActiveConnection } from './use-connections';
 import useSearchLabels from './use-labels-search';
 import { useSession } from '@/lib/auth-client';
 import { useAtom, useAtomValue } from 'jotai';
 import { useSettings } from './use-settings';
+import { useEffect, useMemo } from 'react';
 import { useParams } from 'react-router';
 import { useTheme } from 'next-themes';
 import { useQueryState } from 'nuqs';
-import { useEffect, useMemo } from 'react';
 
 const THREAD_SUMMARY_STALE_TIME_MS = 1000 * 60 * 5;
 const THREAD_DETAIL_STALE_TIME_MS = 1000 * 60 * 15;
@@ -24,51 +31,84 @@ export const useThreads = () => {
   const isInQueue = useAtomValue(isThreadInBackgroundQueueAtom);
   const trpc = useTRPC();
   const trpcClient = useTRPCClient();
-  const { labels } = useSearchLabels();
+  const { labels, labelSourceConnectionId } = useSearchLabels();
   const queryClient = useQueryClient();
   const [selectedThreadId] = useQueryState('threadId');
-  const { enabledConnectionIds, isUnifiedView } = useConnectionFilter();
+  const { enabledConnectionIds } = useConnectionFilter();
+  const { data: activeConnection } = useActiveConnection();
 
   // Convert Set to sorted array for stable query key
-  const enabledIds = useMemo(
-    () => [...enabledConnectionIds].sort(),
-    [enabledConnectionIds],
-  );
+  const enabledIds = useMemo(() => [...enabledConnectionIds].sort(), [enabledConnectionIds]);
 
-  // Single-connection mode: use existing listThreads endpoint (backward compatible)
-  const singleConnectionQuery = useInfiniteQuery(
-    trpc.mail.listThreads.infiniteQueryOptions(
-      {
-        q: searchValue.value,
-        folder,
-        labelIds: labels,
-      },
-      {
-        initialCursor: '',
-        getNextPageParam: (lastPage) => lastPage?.nextPageToken ?? null,
-        staleTime: THREAD_SUMMARY_STALE_TIME_MS,
-        refetchOnMount: false,
-        refetchOnReconnect: true,
-        enabled: !isUnifiedView,
-      },
-    ),
-  );
+  const isUnifiedView =
+    folder !== 'draft' &&
+    enabledIds.length > 0 &&
+    (enabledIds.length > 1 || enabledIds[0] !== activeConnection?.id);
+  const singleInput = { q: searchValue.value, folder, labelIds: labels, labelSourceConnectionId };
+  const singleOptions = trpc.mail.listThreads.infiniteQueryOptions(singleInput, {
+    initialCursor: '',
+    getNextPageParam: (lastPage) => lastPage?.nextPageToken ?? null,
+    staleTime: THREAD_SUMMARY_STALE_TIME_MS,
+    refetchOnMount: false,
+    refetchOnReconnect: true,
+    enabled: !isUnifiedView && !!activeConnection?.id,
+  });
+  const singleConnectionQuery = useInfiniteQuery({
+    ...singleOptions,
+    queryKey: [...singleOptions.queryKey, { connectionId: activeConnection?.id }],
+    queryFn: async ({ pageParam, signal }) => {
+      const connectionId = activeConnection!.id;
+      const page = await getScopedTRPCClient(connectionId).mail.listThreads.query(
+        {
+          ...singleInput,
+          cursor: typeof pageParam === 'string' ? pageParam : '',
+        },
+        { signal },
+      );
+      return {
+        ...page,
+        threads: page.threads.map((thread) => ({
+          ...thread,
+          id: folder === 'draft' ? thread.id : qualifyThreadId(connectionId, thread.id),
+        })),
+      };
+    },
+  });
 
   // Multi-connection mode: use listThreadsMulti endpoint
   const multiConnectionQuery = useInfiniteQuery({
     queryKey: [
       ['mail', 'listThreadsMulti'],
-      { folder, q: searchValue.value, labelIds: labels, connectionIds: enabledIds },
-    ],
-    initialPageParam: {} as Record<string, string>,
-    queryFn: async ({ pageParam }) =>
-      trpcClient.mail.listThreadsMulti.query({
+      {
         folder,
         q: searchValue.value,
         labelIds: labels,
+        labelSourceConnectionId,
         connectionIds: enabledIds,
-        cursors: pageParam as Record<string, string>,
-      }),
+        identityVersion: 1,
+      },
+    ],
+    initialPageParam: {} as Record<string, string>,
+    queryFn: async ({ pageParam, signal }) => {
+      const page = await trpcClient.mail.listThreadsMulti.query(
+        {
+          folder,
+          q: searchValue.value,
+          labelIds: labels,
+          labelSourceConnectionId,
+          connectionIds: enabledIds,
+          cursors: pageParam as Record<string, string>,
+        },
+        { signal },
+      );
+      return {
+        ...page,
+        threads: page.threads.map((thread) => ({
+          ...thread,
+          id: qualifyThreadId(thread.connectionId, thread.id),
+        })),
+      };
+    },
     getNextPageParam: (lastPage) => {
       // Server returns `__exhausted__` for each finished connection so the
       // next request doesn't restart that connection's pagination. Treat the
@@ -118,8 +158,7 @@ export const useThreads = () => {
   const isEmpty = useMemo(() => threads.length === 0, [threads]);
   const isReachingEnd = useMemo<boolean>(() => {
     if (isUnifiedView) {
-      const lastPage =
-        multiConnectionQuery.data?.pages[multiConnectionQuery.data.pages.length - 1];
+      const lastPage = multiConnectionQuery.data?.pages[multiConnectionQuery.data.pages.length - 1];
       if (!lastPage?.nextCursors) return isEmpty || !multiConnectionQuery.data?.pages.length;
       const entries = Object.entries(lastPage.nextCursors);
       if (entries.length === 0) return true;
@@ -147,7 +186,7 @@ export const useThreads = () => {
   };
 
   useEffect(() => {
-    if (!threads.length) return;
+    if (!threads.length || folder === 'draft') return;
 
     const selectedIndex = selectedThreadId
       ? threads.findIndex((thread) => thread.id === selectedThreadId)
@@ -158,16 +197,20 @@ export const useThreads = () => {
       .map((thread) => thread.id);
 
     threadIdsToPrefetch.forEach((threadId) => {
-      void queryClient.prefetchQuery(
-        trpc.mail.get.queryOptions(
+      const { connectionId } = parseThreadIdentity(threadId);
+      const targetCache = connectionId ? getAccountQueryClient(connectionId) : queryClient;
+      void targetCache.prefetchQuery({
+        ...trpc.mail.get.queryOptions(
           { id: threadId },
           {
             staleTime: THREAD_DETAIL_STALE_TIME_MS,
           },
         ),
-      );
+        queryFn: ({ signal }) =>
+          getScopedTRPCClient(connectionId).mail.get.query({ id: threadId }, { signal }),
+      });
     });
-  }, [queryClient, selectedThreadId, threads, trpc]);
+  }, [folder, queryClient, selectedThreadId, threads, trpc]);
 
   return [activeQuery, threads, isReachingEnd, loadMore] as const;
 };
@@ -209,13 +252,13 @@ export const useThread = (threadId: string | null) => {
 
     const isGroupThread = threadQuery.data.latest?.id
       ? (() => {
-        const totalRecipients = [
-          ...(threadQuery.data.latest.to || []),
-          ...(threadQuery.data.latest.cc || []),
-          ...(threadQuery.data.latest.bcc || []),
-        ].length;
-        return totalRecipients > 1;
-      })()
+          const totalRecipients = [
+            ...(threadQuery.data.latest.to || []),
+            ...(threadQuery.data.latest.cc || []),
+            ...(threadQuery.data.latest.bcc || []),
+          ].length;
+          return totalRecipients > 1;
+        })()
       : false;
 
     const nonDraftMessages = threadQuery.data.messages.filter((e) => !e.isDraft);
@@ -237,19 +280,16 @@ export const useThread = (threadId: string | null) => {
   const shouldLoadImages = useMemo(() => {
     if (!settings?.settings || !latestMessage?.sender?.email) return false;
 
-    return settings.settings.externalImages ||
+    return (
+      settings.settings.externalImages ||
       settings.settings.trustedSenders?.includes(latestMessage.sender.email) ||
-      false;
+      false
+    );
   }, [settings?.settings, latestMessage?.sender?.email]);
 
   // Prefetch query - intentionally unused, just for caching
   useQuery({
-    queryKey: [
-      'email-content',
-      latestMessage?.id,
-      shouldLoadImages,
-      systemTheme,
-    ],
+    queryKey: ['email-content', latestMessage?.id, shouldLoadImages, systemTheme],
     queryFn: async () => {
       if (!latestMessage?.decodedBody || !settings?.settings) return null;
 

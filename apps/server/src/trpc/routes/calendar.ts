@@ -116,6 +116,7 @@ export async function calendarFetchAllPages<T>(
   path: string,
   params: Record<string, string>,
   maxItems?: number,
+  onIncomplete?: () => void,
 ): Promise<T[]> {
   const maxPages = 20;
   return collectAllPages(
@@ -128,10 +129,14 @@ export async function calendarFetchAllPages<T>(
     {
       maxPages,
       maxItems,
-      onRepeatedToken: () =>
-        console.error(`[calendar] Repeated page token for ${path}; returning collected results`),
-      onPageCap: () =>
-        console.warn(`[calendar] Pagination capped at ${maxPages} pages for ${path}`),
+      onRepeatedToken: () => {
+        onIncomplete?.();
+        console.error(`[calendar] Repeated page token for ${path}; returning collected results`);
+      },
+      onPageCap: () => {
+        onIncomplete?.();
+        console.warn(`[calendar] Pagination capped at ${maxPages} pages for ${path}`);
+      },
     },
   );
 }
@@ -147,6 +152,7 @@ export async function calendarFetchJSON<T>(
     method: 'POST' | 'PATCH' | 'DELETE' | 'PUT';
     body?: unknown;
     params?: Record<string, string>;
+    etag?: string;
   },
 ): Promise<T | null> {
   const { token } = await auth.getAccessToken();
@@ -163,6 +169,7 @@ export async function calendarFetchJSON<T>(
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
+      ...(options.etag ? { 'If-Match': options.etag } : {}),
     },
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
@@ -171,6 +178,11 @@ export async function calendarFetchJSON<T>(
     if (res.status === 401)
       throw new TRPCError({ code: 'UNAUTHORIZED', message: 'Google Calendar access denied' });
     if (res.status === 403) throw new CalendarScopeMissingError();
+    if (res.status === 412)
+      throw new TRPCError({
+        code: 'CONFLICT',
+        message: 'This event changed elsewhere. Try again to use its latest version.',
+      });
     if (res.status === 404)
       throw new TRPCError({ code: 'NOT_FOUND', message: 'Calendar event not found' });
     const errorBody = await res.text().catch(() => '');
@@ -187,8 +199,25 @@ export async function calendarFetchJSON<T>(
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
+interface GCalAttendee {
+  email: string;
+  displayName?: string;
+  responseStatus?: string;
+  self?: boolean;
+  organizer?: boolean;
+  optional?: boolean;
+  resource?: boolean;
+  comment?: string;
+  additionalGuests?: number;
+}
+
 interface GCalEvent {
   id: string;
+  etag?: string;
+  recurringEventId?: string;
+  recurrence?: string[];
+  attendeesOmitted?: boolean;
+  guestsCanModify?: boolean;
   summary?: string;
   description?: string;
   location?: string;
@@ -198,8 +227,67 @@ interface GCalEvent {
   htmlLink?: string;
   colorId?: string;
   organizer?: { email: string; displayName?: string; self?: boolean };
-  attendees?: { email: string; displayName?: string; responseStatus?: string }[];
+  attendees?: GCalAttendee[];
 }
+
+function calendarEventDetails(event: GCalEvent) {
+  return {
+    attendees: (event.attendees ?? []).map((attendee) => ({
+      email: attendee.email,
+      displayName: attendee.displayName ?? null,
+      responseStatus: attendee.responseStatus ?? 'needsAction',
+      self: attendee.self ?? false,
+      organizer: attendee.organizer ?? false,
+    })),
+    attendeesOmitted: event.attendeesOmitted ?? false,
+    guestsCanModify: event.guestsCanModify ?? false,
+    recurringEventId: event.recurringEventId ?? null,
+    isRecurringMaster: !!event.recurrence?.length && !event.recurringEventId,
+  };
+}
+
+function assertOccurrenceTarget(event: GCalEvent, eventId: string, occurrenceOnly?: boolean) {
+  if (
+    event.id !== eventId ||
+    (occurrenceOnly && event.recurrence?.length && !event.recurringEventId)
+  ) {
+    throw new TRPCError({
+      code: 'BAD_REQUEST',
+      message: 'Choose a single occurrence of this event.',
+    });
+  }
+}
+
+function assertEventEditable(event: GCalEvent) {
+  if (!event.organizer?.self && !event.guestsCanModify) {
+    throw new TRPCError({
+      code: 'FORBIDDEN',
+      message: 'Only the organizer can change this event. You can still reply to the invitation.',
+    });
+  }
+}
+
+/** Keep RSVP and optional/resource details when the organizer changes guests. */
+function writableAttendee(attendee: GCalAttendee) {
+  return {
+    email: attendee.email,
+    displayName: attendee.displayName,
+    responseStatus: attendee.responseStatus,
+    optional: attendee.optional,
+    resource: attendee.resource,
+    comment: attendee.comment,
+    additionalGuests: attendee.additionalGuests,
+  };
+}
+
+const attendeeInputSchema = z.object({
+  email: z.string().trim().email(),
+  displayName: z.string().optional(),
+});
+const attendeeChangesSchema = z.object({
+  add: z.array(z.string().trim().email()).max(200),
+  remove: z.array(z.string().trim().email()).max(200),
+});
 
 interface GCalCalendar {
   id: string;
@@ -309,6 +397,7 @@ export const calendarRouter = router({
               htmlLink: e.htmlLink ?? null,
               organizer: e.organizer?.displayName ?? e.organizer?.email ?? null,
               isOrganizer: e.organizer?.self ?? false,
+              ...calendarEventDetails(e),
             },
           ];
         });
@@ -528,21 +617,25 @@ export const calendarRouter = router({
         connectionId: string;
         connectionEmail: string;
         connectionColor: string | null;
-        events: Array<{
-          id: string;
-          title: string;
-          description: string | null;
-          location: string | null;
-          startTime: string;
-          endTime: string;
-          allDay: boolean;
-          color: string;
-          htmlLink: string | null;
-          organizer: string | null;
-          isOrganizer: boolean;
-          calendarId: string;
-        }>;
+        events: Array<
+          {
+            id: string;
+            title: string;
+            description: string | null;
+            location: string | null;
+            startTime: string;
+            endTime: string;
+            allDay: boolean;
+            color: string;
+            htmlLink: string | null;
+            organizer: string | null;
+            isOrganizer: boolean;
+            calendarId: string;
+          } & ReturnType<typeof calendarEventDetails>
+        >;
         scopeMissing: boolean;
+        errors: string[];
+        incomplete: string[];
       };
 
       const results = await Promise.allSettled(
@@ -555,12 +648,16 @@ export const calendarRouter = router({
               connectionColor: conn.color,
               events: [],
               scopeMissing: false,
+              errors: [],
+              incomplete: [],
             };
           }
 
           const auth = buildAuthClient(conn.refreshToken!);
           let scopeMissing = false;
           const allEvents: PerConnResult['events'] = [];
+          const errors: string[] = [];
+          const incomplete: string[] = [];
 
           // Fetch each calendar sequentially per connection to keep the overall
           // request budget reasonable. Cross-connection parallelism is preserved
@@ -579,7 +676,8 @@ export const calendarRouter = router({
                   singleEvents: 'true',
                   orderBy: 'startTime',
                 },
-                input.maxResults,
+                undefined,
+                () => incomplete.push(`${conn.email}: ${calendarId}`),
               );
 
               for (const e of eventItems) {
@@ -600,10 +698,14 @@ export const calendarRouter = router({
                   htmlLink: e.htmlLink ?? null,
                   organizer: e.organizer?.displayName ?? e.organizer?.email ?? null,
                   isOrganizer: e.organizer?.self ?? false,
+                  ...calendarEventDetails(e),
                   calendarId,
                 });
               }
             } catch (err) {
+              errors.push(
+                `${calendarId}: ${err instanceof Error ? err.message : 'Could not load events'}`,
+              );
               if (err instanceof CalendarScopeMissingError) {
                 scopeMissing = true;
                 break; // No point trying other calendars on this connection
@@ -623,36 +725,45 @@ export const calendarRouter = router({
             connectionColor: conn.color,
             events: allEvents,
             scopeMissing,
+            errors,
+            incomplete,
           };
         }),
       );
 
       // Merge results
-      const allEvents: Array<{
-        id: string;
-        title: string;
-        description: string | null;
-        location: string | null;
-        startTime: string;
-        endTime: string;
-        allDay: boolean;
-        color: string;
-        htmlLink: string | null;
-        organizer: string | null;
-        isOrganizer: boolean;
-        connectionId: string;
-        connectionEmail: string;
-        connectionColor: string | null;
-        calendarId: string;
-      }> = [];
+      const allEvents: Array<
+        {
+          id: string;
+          title: string;
+          description: string | null;
+          location: string | null;
+          startTime: string;
+          endTime: string;
+          allDay: boolean;
+          color: string;
+          htmlLink: string | null;
+          organizer: string | null;
+          isOrganizer: boolean;
+          connectionId: string;
+          connectionEmail: string;
+          connectionColor: string | null;
+          calendarId: string;
+        } & ReturnType<typeof calendarEventDetails>
+      > = [];
       const errors: Array<{ connectionId: string; connectionEmail: string; error: string }> = [];
       let anyScopeMissing = false;
+      const incomplete: string[] = [];
 
       for (const result of results) {
         if (result.status === 'fulfilled') {
           const { connectionId, connectionEmail, connectionColor, events, scopeMissing } =
             result.value;
           if (scopeMissing) anyScopeMissing = true;
+          incomplete.push(...result.value.incomplete);
+          errors.push(
+            ...result.value.errors.map((error) => ({ connectionId, connectionEmail, error })),
+          );
           for (const event of events) {
             allEvents.push({ ...event, connectionId, connectionEmail, connectionColor });
           }
@@ -672,7 +783,7 @@ export const calendarRouter = router({
       // Sort by start time
       allEvents.sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
 
-      return { events: allEvents, errors, scopeMissing: anyScopeMissing };
+      return { events: allEvents, errors, incomplete, scopeMissing: anyScopeMissing };
     }),
 
   // ─── Write procedures ──────────────────────────────────────────────────────
@@ -701,14 +812,7 @@ export const calendarRouter = router({
           date: z.string().optional(),
           timeZone: z.string().optional(),
         }),
-        attendees: z
-          .array(
-            z.object({
-              email: z.string(),
-              displayName: z.string().optional(),
-            }),
-          )
-          .optional(),
+        attendees: z.array(attendeeInputSchema).optional(),
         colorId: z.string().optional(),
         reminders: z
           .object({
@@ -765,6 +869,8 @@ export const calendarRouter = router({
         connectionId: z.string().optional(),
         calendarId: z.string().default('primary'),
         eventId: z.string(),
+        occurrenceOnly: z.boolean().optional(),
+        attendeeChanges: attendeeChangesSchema.optional(),
         patch: z.object({
           summary: z.string().optional(),
           description: z.string().optional(),
@@ -783,14 +889,7 @@ export const calendarRouter = router({
               timeZone: z.string().optional(),
             })
             .optional(),
-          attendees: z
-            .array(
-              z.object({
-                email: z.string(),
-                displayName: z.string().optional(),
-              }),
-            )
-            .optional(),
+          attendees: z.array(attendeeInputSchema).optional(),
           colorId: z.string().optional(),
         }),
         sendUpdates: z.enum(['all', 'externalOnly', 'none']).optional(),
@@ -808,15 +907,65 @@ export const calendarRouter = router({
       const auth = buildAuthClient(targetConnection.refreshToken);
 
       try {
-        const updated = await calendarFetchJSON<GCalEvent>(
-          auth,
-          `/calendars/${encodeURIComponent(input.calendarId)}/events/${encodeURIComponent(input.eventId)}`,
-          {
-            method: 'PATCH',
-            body: input.patch,
-            params: input.sendUpdates ? { sendUpdates: input.sendUpdates } : {},
-          },
-        );
+        const path = `/calendars/${encodeURIComponent(input.calendarId)}/events/${encodeURIComponent(input.eventId)}`;
+        const current = await calendarFetch<GCalEvent>(auth, path);
+        assertOccurrenceTarget(current, input.eventId, input.occurrenceOnly);
+        assertEventEditable(current);
+        const { attendees: requestedAttendees, ...restPatch } = input.patch;
+        const patch: typeof restPatch & { attendees?: ReturnType<typeof writableAttendee>[] } = {
+          ...restPatch,
+        };
+        if (input.attendeeChanges || requestedAttendees) {
+          if (!current.organizer?.self || current.attendeesOmitted) {
+            throw new TRPCError({
+              code: 'FORBIDDEN',
+              message: 'The full guest list is required and only the organizer can change it.',
+            });
+          }
+          const existing = current.attendees ?? [];
+          let desired: GCalAttendee[];
+          if (input.attendeeChanges) {
+            const remove = new Set(
+              input.attendeeChanges.remove.map((email) => email.toLowerCase()),
+            );
+            desired = existing.filter(
+              (attendee) => attendee.organizer || !remove.has(attendee.email.toLowerCase()),
+            );
+            const known = new Set(desired.map((attendee) => attendee.email.toLowerCase()));
+            for (const email of input.attendeeChanges.add) {
+              if (!known.has(email.toLowerCase())) {
+                desired.push({ email, responseStatus: 'needsAction' });
+                known.add(email.toLowerCase());
+              }
+            }
+          } else {
+            desired = (requestedAttendees ?? []).map((attendee) => {
+              const previous = existing.find(
+                (item) => item.email.toLowerCase() === attendee.email.toLowerCase(),
+              );
+              return {
+                ...previous,
+                ...attendee,
+                displayName: attendee.displayName ?? previous?.displayName,
+              };
+            });
+            for (const organizer of existing.filter((attendee) => attendee.organizer)) {
+              if (
+                !desired.some(
+                  (attendee) => attendee.email.toLowerCase() === organizer.email.toLowerCase(),
+                )
+              )
+                desired.push(organizer);
+            }
+          }
+          patch.attendees = desired.map(writableAttendee);
+        }
+        const updated = await calendarFetchJSON<GCalEvent>(auth, path, {
+          method: 'PATCH',
+          body: patch,
+          etag: current.etag,
+          params: { sendUpdates: input.sendUpdates ?? 'all' },
+        });
         return { scopeMissing: false, event: updated };
       } catch (err) {
         if (err instanceof CalendarScopeMissingError) return { scopeMissing: true, event: null };
@@ -833,6 +982,7 @@ export const calendarRouter = router({
         connectionId: z.string().optional(),
         calendarId: z.string().default('primary'),
         eventId: z.string(),
+        occurrenceOnly: z.boolean().optional(),
         sendUpdates: z.enum(['all', 'externalOnly', 'none']).optional(),
       }),
     )
@@ -848,18 +998,67 @@ export const calendarRouter = router({
       const auth = buildAuthClient(targetConnection.refreshToken);
 
       try {
-        await calendarFetchJSON<null>(
-          auth,
-          `/calendars/${encodeURIComponent(input.calendarId)}/events/${encodeURIComponent(input.eventId)}`,
-          {
-            method: 'DELETE',
-            params: input.sendUpdates ? { sendUpdates: input.sendUpdates } : {},
-          },
-        );
+        const path = `/calendars/${encodeURIComponent(input.calendarId)}/events/${encodeURIComponent(input.eventId)}`;
+        const current = await calendarFetch<GCalEvent>(auth, path);
+        assertOccurrenceTarget(current, input.eventId, input.occurrenceOnly);
+        await calendarFetchJSON<null>(auth, path, {
+          method: 'DELETE',
+          etag: current.etag,
+          params: { sendUpdates: input.sendUpdates ?? 'all' },
+        });
         return { scopeMissing: false, success: true };
       } catch (err) {
         if (err instanceof CalendarScopeMissingError) return { scopeMissing: true, success: false };
         throw err;
+      }
+    }),
+  respondToEvent: activeConnectionProcedure
+    .input(
+      z.object({
+        connectionId: z.string().optional(),
+        calendarId: z.string().default('primary'),
+        eventId: z.string(),
+        occurrenceOnly: z.boolean().optional(),
+        responseStatus: z.enum(['accepted', 'tentative', 'declined']),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const target = await resolveTargetConnection(ctx, input.connectionId);
+      if (target.providerId !== 'google' || !target.refreshToken) {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'Connect the Google account invited to this event.',
+        });
+      }
+      const auth = buildAuthClient(target.refreshToken);
+      const path = `/calendars/${encodeURIComponent(input.calendarId)}/events/${encodeURIComponent(input.eventId)}`;
+      try {
+        const current = await calendarFetch<GCalEvent>(auth, path);
+        assertOccurrenceTarget(current, input.eventId, input.occurrenceOnly);
+        const self = current.attendees?.find(
+          (attendee) =>
+            attendee.self &&
+            !attendee.organizer &&
+            attendee.email.toLowerCase() === target.email.toLowerCase(),
+        );
+        if (!self)
+          throw new TRPCError({
+            code: 'FORBIDDEN',
+            message: 'This account is not the invited attendee on this calendar.',
+          });
+        const event = await calendarFetchJSON<GCalEvent>(auth, path, {
+          method: 'PATCH',
+          etag: current.etag,
+          body: {
+            attendees: [{ ...writableAttendee(self), responseStatus: input.responseStatus }],
+            attendeesOmitted: true,
+          },
+          params: { sendUpdates: 'all' },
+        });
+        return { scopeMissing: false, event };
+      } catch (error) {
+        if (error instanceof CalendarScopeMissingError) return { scopeMissing: true, event: null };
+        throw error;
       }
     }),
 });

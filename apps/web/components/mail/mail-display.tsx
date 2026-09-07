@@ -36,15 +36,15 @@ import {
 import { cn, formatDate, formatTime, shouldShowSeparateTime } from '@/lib/utils';
 import { Dialog, DialogTitle, DialogHeader, DialogContent } from '../ui/dialog';
 import { memo, useEffect, useMemo, useState, useRef, useCallback } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
+import { useTRPC, useTRPCClient } from '@/providers/query-provider';
 import { EmailVerificationBadge } from './email-verification-badge';
 import type { Sender, ParsedMessage, Attachment } from '@/types';
 import { useActiveConnection } from '@/hooks/use-connections';
-import { useMutation, useQuery } from '@tanstack/react-query';
 import { useAttachments } from '@/hooks/use-attachments';
 import { useAISidebar } from '@/hooks/use-ai-sidebar';
-import { useTRPC } from '@/providers/query-provider';
 import { useThreadLabels } from '@/hooks/use-labels';
 import { Markdown } from '@react-email/components';
 import { useSettings } from '@/hooks/use-settings';
@@ -348,8 +348,24 @@ const MailAssistantCard = ({
   onResearch: (query: string) => void;
 }) => {
   const [threadId] = useQueryState('threadId');
-  const [, setMode] = useQueryState('mode');
+  const [mode, setMode] = useQueryState('mode');
   const [, setDraftId] = useQueryState('draftId');
+  const [activeReplyId, setActiveReplyId] = useQueryState('activeReplyId');
+  const { data: replyThread, latestDraft, refetch: refetchReplyThread } = useThread(threadId);
+  const client = useTRPCClient();
+  const queryClient = useQueryClient();
+  const [isOpeningDraft, setIsOpeningDraft] = useState(false);
+  const openingDraftRef = useRef(false);
+  const draftRequestRef = useRef({ threadId, mode, activeReplyId, mounted: true });
+  draftRequestRef.current.threadId = threadId;
+  draftRequestRef.current.mode = mode;
+  draftRequestRef.current.activeReplyId = activeReplyId;
+  useEffect(() => {
+    draftRequestRef.current.mounted = true;
+    return () => {
+      draftRequestRef.current.mounted = false;
+    };
+  }, []);
   const [isCopied, setIsCopied] = useState(false);
   const copyResetTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const trpc = useTRPC();
@@ -479,21 +495,76 @@ const MailAssistantCard = ({
   };
 
   const handleGenerateDraft = async () => {
-    if (!threadId) return;
-
+    if (!threadId || openingDraftRef.current) return;
+    if (mode && activeReplyId) {
+      toast.message('Your reply is already open below.');
+      return;
+    }
+    const requestedThreadId = threadId;
+    const isCurrentRequest = () =>
+      draftRequestRef.current.mounted &&
+      draftRequestRef.current.threadId === requestedThreadId &&
+      !(draftRequestRef.current.mode && draftRequestRef.current.activeReplyId);
+    openingDraftRef.current = true;
+    setIsOpeningDraft(true);
     try {
-      const result = await generateDraft({ threadId, openInComposer: true });
-      if (!result.created || !result.draftId) {
-        toast.message(result.reason || 'Draft already exists for this thread');
+      let replyMessageId = replyThread?.latest?.id ?? latestMessage.id;
+      const openDraft = async (draftId: string) => {
+        await queryClient.fetchQuery(trpc.drafts.get.queryOptions({ id: draftId }));
+        if (!isCurrentRequest()) return;
+        await Promise.all([
+          setDraftId(draftId),
+          setMode('reply'),
+          setActiveReplyId(replyMessageId),
+        ]);
+      };
+      const findExistingDraft = async () => {
+        const refreshed = await refetchReplyThread();
+        if (!isCurrentRequest()) return null;
+        const draftMessage =
+          refreshed.data?.messages.findLast((message) => message.isDraft) ?? latestDraft;
+        replyMessageId = refreshed.data?.latest?.id ?? replyMessageId;
+        if (!draftMessage?.id) return null;
+        let pageToken: string | undefined;
+        const seenTokens = new Set<string>();
+        // Provider draft IDs differ from message IDs. Match the list's source message.
+        for (let page = 0; page < 10; page += 1) {
+          const result = await client.drafts.list.query({ maxResults: 20, pageToken });
+          if (!isCurrentRequest()) return null;
+          const match = result.threads.find(
+            (draft) => draft.historyId === draftMessage.id || draft.id === draftMessage.id,
+          );
+          if (match) return match.id;
+          const next = result.nextPageToken;
+          if (!next || seenTokens.has(next)) break;
+          seenTokens.add(next);
+          pageToken = next;
+        }
+        return null;
+      };
+      if (assistant.existingDraft || latestDraft) {
+        const existingId = await findExistingDraft();
+        if (!isCurrentRequest()) return;
+        if (!existingId)
+          throw new Error('Could not find this draft in the account. Open Drafts to locate it.');
+        await openDraft(existingId);
         return;
       }
-      setDraftId(result.draftId);
-      setMode('reply');
+      const result = await generateDraft({ threadId: requestedThreadId, openInComposer: true });
+      if (!isCurrentRequest()) return;
+      const draftId = result.draftId ?? (!result.created ? await findExistingDraft() : null);
+      if (!isCurrentRequest()) return;
+      if (!draftId) throw new Error(result.reason || 'Could not find a draft to open.');
+      await openDraft(draftId);
       toast.success('Assistant draft opened');
       await assistantQuery.refetch();
     } catch (error) {
-      console.error('Failed to generate assistant draft', error);
-      toast.error('Failed to draft reply');
+      if (!isCurrentRequest()) return;
+      console.error('Failed to open assistant draft', error);
+      toast.error(error instanceof Error ? error.message : 'Failed to open draft');
+    } finally {
+      openingDraftRef.current = false;
+      if (draftRequestRef.current.mounted) setIsOpeningDraft(false);
     }
   };
 
@@ -619,10 +690,11 @@ const MailAssistantCard = ({
           onClick={handleGenerateDraft}
           disabled={
             (!assistant.replyNeeded && !draftPreparedAction && !assistant.existingDraft) ||
-            isGeneratingDraft
+            isGeneratingDraft ||
+            isOpeningDraft
           }
         >
-          {isGeneratingDraft ? (
+          {isGeneratingDraft || isOpeningDraft ? (
             <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
           ) : (
             <Reply className="mr-1 h-3.5 w-3.5 fill-current" />
@@ -836,7 +908,7 @@ const MailAssistantCard = ({
             variant="secondary"
             className="border-border/60 bg-background/80 text-foreground hover:bg-muted/25 h-7 rounded-full border px-2.5 text-[10px] font-medium dark:bg-[#141414]"
             onClick={handleGenerateDraft}
-            disabled={isGeneratingDraft}
+            disabled={isGeneratingDraft || isOpeningDraft}
           >
             {assistant.existingDraft ? 'Review draft' : 'Draft reply'}
           </Button>
@@ -876,7 +948,7 @@ const ActionButton = ({ onClick, icon, text, shortcut }: ActionButtonProps) => {
     <button
       type="button"
       onClick={onClick}
-      className="inline-flex h-7 cursor-pointer items-center justify-center gap-1 overflow-hidden rounded-md border bg-white px-1.5 transition-colors hover:bg-gray-100 dark:border-none dark:bg-[#313131] dark:hover:bg-[#3d3d3d]"
+      className="inline-flex h-9 shrink-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-md border bg-white px-2 transition-colors hover:bg-gray-100 sm:h-7 dark:border-none dark:bg-[#313131] dark:hover:bg-[#3d3d3d] [&>svg]:shrink-0"
     >
       {icon}
       <div className="flex items-center justify-center gap-2.5 pl-0.5 pr-1">
@@ -2235,7 +2307,7 @@ const MailDisplay = ({ emailData, index, totalEmails, demo, threadAttachments }:
                     ))}
                   </div>
                 ) : null}
-                <div className="my-2.5 flex gap-2 px-4">
+                <div className="my-2.5 flex flex-wrap gap-2 px-4">
                   <ActionButton
                     onClick={(e) => {
                       e.stopPropagation();

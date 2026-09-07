@@ -1,22 +1,22 @@
-import { useUndoSend } from '@/hooks/use-undo-send';
 import { constructReplyBody, constructForwardBody } from '@/lib/utils';
 import { useActiveConnection } from '@/hooks/use-connections';
 import { useEmailAliases } from '@/hooks/use-email-aliases';
 import { EmailComposer } from '../create/email-composer';
 import { useHotkeysContext } from 'react-hotkeys-hook';
 import { useTRPC } from '@/providers/query-provider';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
+import { useUndoSend } from '@/hooks/use-undo-send';
 import { useSettings } from '@/hooks/use-settings';
+import { Button } from '@/components/ui/button';
 import { useThread } from '@/hooks/use-threads';
 import { useSession } from '@/lib/auth-client';
 import { serializeFiles } from '@/lib/schemas';
 import { useDraft } from '@/hooks/use-drafts';
-import { m } from '@/paraglide/messages';
+import emailAddresses from 'email-addresses';
 import type { Sender } from '@/types';
 import { useQueryState } from 'nuqs';
-import { useEffect, useMemo } from 'react';
 import posthog from 'posthog-js';
-import { toast } from 'sonner';
 
 interface ReplyComposeProps {
   messageId?: string;
@@ -25,7 +25,8 @@ interface ReplyComposeProps {
 export default function ReplyCompose({ messageId }: ReplyComposeProps) {
   const [mode, setMode] = useQueryState('mode');
   const { enableScope, disableScope } = useHotkeysContext();
-  const { data: aliases } = useEmailAliases();
+  const aliasesQuery = useEmailAliases();
+  const { data: aliases } = aliasesQuery;
 
   const [draftId, setDraftId] = useQueryState('draftId');
   const [threadId] = useQueryState('threadId');
@@ -35,6 +36,12 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
   const trpc = useTRPC();
   const { mutateAsync: sendEmail } = useMutation(trpc.mail.send.mutationOptions());
   const { data: activeConnection } = useActiveConnection();
+  const [aliasesReadyFor, setAliasesReadyFor] = useState<string | null>(null);
+  useEffect(() => {
+    if (activeConnection?.id && aliasesQuery.isFetched && !aliasesQuery.isError) {
+      setAliasesReadyFor(activeConnection.id);
+    }
+  }, [activeConnection?.id, aliasesQuery.isFetched, aliasesQuery.isError]);
   const { data: settings, isLoading: settingsLoading } = useSettings();
   const { data: session } = useSession();
   const { handleUndoSend } = useUndoSend();
@@ -42,6 +49,14 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
   // Find the specific message to reply to
   const replyToMessage =
     (messageId && emailData?.messages.find((msg) => msg.id === messageId)) || emailData?.latest;
+
+  const originalSubject = replyToMessage?.subject?.trim() || '(no subject)';
+  const subjectPrefix = mode === 'forward' ? 'Fwd' : 'Re';
+  const alreadyPrefixed =
+    mode === 'forward' ? /^(?:fw|fwd):/i.test(originalSubject) : /^re:/i.test(originalSubject);
+  const replySubject =
+    draft?.subject?.trim() ||
+    (alreadyPrefixed ? originalSubject : `${subjectPrefix}: ${originalSubject}`);
 
   // Derive To/Cc recipients for the active mode and feed them to EmailComposer
   // as `initialTo` / `initialCc`. Previously these were computed in a useEffect
@@ -52,42 +67,54 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
       return { computedTo: [] as string[], computedCc: [] as string[] };
     }
 
-    const userEmail = activeConnection.email.toLowerCase();
-    const senderEmail = replyToMessage.sender.email.toLowerCase();
+    const ownAddresses = new Set([
+      activeConnection.email.toLowerCase(),
+      ...(aliases ?? []).map((alias) => alias.email.toLowerCase()),
+    ]);
+    const senderIsSelf = ownAddresses.has(replyToMessage.sender.email.toLowerCase());
+    const parsedReplyTo = replyToMessage.replyTo
+      ? emailAddresses.parseReplyTo(replyToMessage.replyTo)
+      : null;
+    const replyAddresses = (parsedReplyTo ?? [])
+      .flatMap((address) =>
+        address.type === 'group'
+          ? address.addresses.map((member) => member.address)
+          : [address.address],
+      )
+      .filter((email) => email.trim().length > 0);
+    const replyTargets = replyAddresses.length ? replyAddresses : [replyToMessage.sender.email];
+    const to: string[] = [];
+    const cc: string[] = [];
+    const included = new Set(ownAddresses);
+    const addRecipient = (target: string[], email: string) => {
+      const trimmed = email.trim();
+      const key = trimmed.toLowerCase();
+      if (!trimmed || included.has(key)) return;
+      included.add(key);
+      target.push(trimmed);
+    };
 
     if (mode === 'reply') {
-      const to: string[] = [];
-      if (senderEmail !== userEmail) {
-        to.push(replyToMessage.sender.email);
-      } else if (replyToMessage.to && replyToMessage.to.length > 0 && replyToMessage.to[0]?.email) {
-        // Replying to our own sent mail — fall back to first original recipient.
-        to.push(replyToMessage.to[0].email);
+      if (senderIsSelf) {
+        const recipient = replyToMessage.to?.find(
+          (person) => !ownAddresses.has(person.email.toLowerCase()),
+        );
+        if (recipient) addRecipient(to, recipient.email);
+      } else {
+        replyTargets.forEach((email) => addRecipient(to, email));
       }
-      return { computedTo: to, computedCc: [] as string[] };
-    }
-
-    if (mode === 'replyAll') {
-      const to: string[] = [];
-      const cc: string[] = [];
-      if (senderEmail !== userEmail) to.push(replyToMessage.sender.email);
-      replyToMessage.to?.forEach((recipient) => {
-        const recipientEmail = recipient.email.toLowerCase();
-        if (recipientEmail !== userEmail && recipientEmail !== senderEmail) {
-          to.push(recipient.email);
-        }
-      });
-      replyToMessage.cc?.forEach((recipient) => {
-        const recipientEmail = recipient.email.toLowerCase();
-        if (recipientEmail !== userEmail && !to.includes(recipient.email)) {
-          cc.push(recipient.email);
-        }
-      });
       return { computedTo: to, computedCc: cc };
     }
 
-    // mode === 'forward' — start empty; user fills recipients themselves.
+    if (mode === 'replyAll') {
+      if (!senderIsSelf) replyTargets.forEach((email) => addRecipient(to, email));
+      replyToMessage.to?.forEach((recipient) => addRecipient(to, recipient.email));
+      replyToMessage.cc?.forEach((recipient) => addRecipient(cc, recipient.email));
+      return { computedTo: to, computedCc: cc };
+    }
+
     return { computedTo: [] as string[], computedCc: [] as string[] };
-  }, [mode, replyToMessage, activeConnection?.email]);
+  }, [mode, replyToMessage, activeConnection?.email, aliases]);
 
   const handleSendEmail = async (data: {
     to: string[];
@@ -98,8 +125,13 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
     attachments: File[];
     scheduleAt?: string;
     fromEmail?: string;
+    draftId?: string;
+    signatureHtml?: string;
+    clientSendId: string;
   }) => {
-    if (!replyToMessage || !activeConnection?.email) return;
+    if (!replyToMessage || !activeConnection?.email) {
+      throw new Error('Wait for the message and sending account to load.');
+    }
 
     try {
       const userEmail = activeConnection.email.toLowerCase();
@@ -143,54 +175,49 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
 
       const ccRecipients: Sender[] | undefined = data.cc
         ? data.cc.map((email) => ({
-          email,
-          name: email.split('@')[0] || 'User',
-        }))
+            email,
+            name: email.split('@')[0] || 'User',
+          }))
         : undefined;
 
       const bccRecipients: Sender[] | undefined = data.bcc
         ? data.bcc.map((email) => ({
-          email,
-          name: email.split('@')[0] || 'User',
-        }))
+            email,
+            name: email.split('@')[0] || 'User',
+          }))
         : undefined;
 
-      // Field renamed `zeroSignature` → `todusSignature` on the server schema
-      // (see apps/server/src/lib/schemas.ts:204). The old key returns undefined,
-      // which is falsy, so the signature footer used to silently never render.
-      const todusSignature = settings?.settings.todusSignature
-        ? '<p style="color: #666; font-size: 12px;">Sent via <a href="https://todus.app/" style="color: #0066cc; text-decoration: none;">Todus</a></p>'
-        : '';
-
+      const signature = data.signatureHtml ?? '';
 
       const emailBody =
         mode === 'forward'
           ? constructForwardBody(
-            data.message + todusSignature,
+              data.message + signature,
 
-            new Date(replyToMessage.receivedOn || '').toLocaleString(),
-            { ...replyToMessage.sender, subject: replyToMessage.subject },
-            toRecipients,
-            //   replyToMessage.decodedBody,
-          )
+              new Date(replyToMessage.receivedOn || '').toLocaleString(),
+              { ...replyToMessage.sender, subject: replyToMessage.subject },
+              toRecipients,
+              //   replyToMessage.decodedBody,
+            )
           : constructReplyBody(
-            data.message + todusSignature,
+              data.message + signature,
 
-            new Date(replyToMessage.receivedOn || '').toLocaleString(),
-            replyToMessage.sender,
-            toRecipients,
-            //   replyToMessage.decodedBody,
-          );
+              new Date(replyToMessage.receivedOn || '').toLocaleString(),
+              replyToMessage.sender,
+              toRecipients,
+              //   replyToMessage.decodedBody,
+            );
 
       const result = await sendEmail({
+        clientSendId: data.clientSendId,
         to: toRecipients,
         cc: ccRecipients,
         bcc: bccRecipients,
-        subject: data.subject,
+        subject: data.subject.trim() || replySubject,
         message: emailBody,
         attachments: await serializeFiles(data.attachments),
         fromEmail: fromEmail,
-        draftId: draftId ?? undefined,
+        draftId: data.draftId ?? draftId ?? undefined,
         headers: {
           'In-Reply-To': replyToMessage?.messageId ?? '',
           References: [
@@ -207,6 +234,10 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
         scheduleAt: data.scheduleAt,
       });
 
+      if (!result.success) {
+        throw new Error('error' in result ? result.error : 'Failed to send email');
+      }
+
       posthog.capture('Reply Email Sent');
 
       // Reset states
@@ -217,14 +248,15 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
         to: data.to,
         cc: data.cc,
         bcc: data.bcc,
-        subject: data.subject,
+        subject: data.subject.trim() || replySubject,
         message: data.message,
         attachments: data.attachments,
+        fromEmail,
         scheduleAt: data.scheduleAt,
       });
     } catch (error) {
       console.error('Error sending email:', error);
-      toast.error(m['pages.createEmail.failedToSendEmail']());
+      throw error;
     }
   };
 
@@ -273,12 +305,44 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
   };
 
   if (!mode || !emailData) return null;
+  if (!activeConnection?.id || aliasesReadyFor !== activeConnection.id) {
+    return (
+      <div className="text-muted-foreground flex items-center gap-2 rounded-2xl border p-4 text-sm">
+        <p role={aliasesQuery.isError ? 'alert' : 'status'}>
+          {aliasesQuery.isError
+            ? 'Could not load your reply addresses.'
+            : 'Loading reply addresses…'}
+        </p>
+        {aliasesQuery.isError && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={aliasesQuery.isFetching}
+            onClick={() => void aliasesQuery.refetch()}
+          >
+            Retry
+          </Button>
+        )}
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            setMode(null);
+            setDraftId(null);
+            setActiveReplyId(null);
+          }}
+        >
+          Cancel
+        </Button>
+      </div>
+    );
+  }
 
   return (
-    <div className="w-full rounded-2xl overflow-visible border">
+    <div className="w-full overflow-visible rounded-2xl border">
       <EmailComposer
         editorClassName="min-h-[50px]"
-        className="w-full max-w-none! pb-1 overflow-visible"
+        className="max-w-none! w-full overflow-visible pb-1"
         onSendEmail={handleSendEmail}
         onClose={async () => {
           setMode(null);
@@ -288,14 +352,10 @@ export default function ReplyCompose({ messageId }: ReplyComposeProps) {
         initialMessage={draft?.content ?? latestDraft?.decodedBody}
         // Draft values (resumed reply) take precedence; otherwise use the
         // recipients derived from the original message for reply / reply-all.
-        initialTo={
-          draft?.to ? ensureEmailArray(draft.to) : computedTo
-        }
-        initialCc={
-          draft?.cc ? ensureEmailArray(draft.cc) : computedCc
-        }
+        initialTo={draft?.to ? ensureEmailArray(draft.to) : computedTo}
+        initialCc={draft?.cc ? ensureEmailArray(draft.cc) : computedCc}
         initialBcc={ensureEmailArray(draft?.bcc)}
-        initialSubject={draft?.subject}
+        initialSubject={replySubject}
         autofocus={true}
         settingsLoading={settingsLoading}
         replyingTo={replyToMessage?.sender.email}

@@ -1,28 +1,28 @@
-import { useSettings } from '@/hooks/use-settings';
-import { useConnections } from '@/hooks/use-connections';
-import { useTRPC } from '@/providers/query-provider';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Textarea } from '@/components/ui/textarea';
 import { Section, RowList, ToggleRow } from '@/components/settings/primitives';
-import { m } from '@/paraglide/messages';
-import { toast } from 'sonner';
-import { Mail } from 'lucide-react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useConnections } from '@/hooks/use-connections';
 import { useCallback, useEffect, useState } from 'react';
+import { useTRPC } from '@/providers/query-provider';
+import { Textarea } from '@/components/ui/textarea';
+import { useSettings } from '@/hooks/use-settings';
+import { m } from '@/paraglide/messages';
+import { Mail } from 'lucide-react';
+import { toast } from 'sonner';
 
 const SIGNATURE_KEY_PREFIX = 'web_signature_';
 
 function loadSignature(connectionId: string): string {
   if (typeof window === 'undefined') return '';
-  return window.localStorage.getItem(`${SIGNATURE_KEY_PREFIX}${connectionId}`) ?? '';
+  try {
+    return window.localStorage.getItem(`${SIGNATURE_KEY_PREFIX}${connectionId}`) ?? '';
+  } catch {
+    return '';
+  }
 }
 
 function saveSignature(connectionId: string, value: string) {
   if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(`${SIGNATURE_KEY_PREFIX}${connectionId}`, value);
-  } catch {
-    // ignore quota / privacy mode
-  }
+  window.localStorage.setItem(`${SIGNATURE_KEY_PREFIX}${connectionId}`, value);
 }
 
 export default function SignaturesPage() {
@@ -72,7 +72,7 @@ export default function SignaturesPage() {
 
       <Section
         title="Per-account signatures"
-        description="Appended to new messages from each account. Saved locally on this device."
+        description="Previewed and appended to messages and replies from each account. Saved locally on this device."
       >
         {connections.length === 0 ? (
           <div className="border-border/60 rounded-md border border-dashed px-4 py-6 text-center">
@@ -120,7 +120,11 @@ function SignatureEditor({
   const persist = useCallback(
     (next: string) => {
       setValue(next);
-      saveSignature(connectionId, next);
+      try {
+        saveSignature(connectionId, next);
+      } catch {
+        toast.error('Signature could not be saved on this device. Keep a copy and try again.');
+      }
     },
     [connectionId],
   );

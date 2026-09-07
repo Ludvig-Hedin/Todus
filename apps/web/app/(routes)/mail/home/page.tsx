@@ -28,22 +28,24 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { BackgroundRefreshIndicator } from '@/components/ui/background-refresh-indicator';
 import { formatDistanceToNow, isToday, format, startOfDay, endOfDay } from 'date-fns';
+import { getScopedTRPCClient, useTRPC } from '@/providers/query-provider';
+import { TaskItemCompact } from '@/components/tasks/task-item';
+import { useActiveConnection } from '@/hooks/use-connections';
 import { authClient, useSession } from '@/lib/auth-client';
-import { useTRPC } from '@/providers/query-provider';
+import { upsertTaskInTaskCaches } from '@/lib/task-cache';
+import { useSettings } from '@/hooks/use-settings';
 import type { Outputs } from '@zero/server/trpc';
 import { Button } from '@/components/ui/button';
-import { BackgroundRefreshIndicator } from '@/components/ui/background-refresh-indicator';
 import { useThread } from '@/hooks/use-threads';
+import { qualifyThreadId } from '@zero/shared';
 import { Badge } from '@/components/ui/badge';
-import { useSettings } from '@/hooks/use-settings';
-import { authProxy } from '@/lib/auth-proxy';
-import { upsertTaskInTaskCaches } from '@/lib/task-cache';
-import { TaskItemCompact } from '@/components/tasks/task-item';
-import type { Route } from './+types/page';
 import { Link, redirect } from 'react-router';
-import { cn } from '@/lib/utils';
+import { authProxy } from '@/lib/auth-proxy';
+import type { Route } from './+types/page';
 import { useMemo, useState } from 'react';
+import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
 
 type CalendarEvent = Outputs['calendar']['events']['events'][number];
@@ -124,6 +126,7 @@ function Section({ children, className }: { children: React.ReactNode; className
 
 export default function HomePage() {
   const { data: session } = useSession();
+  const { data: activeConnection } = useActiveConnection();
   const trpc = useTRPC();
   const queryClient = useQueryClient();
   const { data: settings } = useSettings();
@@ -140,7 +143,11 @@ export default function HomePage() {
   );
 
   // Tasks — fetch all, filter client-side for "today or pending"
-  const { data: tasksData, isLoading: tasksLoading, isFetching: isFetchingTasks } = useQuery(
+  const {
+    data: tasksData,
+    isLoading: tasksLoading,
+    isFetching: isFetchingTasks,
+  } = useQuery(
     trpc.tasks.list.queryOptions(
       { limit: 500 },
       {
@@ -184,7 +191,11 @@ export default function HomePage() {
   // Today's calendar events
   const todayStart = startOfDay(new Date()).toISOString();
   const todayEnd = endOfDay(new Date()).toISOString();
-  const { data: eventsData, isLoading: eventsLoading, isFetching: isFetchingEvents } = useQuery(
+  const {
+    data: eventsData,
+    isLoading: eventsLoading,
+    isFetching: isFetchingEvents,
+  } = useQuery(
     trpc.calendar.events.queryOptions(
       { timeMin: todayStart, timeMax: todayEnd },
       {
@@ -197,17 +208,36 @@ export default function HomePage() {
   const calendarScopeMissing = eventsData?.scopeMissing ?? false;
   const isEventsRefreshing = !!eventsData && !eventsLoading && isFetchingEvents;
 
-  // Recent inbox threads — first page, 3 items
-  const threadsQuery = useInfiniteQuery(
-    trpc.mail.listThreads.infiniteQueryOptions(
-      { folder: 'inbox', q: '', maxResults: 5 },
-      {
-        initialCursor: '',
-        getNextPageParam: (lastPage) => lastPage?.nextPageToken ?? null,
-        staleTime: 60 * 1000 * 2,
-      },
-    ),
-  );
+  // Pin the mailbox before loading or caching these thread IDs.
+  const recentThreadsInput = { folder: 'inbox', q: '', maxResults: 5 };
+  const recentThreadsOptions = trpc.mail.listThreads.infiniteQueryOptions(recentThreadsInput, {
+    initialCursor: '',
+    getNextPageParam: (lastPage) => lastPage?.nextPageToken ?? null,
+    staleTime: 60 * 1000 * 2,
+    enabled: Boolean(activeConnection?.id),
+  });
+  const threadsQuery = useInfiniteQuery({
+    ...recentThreadsOptions,
+    queryKey: [...recentThreadsOptions.queryKey, { connectionId: activeConnection?.id }],
+    queryFn: async ({ pageParam, signal }) => {
+      const connectionId = activeConnection?.id;
+      if (!connectionId) throw new Error('No email account is selected.');
+      const page = await getScopedTRPCClient(connectionId).mail.listThreads.query(
+        {
+          ...recentThreadsInput,
+          cursor: typeof pageParam === 'string' ? pageParam : '',
+        },
+        { signal },
+      );
+      return {
+        ...page,
+        threads: page.threads.map((thread) => ({
+          ...thread,
+          id: qualifyThreadId(connectionId, thread.id),
+        })),
+      };
+    },
+  });
   const recentThreadIds = useMemo(
     () => (threadsQuery.data?.pages[0]?.threads ?? []).slice(0, 3).map((t) => t.id),
     [threadsQuery.data],
@@ -235,7 +265,9 @@ export default function HomePage() {
               <SectionHeader
                 icon={Sparkles}
                 title="Assistant Briefing"
-                isUpdating={!!briefingQuery.data && !briefingQuery.isLoading && briefingQuery.isFetching}
+                isUpdating={
+                  !!briefingQuery.data && !briefingQuery.isLoading && briefingQuery.isFetching
+                }
               />
               {briefingQuery.isLoading ? (
                 <div className="flex flex-col gap-2">
@@ -246,12 +278,12 @@ export default function HomePage() {
                   )}
                 </div>
               ) : briefingQuery.isError ? (
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-[13px] text-destructive">
+                <div className="border-destructive/30 bg-destructive/5 text-destructive flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-[13px]">
                   <p>Couldn&apos;t load your briefing.</p>
                   <button
                     type="button"
                     onClick={() => void briefingQuery.refetch()}
-                    className="rounded-md border border-destructive/40 px-2 py-1 text-[12px] font-medium transition-colors hover:bg-destructive/10"
+                    className="border-destructive/40 hover:bg-destructive/10 rounded-md border px-2 py-1 text-[12px] font-medium transition-colors"
                   >
                     Retry
                   </button>
@@ -422,7 +454,7 @@ function EmailThreadRow({ threadId }: { threadId: string }) {
 
   return (
     <Link
-      to={`/mail/inbox?threadId=${threadId}`}
+      to={`/mail/inbox?threadId=${encodeURIComponent(threadId)}`}
       className="hover:bg-accent/40 -mx-1 flex items-start gap-3 rounded-lg px-1 py-3 transition-colors"
     >
       {/* Unread dot */}
@@ -515,9 +547,7 @@ function useBriefingRowActions() {
 
   const snoozeOpenLoop = useMutation(trpc.assistant.snoozeOpenLoop.mutationOptions());
   const dismissOpenLoop = useMutation(trpc.assistant.dismissOpenLoop.mutationOptions());
-  const dismissPreparedAction = useMutation(
-    trpc.assistant.dismissPreparedAction.mutationOptions(),
-  );
+  const dismissPreparedAction = useMutation(trpc.assistant.dismissPreparedAction.mutationOptions());
   const recordFeedback = useMutation(trpc.assistant.recordFeedback.mutationOptions());
 
   const hide = (kind: BriefingItemKind, id: string) =>
@@ -639,11 +669,24 @@ function BriefingRowMenu({
           onSelect={() => void actions.dismiss(kind, id)}
         >
           <XCircle className="mr-2 h-3.5 w-3.5" />
-          {kind === 'prepared_action' ? "Not a draft I want" : 'Not a reply'}
+          {kind === 'prepared_action' ? 'Not a draft I want' : 'Not a reply'}
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );
+}
+
+function briefingThreadHref(
+  item: AssistantBriefing['needsYou'][number] | AssistantBriefing['prepared'][number],
+) {
+  const connectionId =
+    'connectionId' in item
+      ? item.connectionId
+      : item.evidence.find((entry) => entry.kind === 'thread' && entry.id === item.threadId)
+          ?.connectionId;
+  return item.threadId && connectionId
+    ? `/mail/inbox?threadId=${encodeURIComponent(qualifyThreadId(connectionId, item.threadId))}`
+    : null;
 }
 
 function AssistantBriefingBlock({ briefing }: { briefing: AssistantBriefing }) {
@@ -653,9 +696,7 @@ function AssistantBriefingBlock({ briefing }: { briefing: AssistantBriefing }) {
       ? {
           title: 'Urgent reply',
           detail: briefing.today.urgentReply.title,
-          href: briefing.today.urgentReply.threadId
-            ? `/mail/inbox?threadId=${briefing.today.urgentReply.threadId}`
-            : null,
+          href: briefingThreadHref(briefing.today.urgentReply),
         }
       : null,
     briefing.today.topTask
@@ -716,11 +757,11 @@ function AssistantBriefingBlock({ briefing }: { briefing: AssistantBriefing }) {
         <div className="grid gap-2 sm:grid-cols-3">
           {priorityCards.map((card) => {
             const content = (
-              <div className="rounded-lg border border-border/60 bg-muted/20 px-3 py-3">
+              <div className="border-border/60 bg-muted/20 rounded-lg border px-3 py-3">
                 <p className="text-muted-foreground text-[10px] font-semibold uppercase tracking-[0.1em]">
                   {card.title}
                 </p>
-                <p className="mt-1 text-[13px] font-medium tracking-[-0.01em] text-foreground">
+                <p className="text-foreground mt-1 text-[13px] font-medium tracking-[-0.01em]">
                   {card.detail}
                 </p>
               </div>
@@ -741,7 +782,7 @@ function AssistantBriefingBlock({ briefing }: { briefing: AssistantBriefing }) {
         {groupedQueues.map((section) => (
           <div key={section.title} className="space-y-2">
             <div className="flex items-center justify-between">
-              <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
+              <p className="text-muted-foreground text-[11px] font-semibold uppercase tracking-[0.1em]">
                 {section.title}
               </p>
               <Badge variant="outline" className="h-5 rounded-full px-1.5 text-[10px]">
@@ -749,22 +790,21 @@ function AssistantBriefingBlock({ briefing }: { briefing: AssistantBriefing }) {
               </Badge>
             </div>
             {section.items.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-border/60 bg-muted/10 px-3 py-3 text-[12px] leading-5 text-muted-foreground">
+              <div className="border-border/60 bg-muted/10 text-muted-foreground rounded-lg border border-dashed px-3 py-3 text-[12px] leading-5">
                 {section.empty}
               </div>
             ) : (
               <div className="space-y-2">
                 {section.items.slice(0, 3).map((item) => {
-                  const href =
-                    'threadId' in item && item.threadId
-                      ? `/mail/inbox?threadId=${item.threadId}`
-                      : 'meetingId' in item && item.meetingId
-                        ? `/mail/meetings/${item.meetingId}`
-                        : null;
+                  const href = item.threadId
+                    ? briefingThreadHref(item)
+                    : item.meetingId
+                      ? `/mail/meetings/${item.meetingId}`
+                      : null;
                   const body = (
                     <>
                       <div className="min-w-0 flex-1">
-                        <p className="text-[13px] font-medium tracking-[-0.01em] text-foreground">
+                        <p className="text-foreground text-[13px] font-medium tracking-[-0.01em]">
                           {item.title}
                         </p>
                         <p className="text-muted-foreground mt-1 text-[12px] leading-5">
@@ -795,7 +835,7 @@ function AssistantBriefingBlock({ briefing }: { briefing: AssistantBriefing }) {
       {(briefing.upcomingMeetings.length > 0 || briefing.changedSinceLastTime.length > 0) && (
         <div className="grid gap-3 lg:grid-cols-2">
           <div className="space-y-2">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
+            <p className="text-muted-foreground text-[11px] font-semibold uppercase tracking-[0.1em]">
               Upcoming
             </p>
             <div className="space-y-2">
@@ -803,9 +843,9 @@ function AssistantBriefingBlock({ briefing }: { briefing: AssistantBriefing }) {
                 <Link
                   key={meeting.id}
                   to={`/mail/meetings/${meeting.id}`}
-                  className="block rounded-lg border border-border/60 bg-muted/15 px-3 py-3"
+                  className="border-border/60 bg-muted/15 block rounded-lg border px-3 py-3"
                 >
-                  <p className="text-[13px] font-medium tracking-[-0.01em] text-foreground">
+                  <p className="text-foreground text-[13px] font-medium tracking-[-0.01em]">
                     {meeting.title}
                   </p>
                   <p className="text-muted-foreground mt-1 text-[12px] leading-5">
@@ -817,21 +857,19 @@ function AssistantBriefingBlock({ briefing }: { briefing: AssistantBriefing }) {
           </div>
 
           <div className="space-y-2">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
+            <p className="text-muted-foreground text-[11px] font-semibold uppercase tracking-[0.1em]">
               Changed Since Last Time
             </p>
             <div className="space-y-2">
               {briefing.changedSinceLastTime.slice(0, 4).map((item) => (
                 <div
                   key={`${item.type}-${item.id}`}
-                  className="rounded-lg border border-border/60 bg-muted/15 px-3 py-3"
+                  className="border-border/60 bg-muted/15 rounded-lg border px-3 py-3"
                 >
-                  <p className="text-[13px] font-medium tracking-[-0.01em] text-foreground">
+                  <p className="text-foreground text-[13px] font-medium tracking-[-0.01em]">
                     {item.title}
                   </p>
-                  <p className="text-muted-foreground mt-1 text-[12px] leading-5">
-                    {item.summary}
-                  </p>
+                  <p className="text-muted-foreground mt-1 text-[12px] leading-5">{item.summary}</p>
                 </div>
               ))}
             </div>

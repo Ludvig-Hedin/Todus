@@ -1,9 +1,10 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { upsertTaskInTaskCaches } from '@/lib/task-cache';
 import { useTRPC } from '@/providers/query-provider';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { parseThreadIdentity } from '@zero/shared';
 import { useThread } from '@/hooks/use-threads';
-import { useCallback } from 'react';
 import { useQueryState } from 'nuqs';
+import { useCallback } from 'react';
 import { toast } from 'sonner';
 
 export function useCreateTaskFromThread() {
@@ -16,8 +17,7 @@ export function useCreateTaskFromThread() {
   const createTaskFromThread = useCallback(async () => {
     if (!threadId || !thread?.latest) return;
     const subject = thread.latest.subject?.trim();
-    const senderName =
-      thread.latest.sender?.name?.trim() || thread.latest.sender?.email || '';
+    const senderName = thread.latest.sender?.name?.trim() || thread.latest.sender?.email || '';
     const title = subject?.length
       ? subject
       : senderName
@@ -27,7 +27,7 @@ export function useCreateTaskFromThread() {
     try {
       const { task } = await createTask({
         title,
-        emailThreadId: threadId,
+        emailThreadId: parseThreadIdentity(threadId).threadId,
         status: 'todo',
         priority: 'none',
       });

@@ -1,12 +1,21 @@
-import { task, taskDeletion, taskFolder, folderItem, aiConversation } from '../../db/schema';
+import {
+  task,
+  taskDeletion,
+  taskFolder,
+  folderItem,
+  aiConversation,
+  connection,
+} from '../../db/schema';
 import { eq, and, desc, asc, like, sql, inArray, isNotNull, lte } from 'drizzle-orm';
+import { getActiveConnection, getZeroDB } from '../../lib/server-utils';
 import { resolveModelFromSettings } from '../../lib/ai-model-resolver';
-import { privateProcedure, router } from '../trpc';
-import { getZeroDB } from '../../lib/server-utils';
-import { generateObject } from 'ai';
-import { createDb } from '../../db';
-import { env } from '../../env';
 import { collectDeletionWinsIDs } from './task-sync-policy';
+import { parseThreadIdentity } from '@zero/shared';
+import { privateProcedure, router } from '../trpc';
+import { TRPCError } from '@trpc/server';
+import { createDb } from '../../db';
+import { generateObject } from 'ai';
+import { env } from '../../env';
 import { z } from 'zod';
 
 // Helper to get a direct Drizzle DB connection
@@ -364,9 +373,7 @@ export const tasksRouter = router({
           )
           .min(1)
           .max(100),
-        folders: z
-          .array(z.object({ id: z.string(), name: z.string().max(200) }))
-          .max(50),
+        folders: z.array(z.object({ id: z.string(), name: z.string().max(200) })).max(50),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -427,7 +434,8 @@ export const tasksRouter = router({
         .map((a) => {
           const folderId = a.folderId && knownFolderIds.has(a.folderId) ? a.folderId : null;
           const trimmed = a.newFolderName?.trim() ?? null;
-          const newFolderName = !folderId && trimmed && allowedNewNames.has(trimmed) ? trimmed : null;
+          const newFolderName =
+            !folderId && trimmed && allowedNewNames.has(trimmed) ? trimmed : null;
           return { taskId: a.taskId, folderId, newFolderName };
         });
 
@@ -446,6 +454,7 @@ type ContentItem = {
   id: string;
   title: string;
   subtitle?: string | null;
+  connectionId?: string;
   sortAt: string; // ISO timestamp used to merge across sources
 };
 
@@ -601,9 +610,9 @@ export const foldersRouter = router({
               type: z.literal('delete'),
               id: z.string(),
             }),
-          ])
+          ]),
         ),
-      })
+      }),
     )
     .mutation(async ({ ctx, input }) => {
       const { db, conn } = getDb();
@@ -641,10 +650,7 @@ export const foldersRouter = router({
             await db
               .delete(taskFolder)
               .where(
-                and(
-                  eq(taskFolder.id, mutation.id),
-                  eq(taskFolder.userId, ctx.sessionUser.id)
-                )
+                and(eq(taskFolder.id, mutation.id), eq(taskFolder.userId, ctx.sessionUser.id)),
               );
             syncedIds.push(mutation.id);
           }
@@ -677,6 +683,91 @@ export const foldersRouter = router({
           .where(and(eq(taskFolder.id, input.folderId), eq(taskFolder.userId, ctx.sessionUser.id)))
           .limit(1);
         if (!folder) throw new Error('Folder not found');
+
+        if (input.itemType === 'email') {
+          let identity: ReturnType<typeof parseThreadIdentity>;
+          try {
+            identity = parseThreadIdentity(input.itemId);
+            if (!identity.threadId) throw new Error('Missing email ID.');
+          } catch {
+            throw new TRPCError({ code: 'BAD_REQUEST', message: 'Invalid saved email ID.' });
+          }
+          const explicitAccount = input.metadata?.connectionId;
+          if (
+            explicitAccount !== undefined &&
+            (typeof explicitAccount !== 'string' || !explicitAccount.trim())
+          ) {
+            throw new TRPCError({ code: 'BAD_REQUEST', message: 'Invalid email account.' });
+          }
+          if (
+            identity.connectionId &&
+            explicitAccount &&
+            identity.connectionId !== explicitAccount
+          ) {
+            throw new TRPCError({
+              code: 'BAD_REQUEST',
+              message: 'Email account does not match its ID.',
+            });
+          }
+          const accountId =
+            (explicitAccount as string | undefined) ??
+            identity.connectionId ??
+            (await getActiveConnection())?.id;
+          if (!accountId)
+            throw new TRPCError({ code: 'BAD_REQUEST', message: 'Choose an email account first.' });
+          const [ownedAccount] = await db
+            .select({ id: connection.id })
+            .from(connection)
+            .where(and(eq(connection.id, accountId), eq(connection.userId, ctx.sessionUser.id)))
+            .limit(1);
+          if (!ownedAccount)
+            throw new TRPCError({
+              code: 'FORBIDDEN',
+              message: 'This email account is unavailable.',
+            });
+
+          const metadata = { ...input.metadata, connectionId: accountId };
+          const [created] = await db
+            .insert(folderItem)
+            .values({
+              id: crypto.randomUUID(),
+              folderId: input.folderId,
+              userId: ctx.sessionUser.id,
+              itemType: 'email',
+              itemId: identity.threadId,
+              metadata,
+              position: 0,
+              createdAt: new Date(),
+            })
+            .onConflictDoNothing({
+              target: [folderItem.folderId, folderItem.itemType, folderItem.itemId],
+            })
+            .returning();
+          if (created) return { item: created };
+
+          // The existing key cannot hold the same provider ID from two accounts.
+          // Keep legacy unknown accounts intact and reject conflicting saves atomically.
+          const [updated] = await db
+            .update(folderItem)
+            .set({ metadata })
+            .where(
+              and(
+                eq(folderItem.folderId, input.folderId),
+                eq(folderItem.userId, ctx.sessionUser.id),
+                eq(folderItem.itemType, 'email'),
+                eq(folderItem.itemId, identity.threadId),
+                sql`${folderItem.metadata}->>'connectionId' = ${accountId}`,
+              ),
+            )
+            .returning();
+          if (!updated)
+            throw new TRPCError({
+              code: 'CONFLICT',
+              message:
+                'An email with this ID is already saved with another or unknown account. Use another folder, or remove the old saved email first.',
+            });
+          return { item: updated };
+        }
 
         const id = crypto.randomUUID();
         const [created] = await db
@@ -826,6 +917,10 @@ export const foldersRouter = router({
             items.push({
               type: r.itemType as ContentItemType,
               id: r.itemId,
+              connectionId:
+                r.itemType === 'email' && typeof meta.connectionId === 'string'
+                  ? meta.connectionId
+                  : undefined,
               title:
                 (meta.title as string | undefined) ??
                 (meta.subject as string | undefined) ??
@@ -1051,6 +1146,8 @@ export const foldersRouter = router({
         bucket.items.push({
           type: t,
           id: r.itemId,
+          connectionId:
+            t === 'email' && typeof meta.connectionId === 'string' ? meta.connectionId : undefined,
           title:
             (meta.title as string | undefined) ?? (meta.subject as string | undefined) ?? r.itemId,
           subtitle:

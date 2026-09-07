@@ -5,16 +5,11 @@ import {
   assistantPersonMemory,
   assistantPreparedAction,
   assistantWorkstreamMemory,
+  connection,
   meeting,
   task,
+  user,
 } from '../../db/schema';
-import {
-  getActiveConnection,
-  getThread,
-  getThreadsFromDB,
-  getZeroAgent,
-  isMissingConnectionColorError,
-} from '../../lib/server-utils';
 import {
   AUTOMATED_KEYWORDS,
   MEETING_KEYWORDS,
@@ -25,15 +20,23 @@ import {
   latestMessageText,
   type ThreadKind,
 } from '../../lib/thread-classification';
+import {
+  getActiveConnection,
+  getThread,
+  getThreadsFromDB,
+  getZeroAgent,
+  isMissingConnectionColorError,
+} from '../../lib/server-utils';
 import { activeConnectionProcedure, privateProcedure, router } from '../trpc';
-import { and, desc, eq, inArray, lte } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { generateActionLines } from '../../lib/assistant-action-line';
 import { OAuth2Client } from 'google-auth-library';
+import { qualifyThreadId } from '@zero/shared';
 import { stripHtml } from 'string-strip-html';
 import { composeEmail } from './ai/compose';
 import { TRPCError } from '@trpc/server';
 import { createDb } from '../../db';
 import { env } from '../../env';
-import { generateActionLines } from '../../lib/assistant-action-line';
 import { z } from 'zod';
 
 const assistantLoopTypeSchema = z.enum([
@@ -69,6 +72,7 @@ const assistantEvidenceSchema = z.object({
   kind: z.enum(['thread', 'message', 'task', 'event', 'meeting', 'person', 'workstream']),
   id: z.string(),
   label: z.string().nullable(),
+  connectionId: z.string().min(1).optional(),
 });
 
 const assistantOpenLoopSchema = z.object({
@@ -85,6 +89,8 @@ const assistantOpenLoopSchema = z.object({
   /// generation disabled or failed — client falls back to title/summary render.
   actionLine: z.string().nullable(),
   threadId: z.string().nullable(),
+  connectionId: z.string().nullable(),
+  legacyAccountScope: z.boolean().optional(),
   meetingId: z.string().nullable(),
   personEmail: z.string().nullable(),
   workstreamKey: z.string().nullable(),
@@ -443,11 +449,12 @@ export function extractReceiptDetails(
   // Prefer the human sender name; fall back to the domain so we always have
   // something to render (e.g. "Stripe" vs "stripe.com").
   const domain = senderEmail.split('@')[1]?.split('.').slice(-2, -1)[0];
-  const vendor = senderName && senderName.length > 0
-    ? senderName
-    : domain
-      ? domain.charAt(0).toUpperCase() + domain.slice(1)
-      : 'Sender';
+  const vendor =
+    senderName && senderName.length > 0
+      ? senderName
+      : domain
+        ? domain.charAt(0).toUpperCase() + domain.slice(1)
+        : 'Sender';
 
   const body = cleanText(latest.decodedBody || latest.body || '');
   // Currency amount sub-patterns reused by both the labelled and fallback
@@ -475,9 +482,7 @@ export function extractReceiptDetails(
       null);
   const amount = amountMatch ?? null;
 
-  const receivedAt = latest.receivedOn
-    ? new Date(latest.receivedOn).toISOString()
-    : null;
+  const receivedAt = latest.receivedOn ? new Date(latest.receivedOn).toISOString() : null;
 
   // Require at least vendor + (amount OR receivedAt) — otherwise the chip
   // would just show the sender name, which is already in the header.
@@ -1000,6 +1005,31 @@ async function upsertWorkstreamMemory(
   return values;
 }
 
+// Thread evidence pins a suggestion to the mailbox that produced it.
+function threadEvidenceAccount(evidence: unknown, threadId: string | null) {
+  return (
+    asEvidenceArray(evidence).find((entry) => entry.kind === 'thread' && entry.id === threadId)
+      ?.connectionId ?? null
+  );
+}
+
+function threadAccountCondition(
+  evidence: typeof assistantOpenLoop.evidence | typeof assistantPreparedAction.evidence,
+  threadId:
+    | string
+    | typeof assistantOpenLoop.sourceThreadId
+    | typeof assistantPreparedAction.sourceThreadId,
+  connectionId: string,
+) {
+  return sql`exists (
+    select 1 from jsonb_array_elements(case when jsonb_typeof(${evidence}) = 'array'
+      then ${evidence} else '[]'::jsonb end) as item
+    where item->>'kind' = 'thread' and item->>'id' = ${threadId}
+      and jsonb_typeof(item->'connectionId') = 'string'
+      and item->>'connectionId' = ${connectionId}
+  )`;
+}
+
 function toLoopRow(loop: OpenLoopRow) {
   return {
     id: loop.id,
@@ -1013,6 +1043,7 @@ function toLoopRow(loop: OpenLoopRow) {
     suggestedActionLabel: loop.suggestedActionLabel ?? null,
     actionLine: loop.actionLine ?? null,
     threadId: loop.sourceThreadId ?? null,
+    connectionId: threadEvidenceAccount(loop.evidence, loop.sourceThreadId),
     meetingId: loop.sourceMeetingId ?? null,
     personEmail: loop.personEmail ?? null,
     workstreamKey: loop.workstreamKey ?? null,
@@ -1046,6 +1077,7 @@ async function syncOpenLoops(
   db: DbHandle,
   userId: string,
   threadId: string | null,
+  connectionId: string,
   candidates: OpenLoopCandidate[],
 ) {
   const existing = candidates.length
@@ -1109,7 +1141,11 @@ async function syncOpenLoops(
       .select()
       .from(assistantOpenLoop)
       .where(
-        and(eq(assistantOpenLoop.userId, userId), eq(assistantOpenLoop.sourceThreadId, threadId)),
+        and(
+          eq(assistantOpenLoop.userId, userId),
+          eq(assistantOpenLoop.sourceThreadId, threadId),
+          threadAccountCondition(assistantOpenLoop.evidence, threadId, connectionId),
+        ),
       );
     const currentKeys = new Set(candidates.map((candidate) => candidate.uniqueKey));
     for (const row of obsolete) {
@@ -1127,6 +1163,7 @@ async function syncPreparedActions(
   db: DbHandle,
   userId: string,
   threadId: string | null,
+  connectionId: string | null,
   candidates: PreparedActionCandidate[],
 ) {
   const existing = candidates.length
@@ -1180,7 +1217,7 @@ async function syncPreparedActions(
     }
   }
 
-  if (threadId) {
+  if (threadId && connectionId) {
     const obsolete = await db
       .select()
       .from(assistantPreparedAction)
@@ -1188,6 +1225,7 @@ async function syncPreparedActions(
         and(
           eq(assistantPreparedAction.userId, userId),
           eq(assistantPreparedAction.sourceThreadId, threadId),
+          threadAccountCondition(assistantPreparedAction.evidence, threadId, connectionId),
         ),
       );
     const currentKeys = new Set(candidates.map((candidate) => candidate.uniqueKey));
@@ -1212,6 +1250,7 @@ async function buildThreadAnalysis(
   },
 ) {
   const { userId, activeConnection, threadId, thread } = input;
+  const scopedThreadId = qualifyThreadId(activeConnection.id, threadId);
   const latest = thread.latest ?? thread.messages[thread.messages.length - 1];
   const subject = latest?.subject || '';
   const senderName = latest?.sender?.name || latest?.sender?.email || 'the sender';
@@ -1221,8 +1260,7 @@ async function buildThreadAnalysis(
   // Extract "smart action" payloads when applicable. We only run the
   // extractor matching the kind so a noisy receipt body doesn't accidentally
   // produce a bogus verification code, and vice versa.
-  const extractedCode =
-    threadKind === 'verification' ? extractVerificationCode(latestText) : null;
+  const extractedCode = threadKind === 'verification' ? extractVerificationCode(latestText) : null;
   const extractedReceipt = threadKind === 'receipt' ? extractReceiptDetails(thread) : null;
 
   // Non-conversational kinds (receipts, notifications, marketing, verification)
@@ -1283,7 +1321,11 @@ async function buildThreadAnalysis(
       .select()
       .from(assistantOpenLoop)
       .where(
-        and(eq(assistantOpenLoop.userId, userId), eq(assistantOpenLoop.sourceThreadId, threadId)),
+        and(
+          eq(assistantOpenLoop.userId, userId),
+          eq(assistantOpenLoop.sourceThreadId, threadId),
+          threadAccountCondition(assistantOpenLoop.evidence, threadId, activeConnection.id),
+        ),
       )
       .orderBy(desc(assistantOpenLoop.updatedAt));
     const preparedActions = await db
@@ -1293,6 +1335,7 @@ async function buildThreadAnalysis(
         and(
           eq(assistantPreparedAction.userId, userId),
           eq(assistantPreparedAction.sourceThreadId, threadId),
+          threadAccountCondition(assistantPreparedAction.evidence, threadId, activeConnection.id),
         ),
       )
       .orderBy(desc(assistantPreparedAction.updatedAt));
@@ -1449,14 +1492,19 @@ async function buildThreadAnalysis(
   const actionCandidates: PreparedActionCandidate[] = [];
 
   const commonEvidence = [
-    { kind: 'thread' as const, id: threadId, label: subject || 'Thread' },
+    {
+      kind: 'thread' as const,
+      id: threadId,
+      label: subject || 'Thread',
+      connectionId: activeConnection.id,
+    },
     ...(senderEmail ? [{ kind: 'person' as const, id: senderEmail, label: displayName }] : []),
     { kind: 'workstream' as const, id: workstreamKey, label: workstream.title },
   ];
 
   if (replyNeeded) {
     loopCandidates.push({
-      uniqueKey: `thread:${threadId}:needs_reply`,
+      uniqueKey: `thread:${scopedThreadId}:needs_reply`,
       type: 'needs_reply',
       queue: 'needs_you',
       status: 'open',
@@ -1474,7 +1522,7 @@ async function buildThreadAnalysis(
       evidence: commonEvidence,
     });
     actionCandidates.push({
-      uniqueKey: `thread:${threadId}:draft_reply`,
+      uniqueKey: `thread:${scopedThreadId}:draft_reply`,
       type: 'draft_reply',
       status: 'pending',
       title: `Draft reply for ${displayName}`,
@@ -1493,7 +1541,7 @@ async function buildThreadAnalysis(
 
   if (waitingOnOther) {
     loopCandidates.push({
-      uniqueKey: `thread:${threadId}:waiting_on_other`,
+      uniqueKey: `thread:${scopedThreadId}:waiting_on_other`,
       type: 'waiting_on_other',
       queue: 'waiting_on',
       status: 'open',
@@ -1517,7 +1565,7 @@ async function buildThreadAnalysis(
   // aren't directed at the user.
   if (!isNonConversational && (likelyDropped || urgent)) {
     loopCandidates.push({
-      uniqueKey: `thread:${threadId}:deadline_risk`,
+      uniqueKey: `thread:${scopedThreadId}:deadline_risk`,
       type: urgent ? 'deadline_risk' : 'decision_needed',
       queue: 'likely_dropped',
       status: 'open',
@@ -1544,7 +1592,7 @@ async function buildThreadAnalysis(
 
   if (meetingRequested) {
     loopCandidates.push({
-      uniqueKey: `thread:${threadId}:meeting_follow_up`,
+      uniqueKey: `thread:${scopedThreadId}:meeting_follow_up`,
       type: 'meeting_follow_up',
       queue: 'scheduling',
       status: 'open',
@@ -1567,7 +1615,7 @@ async function buildThreadAnalysis(
 
   if (thread.isLatestDraft) {
     loopCandidates.push({
-      uniqueKey: `thread:${threadId}:draft_ready`,
+      uniqueKey: `thread:${scopedThreadId}:draft_ready`,
       type: 'draft_ready',
       queue: 'drafts_ready',
       status: 'open',
@@ -1588,7 +1636,7 @@ async function buildThreadAnalysis(
 
   if (actionItems.length > 0 && relatedTasks.length === 0) {
     actionCandidates.push({
-      uniqueKey: `thread:${threadId}:create_task`,
+      uniqueKey: `thread:${scopedThreadId}:create_task`,
       type: 'create_task',
       status: 'pending',
       title: `Turn thread into tasks`,
@@ -1617,7 +1665,7 @@ async function buildThreadAnalysis(
 
   if (suggestedEvent) {
     actionCandidates.push({
-      uniqueKey: `thread:${threadId}:create_event`,
+      uniqueKey: `thread:${scopedThreadId}:create_event`,
       type: 'create_event',
       status: 'pending',
       title: `Create calendar event`,
@@ -1638,7 +1686,7 @@ async function buildThreadAnalysis(
 
   if (researchQueries.length > 0) {
     loopCandidates.push({
-      uniqueKey: `thread:${threadId}:research_needed`,
+      uniqueKey: `thread:${scopedThreadId}:research_needed`,
       type: 'research_needed',
       queue: 'likely_dropped',
       status: 'open',
@@ -1656,7 +1704,7 @@ async function buildThreadAnalysis(
       evidence: commonEvidence,
     });
     actionCandidates.push({
-      uniqueKey: `thread:${threadId}:research`,
+      uniqueKey: `thread:${scopedThreadId}:research`,
       type: 'research',
       status: 'pending',
       title: `Research before acting`,
@@ -1698,14 +1746,18 @@ async function buildThreadAnalysis(
   for (const c of loopCandidates) c.actionLine = actionLines[c.uniqueKey] ?? null;
   for (const c of actionCandidates) c.actionLine = actionLines[c.uniqueKey] ?? null;
 
-  await syncOpenLoops(db, userId, threadId, loopCandidates);
-  await syncPreparedActions(db, userId, threadId, actionCandidates);
+  await syncOpenLoops(db, userId, threadId, activeConnection.id, loopCandidates);
+  await syncPreparedActions(db, userId, threadId, activeConnection.id, actionCandidates);
 
   const openLoops = await db
     .select()
     .from(assistantOpenLoop)
     .where(
-      and(eq(assistantOpenLoop.userId, userId), eq(assistantOpenLoop.sourceThreadId, threadId)),
+      and(
+        eq(assistantOpenLoop.userId, userId),
+        eq(assistantOpenLoop.sourceThreadId, threadId),
+        threadAccountCondition(assistantOpenLoop.evidence, threadId, activeConnection.id),
+      ),
     )
     .orderBy(desc(assistantOpenLoop.updatedAt));
   const preparedActions = await db
@@ -1715,6 +1767,7 @@ async function buildThreadAnalysis(
       and(
         eq(assistantPreparedAction.userId, userId),
         eq(assistantPreparedAction.sourceThreadId, threadId),
+        threadAccountCondition(assistantPreparedAction.evidence, threadId, activeConnection.id),
       ),
     )
     .orderBy(desc(assistantPreparedAction.updatedAt));
@@ -1818,7 +1871,7 @@ async function syncMeetingActions(db: DbHandle, userId: string) {
       evidence: [{ kind: 'meeting' as const, id: item.id, label: item.title }],
     }));
 
-  await syncPreparedActions(db, userId, null, candidates);
+  await syncPreparedActions(db, userId, null, null, candidates);
 }
 
 async function generateDraftForThread(
@@ -2014,9 +2067,7 @@ function buildFallbackThreadContext(
     aiLeadLine: '',
     threadKind: fallbackKind,
     extractedCode:
-      fallbackKind === 'verification'
-        ? extractVerificationCode(latestMessageText(thread))
-        : null,
+      fallbackKind === 'verification' ? extractVerificationCode(latestMessageText(thread)) : null,
     extractedReceipt: fallbackKind === 'receipt' ? extractReceiptDetails(thread) : null,
     recommendation: {
       label: 'No recommendation',
@@ -2121,13 +2172,49 @@ export const assistantRouter = router({
           db
             .select()
             .from(assistantOpenLoop)
-            .where(eq(assistantOpenLoop.userId, ctx.sessionUser.id))
+            .where(
+              and(
+                eq(assistantOpenLoop.userId, ctx.sessionUser.id),
+                or(
+                  eq(assistantOpenLoop.status, 'open'),
+                  and(
+                    eq(assistantOpenLoop.status, 'snoozed'),
+                    lte(assistantOpenLoop.snoozedUntil, now),
+                  ),
+                ),
+                or(
+                  isNull(assistantOpenLoop.sourceThreadId),
+                  activeConnection
+                    ? threadAccountCondition(
+                        assistantOpenLoop.evidence,
+                        assistantOpenLoop.sourceThreadId,
+                        activeConnection.id,
+                      )
+                    : sql`false`,
+                ),
+              ),
+            )
             .orderBy(desc(assistantOpenLoop.updatedAt))
             .limit(20),
           db
             .select()
             .from(assistantPreparedAction)
-            .where(eq(assistantPreparedAction.userId, ctx.sessionUser.id))
+            .where(
+              and(
+                eq(assistantPreparedAction.userId, ctx.sessionUser.id),
+                eq(assistantPreparedAction.status, 'pending'),
+                or(
+                  isNull(assistantPreparedAction.sourceThreadId),
+                  activeConnection
+                    ? threadAccountCondition(
+                        assistantPreparedAction.evidence,
+                        assistantPreparedAction.sourceThreadId,
+                        activeConnection.id,
+                      )
+                    : sql`false`,
+                ),
+              ),
+            )
             .orderBy(desc(assistantPreparedAction.updatedAt))
             .limit(12),
           db
@@ -2286,6 +2373,7 @@ export const assistantRouter = router({
       z.object({
         queue: assistantLoopQueueSchema.optional(),
         status: assistantLoopStatusSchema.optional(),
+        connectionIds: z.array(z.string().min(1)).max(100).optional(),
         limit: z.number().min(1).max(50).default(25),
       }),
     )
@@ -2293,12 +2381,52 @@ export const assistantRouter = router({
     .query(async ({ ctx, input }) => {
       const { db, conn } = createDb(env.HYPERDRIVE.connectionString);
       try {
-        let rows: (typeof assistantOpenLoop.$inferSelect)[];
+        const ownedAccounts = await db
+          .select({ id: connection.id })
+          .from(connection)
+          .where(eq(connection.userId, ctx.sessionUser.id));
+        const accountIds = ownedAccounts
+          .map((account) => account.id)
+          .filter((id) => !input.connectionIds || input.connectionIds.includes(id));
+        const [owner] = await db
+          .select({ defaultConnectionId: user.defaultConnectionId })
+          .from(user)
+          .where(eq(user.id, ctx.sessionUser.id))
+          .limit(1);
+        const includeLegacy = Boolean(
+          owner?.defaultConnectionId && accountIds.includes(owner.defaultConnectionId),
+        );
+        // Legacy visibility does not establish account ownership or permit a thread link.
+        const evidenceItems = sql`jsonb_array_elements(case
+          when jsonb_typeof(${assistantOpenLoop.evidence}) = 'array'
+          then ${assistantOpenLoop.evidence} else '[]'::jsonb end)`;
+        const hasExplicitAccount = sql`exists (
+          select 1 from ${evidenceItems} as item
+          where item->>'kind' = 'thread' and item ? 'connectionId'
+        )`;
+        const hasOwnedAccount = sql`exists (
+          select 1 from ${evidenceItems} as item
+          where item->>'kind' = 'thread'
+          and item->>'id' = ${assistantOpenLoop.sourceThreadId}
+          and jsonb_typeof(item->'connectionId') = 'string'
+          and item->>'connectionId' in (
+            select jsonb_array_elements_text(${JSON.stringify(accountIds)}::jsonb)
+          )
+        )`;
+        let rows: OpenLoopRow[];
         try {
           rows = await db
             .select()
             .from(assistantOpenLoop)
-            .where(eq(assistantOpenLoop.userId, ctx.sessionUser.id))
+            .where(
+              and(
+                eq(assistantOpenLoop.userId, ctx.sessionUser.id),
+                eq(assistantOpenLoop.status, input.status ?? 'open'),
+                input.queue ? eq(assistantOpenLoop.queue, input.queue) : undefined,
+                sql`(${assistantOpenLoop.sourceThreadId} is null or ${hasOwnedAccount}
+                or (${includeLegacy} and not ${hasExplicitAccount}))`,
+              ),
+            )
             .orderBy(desc(assistantOpenLoop.updatedAt))
             .limit(input.limit);
         } catch (error) {
@@ -2309,10 +2437,12 @@ export const assistantRouter = router({
           return { loops: [] };
         }
         return {
-          loops: rows
-            .filter((row) => (input.queue ? row.queue === input.queue : true))
-            .filter((row) => (input.status ? row.status === input.status : row.status !== 'done'))
-            .map(toLoopRow),
+          loops: rows.map((row) => ({
+            ...toLoopRow(row),
+            legacyAccountScope: Boolean(
+              row.sourceThreadId && !threadEvidenceAccount(row.evidence, row.sourceThreadId),
+            ),
+          })),
         };
       } finally {
         await conn.end();
@@ -2335,6 +2465,11 @@ export const assistantRouter = router({
               and(
                 eq(assistantOpenLoop.userId, ctx.sessionUser.id),
                 eq(assistantOpenLoop.sourceThreadId, input.threadId),
+                threadAccountCondition(
+                  assistantOpenLoop.evidence,
+                  input.threadId,
+                  ctx.activeConnection.id,
+                ),
               ),
             );
         } catch (error) {
@@ -2393,6 +2528,11 @@ export const assistantRouter = router({
               and(
                 eq(assistantOpenLoop.userId, ctx.sessionUser.id),
                 eq(assistantOpenLoop.sourceThreadId, input.threadId),
+                threadAccountCondition(
+                  assistantOpenLoop.evidence,
+                  input.threadId,
+                  ctx.activeConnection.id,
+                ),
               ),
             );
         } catch (error) {
@@ -2460,58 +2600,58 @@ export const assistantRouter = router({
           suggestedTasks: !isConversational
             ? []
             : analysis.preparedActions
-            .filter((action) => action.type === 'create_task')
-            .flatMap((action) => {
-              const payload = asRecord(action.payload);
-              const tasks = Array.isArray(payload.tasks) ? payload.tasks : [];
-              return tasks
-                .map((entry) =>
+                .filter((action) => action.type === 'create_task')
+                .flatMap((action) => {
+                  const payload = asRecord(action.payload);
+                  const tasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+                  return tasks
+                    .map((entry) =>
+                      z
+                        .object({
+                          title: z.string(),
+                          description: z.string().nullable().optional(),
+                          priority: z.enum(['none', 'low', 'medium', 'high']).default('medium'),
+                          dueDate: z.string().nullable().optional(),
+                        })
+                        .safeParse(entry),
+                    )
+                    .filter(
+                      (
+                        result,
+                      ): result is {
+                        success: true;
+                        data: {
+                          title: string;
+                          description?: string | null;
+                          priority: 'none' | 'low' | 'medium' | 'high';
+                          dueDate?: string | null;
+                        };
+                      } => result.success,
+                    )
+                    .map((result) => ({
+                      title: result.data.title,
+                      description: result.data.description ?? null,
+                      priority: result.data.priority,
+                      dueDate: result.data.dueDate ?? null,
+                    }));
+                })
+                .slice(0, 5),
+          suggestedEvent: !isConversational
+            ? null
+            : (analysis.preparedActions
+                .filter((action) => action.type === 'create_event')
+                .map((action) =>
                   z
                     .object({
                       title: z.string(),
-                      description: z.string().nullable().optional(),
-                      priority: z.enum(['none', 'low', 'medium', 'high']).default('medium'),
-                      dueDate: z.string().nullable().optional(),
+                      startAt: z.string().nullable(),
+                      endAt: z.string().nullable(),
+                      location: z.string().nullable().optional(),
+                      notes: z.string().nullable().optional(),
                     })
-                    .safeParse(entry),
+                    .safeParse(asRecord(action.payload)),
                 )
-                .filter(
-                  (
-                    result,
-                  ): result is {
-                    success: true;
-                    data: {
-                      title: string;
-                      description?: string | null;
-                      priority: 'none' | 'low' | 'medium' | 'high';
-                      dueDate?: string | null;
-                    };
-                  } => result.success,
-                )
-                .map((result) => ({
-                  title: result.data.title,
-                  description: result.data.description ?? null,
-                  priority: result.data.priority,
-                  dueDate: result.data.dueDate ?? null,
-                }));
-            })
-            .slice(0, 5),
-          suggestedEvent: !isConversational
-            ? null
-            : analysis.preparedActions
-              .filter((action) => action.type === 'create_event')
-              .map((action) =>
-                z
-                  .object({
-                    title: z.string(),
-                    startAt: z.string().nullable(),
-                    endAt: z.string().nullable(),
-                    location: z.string().nullable().optional(),
-                    notes: z.string().nullable().optional(),
-                  })
-                  .safeParse(asRecord(action.payload)),
-              )
-              .find((result) => result.success)?.data ?? null,
+                .find((result) => result.success)?.data ?? null),
           relatedTasks: analysis.relatedTasks.map((item) => ({
             id: item.id,
             title: item.title,
@@ -2684,7 +2824,10 @@ export const assistantRouter = router({
           .where(
             and(
               eq(assistantPreparedAction.userId, ctx.sessionUser.id),
-              eq(assistantPreparedAction.uniqueKey, `thread:${input.threadId}:draft_reply`),
+              eq(
+                assistantPreparedAction.uniqueKey,
+                `thread:${qualifyThreadId(ctx.activeConnection.id, input.threadId)}:draft_reply`,
+              ),
             ),
           );
       } finally {
@@ -2721,6 +2864,15 @@ export const assistantRouter = router({
         const action = rows[0];
         if (!action) {
           throw new TRPCError({ code: 'NOT_FOUND', message: 'Prepared action not found.' });
+        }
+        if (
+          action.sourceThreadId &&
+          threadEvidenceAccount(action.evidence, action.sourceThreadId) !== ctx.activeConnection.id
+        ) {
+          throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: 'Open this thread in its original account and prepare the action again.',
+          });
         }
         if (action.status === 'applied') {
           throw new TRPCError({ code: 'CONFLICT', message: 'Prepared action already applied.' });

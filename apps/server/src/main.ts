@@ -16,19 +16,15 @@ import {
   type EmailMatrix,
   type WritingStyleMatrix,
 } from './services/writing-style-service';
-import {
-  toAttachmentFiles,
-  type SerializedAttachment,
-  type AttachmentFile,
-} from './lib/attachments';
 import { SyncThreadsCoordinatorWorkflow } from './workflows/sync-threads-coordinator-workflow';
 import { EProviders, type IEmailSendBatch, type IOutgoingMessage } from './types';
-import { shouldRetryMissingScheduledEmailPayload } from './lib/scheduled-email';
 import { WorkerEntrypoint, DurableObject, RpcTarget } from 'cloudflare:workers';
+import { deliveryFingerprint, getDeliveryClient } from './lib/mail-delivery';
 // import { instrument, type ResolveConfigFn } from '@microlabs/otel-cf-workers';
 import { getZeroAgent, getZeroDB, verifyToken } from './lib/server-utils';
 import { SyncThreadsWorkflow } from './workflows/sync-threads-workflow';
 import { ShardRegistry, ZeroAgent, ZeroDriver } from './routes/agent';
+import { wakeSnoozedThreads } from './lib/wake-snoozed-threads';
 import { ThreadSyncWorker } from './routes/agent/sync-worker';
 import { eq, and, desc, asc, inArray, gt } from 'drizzle-orm';
 import { oAuthDiscoveryMetadata } from 'better-auth/plugins';
@@ -1970,90 +1966,48 @@ export default class Entry extends WorkerEntrypoint<ZeroEnv> {
         await Promise.all(
           messages.map(async (msg) => {
             const { messageId, connectionId, mail, sendAt } = msg.body;
-            const { pending_emails_status: statusKV, pending_emails_payload: payloadKV } = this
-              .env as { pending_emails_status: KVNamespace; pending_emails_payload: KVNamespace };
-
             try {
-              const status = await statusKV.get(messageId);
-              if (status === 'cancelled') {
-                console.log(`Email ${messageId} cancelled – skipping send.`);
+              const delivery = await getDeliveryClient(connectionId, this.ctx);
+              let record = await delivery.getDeliveryStatus(messageId);
+              if (record && record.status !== 'pending') return;
+              if (!record && (await this.env.pending_emails_status.get(messageId)) === 'cancelled')
+                return;
+              const stored = mail ?? (await this.env.pending_emails_payload.get(messageId, 'json'));
+              if (!stored) throw new Error('The queued payload is unavailable.');
+              const { connectionId: payloadOwner, ...payload } = stored as IOutgoingMessage & {
+                draftId?: string;
+                connectionId?: string;
+              };
+              if (payloadOwner && payloadOwner !== connectionId)
+                throw new Error('Queued payload account mismatch.');
+              const fingerprint = await deliveryFingerprint(payload);
+              if (!record) {
+                // Old queue entries gain the same durable duplicate guard before any provider call.
+                record = await delivery.prepareDelivery({
+                  messageId,
+                  fingerprint,
+                  subject: payload.subject,
+                  recipients: payload.to.map((to) => to.email),
+                  sendAt: sendAt ?? Date.now(),
+                  scheduleKey: null,
+                });
+              }
+              if (record.sendAt > Date.now()) {
+                msg.retry({
+                  delaySeconds: Math.min(43_200, Math.ceil((record.sendAt - Date.now()) / 1000)),
+                });
                 return;
               }
-
-              let payload = mail;
-              if (!payload) {
-                const stored = await payloadKV.get(messageId);
-                if (!stored) {
-                  if (shouldRetryMissingScheduledEmailPayload(sendAt, Date.now())) {
-                    console.warn(`Payload not yet available for scheduled email ${messageId}`);
-                    if (typeof msg.retry === 'function') {
-                      msg.retry();
-                      return;
-                    }
-                    throw new Error(`No payload found for scheduled email ${messageId}`);
-                  }
-                  // A cancellation deletes the payload. Its marker is retained through
-                  // send time plus the retry window; after that both keys are absent.
-                  // Treat the stale queue delivery as terminal instead of exhausting
-                  // retries for an email the user intentionally cancelled.
-                  console.log(`No retained payload for scheduled email ${messageId}; skipping.`);
-                  return;
-                }
-                payload = JSON.parse(stored) as NonNullable<IEmailSendBatch['mail']>;
+              const result = await delivery.deliverMail(messageId, fingerprint, payload);
+              if (result.status === 'sent') {
+                await this.env.pending_emails_payload.delete(messageId);
+                await this.env.pending_emails_status.delete(messageId);
               }
-
-              const agent = await getZeroAgent(connectionId, this.ctx);
-
-              let mailForSend: IOutgoingMessage = payload;
-              if (Array.isArray(payload.attachments)) {
-                const attachments = payload.attachments;
-
-                const processedAttachments = await Promise.all(
-                  attachments.map(
-                    async (att: SerializedAttachment | AttachmentFile, index: number) => {
-                      if ('arrayBuffer' in att && typeof att.arrayBuffer === 'function') {
-                        return { attachment: att as AttachmentFile, index };
-                      } else {
-                        const processed = toAttachmentFiles([att as SerializedAttachment]);
-                        return { attachment: processed[0], index };
-                      }
-                    },
-                  ),
-                );
-
-                const orderedAttachments = Array.from({ length: attachments.length });
-                processedAttachments.forEach(({ attachment, index }) => {
-                  orderedAttachments[index] = attachment;
-                });
-
-                mailForSend = {
-                  ...payload,
-                  attachments: orderedAttachments,
-                } as unknown as IOutgoingMessage;
-              }
-
-              if ('draftId' in mailForSend && typeof mailForSend.draftId === 'string') {
-                const { draftId, ...rest } = mailForSend;
-                await agent.stub.sendDraft(draftId, rest);
-              } else {
-                await agent.stub.create(mailForSend);
-              }
-
-              await statusKV.delete(messageId);
-              await payloadKV.delete(messageId);
-              console.log(`Email ${messageId} sent successfully`);
+              // Uncertain provider results stay visible in Outbox with their payload retained.
             } catch (error) {
-              console.error(`Failed to send scheduled email ${messageId}:`, error);
-              // Do NOT delete the status/payload on failure — that would ack the
-              // message and silently drop a scheduled email the user thinks was
-              // sent. Retry the message instead so a transient error (network
-              // blip, Gmail rate limit, DO hiccup) gets another attempt; the
-              // queue's max_retries / dead-letter bounds permanent failures.
-              if (typeof msg.retry === 'function') {
-                msg.retry();
-              } else {
-                throw error;
-              }
+              console.error('Queued email could not be processed', { messageId, error });
+              // DeliverMail reserves durably before provider I/O. A repeat can only retry preparation.
+              msg.retry();
             }
           }),
         );
@@ -2120,6 +2074,7 @@ export default class Entry extends WorkerEntrypoint<ZeroEnv> {
 
     await this.processScheduledEmails();
 
+    await wakeSnoozedThreads(this.env.snoozed_emails);
     await this.processExpiredSubscriptions();
   }
 
@@ -2196,50 +2151,6 @@ export default class Entry extends WorkerEntrypoint<ZeroEnv> {
     const fiveDaysAgo = new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000);
 
     const expiredSubscriptions: Array<{ connectionId: string; providerId: EProviders }> = [];
-
-    const nowTs = Date.now();
-
-    const unsnoozeMap: Record<string, { threadIds: string[]; keyNames: string[] }> = {};
-
-    let cursor: string | undefined = undefined;
-    do {
-      const listResp: {
-        keys: { name: string; metadata?: { wakeAt?: string } }[];
-        cursor?: string;
-      } = await this.env.snoozed_emails.list({ cursor, limit: 1000 });
-      cursor = listResp.cursor;
-
-      for (const key of listResp.keys) {
-        try {
-          const wakeAtIso = key.metadata?.wakeAt as string | undefined;
-          if (!wakeAtIso) continue;
-          const wakeAt = new Date(wakeAtIso).getTime();
-          if (wakeAt > nowTs) continue;
-
-          const [threadId, connectionId] = key.name.split('__');
-          if (!threadId || !connectionId) continue;
-
-          if (!unsnoozeMap[connectionId]) {
-            unsnoozeMap[connectionId] = { threadIds: [], keyNames: [] };
-          }
-          unsnoozeMap[connectionId].threadIds.push(threadId);
-          unsnoozeMap[connectionId].keyNames.push(key.name);
-        } catch (error) {
-          console.error('Failed to prepare unsnooze for key', key.name, error);
-        }
-      }
-    } while (cursor);
-
-    // await Promise.all(
-    //   Object.entries(unsnoozeMap).map(async ([connectionId, { threadIds, keyNames }]) => {
-    //     try {
-    //       const { stub: agent } = await getZeroAgent(connectionId, this.ctx);
-    //       await agent.queue('unsnoozeThreadsHandler', { connectionId, threadIds, keyNames });
-    //     } catch (error) {
-    //       console.error('Failed to enqueue unsnooze tasks', { connectionId, threadIds, error });
-    //     }
-    //   }),
-    // );
 
     await Promise.all(
       allAccounts.map(async ({ id, providerId }) => {

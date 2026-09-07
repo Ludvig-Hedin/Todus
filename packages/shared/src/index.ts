@@ -288,3 +288,5 @@ export function isNativeAuthSessionExpired(session: NativeAuthSession, now = Dat
   if (!session.expiresAt) return false;
   return session.expiresAt <= now;
 }
+
+export { qualifyThreadId, parseThreadIdentity } from './thread-identity';

@@ -158,7 +158,7 @@ Unified naming AND timing across platforms. Map ad-hoc durations to these tokens
 | Standard easing | `--motion-easing-standard: cubic-bezier(0.2, 0, 0, 1)` | (implicit in `snappy`) | (implicit in `snappy`) |
 | Emphasized easing | `--motion-easing-emphasized: cubic-bezier(0.16, 1, 0.3, 1)` | — | — |
 
-**Spacing tokens** (added 2026-05-24) — web now exposes `--space-xs/sm/md/lg/xl/2xl` matching iOS/macOS 4/8/12/16/24/32px grid, plus Tailwind utilities `gap-xs`, `p-md`, etc.
+**Spacing tokens:** Web exposes `--space-xs/sm/md/lg/xl/2xl` matching the iOS/macOS 4/8/12/16/24/32px grid. Tailwind aliases use `--spacing-space-*`, such as `gap-space-xs` and `p-space-md`. The prefix prevents spacing values from overriding `max-w-sm` through `max-w-2xl` container widths (fixed 2026-09-06).
 
 **Semantic surface aliases** (added 2026-05-24) — web exposes `--surface-primary` / `--surface-secondary` / `--surface-sheet` as aliases over the shadcn `--card` / `--accent` / `--popover` tokens. Use `bg-surface-primary` in new code for cross-platform clarity.
 

@@ -86,7 +86,7 @@
   /* Spacing — explicit semantic scale on the 4/8 grid. Mirrors iOS / macOS
      (xs 4 / sm 8 / md 12 / lg 16 / xl 24 / 2xl 32) so cross-platform layout
      code can target the same rhythm. Use `--space-*` directly or the
-     `--spacing-*` Tailwind aliases (`p-md`, `gap-xl`, etc.). */
+     `--spacing-space-*` Tailwind aliases (`p-space-md`, `gap-space-xl`, etc.). */
   --space-xs: 0.25rem;   /* 4px */
   --space-sm: 0.5rem;    /* 8px */
   --space-md: 0.75rem;   /* 12px */
@@ -226,14 +226,14 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-sm: calc(var(--radius) - 4px);
 
-  /* Spacing — expose the semantic ladder to Tailwind v4 so utilities like
-     `p-md`, `gap-xl`, `mt-2xl` resolve to the iOS / macOS-aligned scale. */
-  --spacing-xs: var(--space-xs);
-  --spacing-sm: var(--space-sm);
-  --spacing-md: var(--space-md);
-  --spacing-lg: var(--space-lg);
-  --spacing-xl: var(--space-xl);
-  --spacing-2xl: var(--space-2xl);
+  /* Prefix semantic spacing to avoid overriding Tailwind container sizes.
+     Bare --spacing-xl makes max-w-xl resolve to 24px instead of 36rem. */
+  --spacing-space-xs: var(--space-xs);
+  --spacing-space-sm: var(--space-sm);
+  --spacing-space-md: var(--space-md);
+  --spacing-space-lg: var(--space-lg);
+  --spacing-space-xl: var(--space-xl);
+  --spacing-space-2xl: var(--space-2xl);
 
   /* Motion — exposes the design tokens to Tailwind v4 utilities so
      `duration-(--motion-duration-fast)`, `ease-(--motion-easing-standard)`,

@@ -19,6 +19,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { AccountQueryProvider, useTRPC, useTRPCClient } from '@/providers/query-provider';
 import { useOptimisticThreadState } from '@/components/mail/optimistic-thread-state';
 import { useCreateTaskFromThread } from '@/hooks/use-create-task-from-thread';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -35,8 +36,8 @@ import { useAnimations } from '@/hooks/use-animations';
 import { AnimatePresence, motion } from 'motion/react';
 import { useAISidebar } from '@/hooks/use-ai-sidebar';
 import { MailDisplaySkeleton } from './mail-skeleton';
-import { useTRPC } from '@/providers/query-provider';
 import { useMutation } from '@tanstack/react-query';
+import { parseThreadIdentity } from '@zero/shared';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Button } from '@/components/ui/button';
 import { cleanHtml } from '@/lib/email-utils';
@@ -166,6 +167,27 @@ function ThreadActionButton({
 }
 const isFullscreen = false;
 export function ThreadDisplay() {
+  const [id] = useQueryState('threadId');
+  const [, items] = useThreads();
+  let connectionId: string | null = null;
+  try {
+    connectionId = id ? parseThreadIdentity(id).connectionId : null;
+  } catch {
+    return (
+      <div role="alert" className="p-4 text-sm">
+        This email link is invalid.
+      </div>
+    );
+  }
+  return (
+    <AccountQueryProvider connectionId={connectionId}>
+      <ThreadDisplayContent key={connectionId ?? 'default'} items={items} />
+    </AccountQueryProvider>
+  );
+}
+
+function ThreadDisplayContent({ items }: { items: ReturnType<typeof useThreads>[1] }) {
+  const client = useTRPCClient();
   const isMobile = useIsMobile();
   const { toggleOpen: toggleAISidebar } = useAISidebar();
   const params = useParams<{ folder: string }>();
@@ -179,7 +201,6 @@ export function ThreadDisplay() {
     error,
     refetch: refetchThread,
   } = useThread(id ?? null);
-  const [, items] = useThreads();
   const [isStarred, setIsStarred] = useState(false);
   const [isImportant, setIsImportant] = useState(false);
   const [isNotesOpen, setIsNotesOpen] = useState(false);
@@ -244,7 +265,7 @@ export function ThreadDisplay() {
 
   const handleUnsubscribeProcess = () => {
     if (!emailData?.latest) return;
-    toast.promise(handleUnsubscribe({ emailData: emailData.latest }), {
+    toast.promise(handleUnsubscribe({ client, emailData: emailData.latest }), {
       success: 'Unsubscribed successfully!',
       error: 'Failed to unsubscribe',
     });

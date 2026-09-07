@@ -12,16 +12,18 @@ import {
 } from 'lucide-react';
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useTRPC } from '@/providers/query-provider';
+import { useActiveConnection } from '@/hooks/use-connections';
 import { useState, useEffect, useMemo, useRef } from 'react';
-import type { Outputs } from '@zero/server/trpc';
 import { Link, redirect, useNavigate } from 'react-router';
+import { useSearchValue } from '@/hooks/use-search-value';
+import { upsertTaskInTaskCaches } from '@/lib/task-cache';
+import { useTRPC } from '@/providers/query-provider';
+import type { Outputs } from '@zero/server/trpc';
 import { Button } from '@/components/ui/button';
+import { qualifyThreadId } from '@zero/shared';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { authProxy } from '@/lib/auth-proxy';
-import { upsertTaskInTaskCaches } from '@/lib/task-cache';
-import { useSearchValue } from '@/hooks/use-search-value';
 import type { Route } from './+types/page';
 import { format, isValid } from 'date-fns';
 import { cn } from '@/lib/utils';
@@ -64,7 +66,12 @@ export default function SearchPage() {
   const navigate = useNavigate();
   const [query, setQuery] = useState('');
   const [tab, setTab] = useState<Tab>('all');
-  const debouncedQuery = useDebounceValue(query, 300);
+  const searchTerm = query.trim();
+  const debouncedQuery = useDebounceValue(searchTerm, 300);
+  const isSearchPending = searchTerm !== debouncedQuery;
+  const activeConnectionQuery = useActiveConnection();
+  const activeConnection = activeConnectionQuery.data;
+  const canSearchEmails = activeConnection?.providerId === 'google';
 
   // Quick-add task state
   const [quickTaskTitle, setQuickTaskTitle] = useState('');
@@ -112,18 +119,33 @@ export default function SearchPage() {
   const tasks = tasksData?.tasks ?? [];
 
   // Email thread search via listThreads with q param
-  const { data: threadsData, isLoading: threadsLoading } = useInfiniteQuery(
+  const threadsQuery = useInfiniteQuery(
     trpc.mail.listThreads.infiniteQueryOptions(
-      { folder: 'inbox', q: debouncedQuery, maxResults: 20 },
+      // The Gmail driver treats an empty folder as a query across mail folders.
+      { folder: '', q: debouncedQuery, maxResults: 20 },
       {
         initialCursor: '',
-        getNextPageParam: (lastPage) => lastPage?.nextPageToken ?? null,
-        enabled: debouncedQuery.length > 0 && wants('emails'),
+        getNextPageParam: (lastPage) => lastPage?.nextPageToken || undefined,
+        enabled: debouncedQuery.length > 0 && wants('emails') && canSearchEmails,
         staleTime: 30 * 1000,
       },
     ),
   );
-  const threads = threadsData?.pages.flatMap((p) => p?.threads ?? []) ?? [];
+  const threads = useMemo(() => {
+    const seen = new Set<string>();
+    return (threadsQuery.data?.pages.flatMap((page) => page.threads) ?? [])
+      .filter((thread) => {
+        if (seen.has(thread.id)) return false;
+        seen.add(thread.id);
+        return true;
+      })
+      .map((thread) => ({
+        ...thread,
+        id: activeConnection?.id ? qualifyThreadId(activeConnection.id, thread.id) : thread.id,
+      }));
+  }, [threadsQuery.data, activeConnection?.id]);
+  const emailSearchUnavailable =
+    activeConnectionQuery.isError || (!activeConnectionQuery.isLoading && !canSearchEmails);
 
   // Docs — server-side search across title + plaintext mirror.
   const { data: docsData, isLoading: docsLoading } = useQuery(
@@ -186,18 +208,21 @@ export default function SearchPage() {
     const q = debouncedQuery.trim().toLowerCase();
     if (!q) return [];
     return (sendersData ?? [])
-      .filter((s) => s.email.toLowerCase().includes(q) || (s.name?.toLowerCase().includes(q) ?? false))
+      .filter(
+        (s) => s.email.toLowerCase().includes(q) || (s.name?.toLowerCase().includes(q) ?? false),
+      )
       .slice(0, 10);
   }, [sendersData, debouncedQuery]);
 
   const isLoading =
+    isSearchPending ||
     (wants('tasks') && tasksLoading) ||
-    (wants('emails') && threadsLoading) ||
+    (wants('emails') && (activeConnectionQuery.isLoading || threadsQuery.isLoading)) ||
     (wants('docs') && docsLoading) ||
     (wants('events') && eventsLoading) ||
     (wants('people') && sendersLoading);
 
-  const showPlaceholder = debouncedQuery.length === 0;
+  const showPlaceholder = searchTerm.length === 0;
 
   const taskCount = tasks.length;
   const emailCount = threads.length;
@@ -206,7 +231,17 @@ export default function SearchPage() {
   const peopleCount = people.length;
   const totalCount = taskCount + emailCount + docCount + eventCount + peopleCount;
 
-  const showEmptyState = debouncedQuery.length > 0 && !isLoading && totalCount === 0;
+  const visibleCount =
+    (wants('tasks') ? taskCount : 0) +
+    (wants('emails') ? emailCount : 0) +
+    (wants('docs') ? docCount : 0) +
+    (wants('events') ? eventCount : 0) +
+    (wants('people') ? peopleCount : 0);
+  const showEmptyState =
+    debouncedQuery.length > 0 &&
+    !isLoading &&
+    visibleCount === 0 &&
+    !(wants('emails') && (threadsQuery.isError || emailSearchUnavailable));
 
   const tabs: Array<{ value: Tab; label: string; count: number }> = [
     { value: 'all', label: 'All', count: totalCount },
@@ -291,8 +326,9 @@ export default function SearchPage() {
             </p>
           </div>
         ) : isLoading ? (
-          <div className="flex h-32 items-center justify-center">
-            <Loader2 className="text-muted-foreground h-5 w-5 animate-spin" />
+          <div role="status" className="flex h-32 items-center justify-center">
+            <Loader2 className="text-muted-foreground h-5 w-5 animate-spin" aria-hidden />
+            <span className="sr-only">Searching…</span>
           </div>
         ) : showEmptyState ? (
           <div className="flex h-32 flex-col items-center justify-center gap-2 text-center">
@@ -302,18 +338,79 @@ export default function SearchPage() {
         ) : (
           <div className="flex flex-col gap-6">
             {/* Emails section */}
-            {wants('emails') && threads.length > 0 && (
-              <section>
-                <p className="text-muted-foreground mb-2 text-xs font-semibold uppercase tracking-wide">
-                  Emails
-                </p>
-                <div className="flex flex-col gap-1">
-                  {threads.map((thread) => (
-                    <EmailResult key={thread.id} thread={thread} />
-                  ))}
-                </div>
-              </section>
-            )}
+            {wants('emails') &&
+              (threads.length > 0 || threadsQuery.isError || emailSearchUnavailable) && (
+                <section>
+                  <p className="text-muted-foreground mb-2 text-xs font-semibold uppercase tracking-wide">
+                    Emails
+                  </p>
+                  {emailSearchUnavailable ? (
+                    <div
+                      role={activeConnectionQuery.isError ? 'alert' : 'status'}
+                      className="text-muted-foreground mb-3 text-sm"
+                    >
+                      <p>
+                        {activeConnectionQuery.isError
+                          ? 'Could not load your email account.'
+                          : 'Email search is available for Gmail accounts. Switch to a Gmail account to search mail.'}
+                      </p>
+                      {activeConnectionQuery.isError && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="mt-2"
+                          disabled={activeConnectionQuery.isFetching}
+                          onClick={() => void activeConnectionQuery.refetch()}
+                        >
+                          Retry
+                        </Button>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-muted-foreground mb-3 text-xs">
+                      All mail in {activeConnection?.email}. Use in:anywhere to include spam and
+                      trash.
+                    </p>
+                  )}
+                  {threadsQuery.isError && !emailSearchUnavailable && (
+                    <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+                      <p>
+                        {threads.length > 0
+                          ? 'Could not load emails. Your results are still here.'
+                          : 'Could not search emails.'}
+                      </p>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={threadsQuery.isFetching}
+                        onClick={() =>
+                          void (threadsQuery.isFetchNextPageError
+                            ? threadsQuery.fetchNextPage()
+                            : threadsQuery.refetch())
+                        }
+                      >
+                        {threadsQuery.isFetching ? 'Retrying…' : 'Retry'}
+                      </Button>
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-1">
+                    {threads.map((thread) => (
+                      <EmailResult key={thread.id} thread={thread} />
+                    ))}
+                  </div>
+                  {threadsQuery.hasNextPage && !threadsQuery.isError && !emailSearchUnavailable && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="mt-3"
+                      onClick={() => void threadsQuery.fetchNextPage()}
+                      disabled={threadsQuery.isFetching}
+                    >
+                      {threadsQuery.isFetchingNextPage ? 'Loading…' : 'Load more emails'}
+                    </Button>
+                  )}
+                </section>
+              )}
 
             {/* Tasks section */}
             {wants('tasks') && tasks.length > 0 && (
@@ -389,9 +486,11 @@ interface EmailResultProps {
 }
 
 function EmailResult({ thread }: EmailResultProps) {
+  const [, setSearchValue] = useSearchValue();
   return (
     <Link
-      to={`/mail/inbox?threadId=${thread.id}`}
+      to={`/mail/inbox?threadId=${encodeURIComponent(thread.id)}`}
+      onClick={() => setSearchValue({ value: '', highlight: '', folder: '' })}
       className="border-border bg-card hover:bg-accent/20 flex items-start gap-3 rounded-xl border p-3.5 transition-colors"
     >
       <Mail className="text-muted-foreground mt-0.5 h-4 w-4 shrink-0" />
@@ -401,12 +500,13 @@ function EmailResult({ thread }: EmailResultProps) {
           <p className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">{thread.snippet}</p>
         )}
       </div>
-      {thread.latestReceivedOn && (() => {
-        const d = new Date(thread.latestReceivedOn);
-        return isValid(d) ? (
-          <span className="text-muted-foreground shrink-0 text-[11px]">{format(d, 'MMM d')}</span>
-        ) : null;
-      })()}
+      {thread.latestReceivedOn &&
+        (() => {
+          const d = new Date(thread.latestReceivedOn);
+          return isValid(d) ? (
+            <span className="text-muted-foreground shrink-0 text-[11px]">{format(d, 'MMM d')}</span>
+          ) : null;
+        })()}
     </Link>
   );
 }
@@ -453,15 +553,16 @@ function TaskResult({ task }: { task: Task }) {
               {task.priority}
             </Badge>
           )}
-          {task.dueDate && (() => {
-            const d = new Date(task.dueDate);
-            return isValid(d) ? (
-              <span className="text-muted-foreground flex items-center gap-1 text-[10px]">
-                <CalendarIcon className="h-3 w-3" />
-                {format(d, 'MMM d')}
-              </span>
-            ) : null;
-          })()}
+          {task.dueDate &&
+            (() => {
+              const d = new Date(task.dueDate);
+              return isValid(d) ? (
+                <span className="text-muted-foreground flex items-center gap-1 text-[10px]">
+                  <CalendarIcon className="h-3 w-3" />
+                  {format(d, 'MMM d')}
+                </span>
+              ) : null;
+            })()}
         </div>
       </div>
     </Link>
@@ -474,7 +575,8 @@ type CalendarEvent = Outputs['calendar']['events']['events'][number];
 
 function EventResult({ event }: { event: CalendarEvent }) {
   const start = event.startTime ? new Date(event.startTime) : null;
-  const when = start && isValid(start) ? format(start, event.allDay ? 'MMM d' : "MMM d, h:mm a") : null;
+  const when =
+    start && isValid(start) ? format(start, event.allDay ? 'MMM d' : 'MMM d, h:mm a') : null;
 
   return (
     <Link

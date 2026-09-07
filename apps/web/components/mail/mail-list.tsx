@@ -21,6 +21,7 @@ import { focusedIndexAtom, useMailNavigation } from '@/hooks/use-mail-navigation
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useActiveConnection, useConnections } from '@/hooks/use-connections';
 import { Check, Star, ChevronRight, ChevronLeft, Users } from 'lucide-react';
+import { useTRPC, AccountQueryProvider } from '@/providers/query-provider';
 // ParsedDraft import removed — Draft row reads from `$raw` shape served by
 // listDrafts (parsed message, not ParsedDraft). See `DraftRowSummary` below.
 import { ThreadContextMenu } from '@/components/context/thread-context';
@@ -32,9 +33,9 @@ import { useSearchValue } from '@/hooks/use-search-value';
 import { EmptyStateIcon } from '../icons/empty-state-svg';
 import { highlightText } from '@/lib/email-utils.client';
 import { cn, FOLDERS, formatDate } from '@/lib/utils';
-import { useTRPC } from '@/providers/query-provider';
 import { useThreadLabels } from '@/hooks/use-labels';
 import { useSettings } from '@/hooks/use-settings';
+import { parseThreadIdentity } from '@zero/shared';
 import { useKeyState } from '@/hooks/use-hot-key';
 import { useThreads } from '@/hooks/use-threads';
 import { VList, type VListHandle } from 'virtua';
@@ -56,16 +57,33 @@ import { toast } from 'sonner';
 // Lowered from 120ms — at 120 the prefetch rarely won the race against a click.
 const HOVER_PREFETCH_DELAY_MS = 50;
 
-const Thread = memo(
-  function Thread({
+function Thread(props: ThreadProps & { index?: number }) {
+  const [{ isLoading, isFetching }, threads] = useThreads();
+  const { connectionId } = parseThreadIdentity(props.message.id);
+  return (
+    <AccountQueryProvider connectionId={connectionId}>
+      <ThreadContent {...props} threads={threads} isLoading={isLoading} isFetching={isFetching} />
+    </AccountQueryProvider>
+  );
+}
+
+const ThreadContent = memo(
+  function ThreadContent({
     message,
     onClick,
     isKeyboardFocused,
     index,
-  }: ThreadProps & { index?: number }) {
+    threads,
+    isLoading,
+    isFetching,
+  }: ThreadProps & {
+    index?: number;
+    threads: ReturnType<typeof useThreads>[1];
+    isLoading: boolean;
+    isFetching: boolean;
+  }) {
     const [searchValue] = useSearchValue();
     const { folder } = useParams<{ folder: string }>();
-    const [, threads] = useThreads();
     const [threadId] = useQueryState('threadId');
     const queryClient = useQueryClient();
     const trpc = useTRPC();
@@ -528,6 +546,8 @@ const Thread = memo(
       !optimisticState.shouldHide && idToUse ? (
         <ThreadContextMenu
           threadId={idToUse}
+          isLoading={isLoading}
+          isFetching={isFetching}
           isInbox={isFolderInbox}
           isSpam={isFolderSpam}
           isSent={isFolderSent}
@@ -541,6 +561,9 @@ const Thread = memo(
   (prev, next) => {
     const isSameMessage =
       prev.message === next.message &&
+      prev.threads === next.threads &&
+      prev.isLoading === next.isLoading &&
+      prev.isFetching === next.isFetching &&
       prev.isKeyboardFocused === next.isKeyboardFocused &&
       prev.index === next.index &&
       Object.is(prev.onClick, next.onClick);

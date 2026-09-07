@@ -9,6 +9,7 @@ import {
   StandardizedError,
 } from './utils';
 import { mapGoogleLabelColor, mapToGoogleLabelColor } from './google-label-color-map';
+import { inlineImageDataUrl, MAX_INLINE_IMAGE_BYTES } from '../inline-email-image';
 import { parseAddressList, parseFrom, wasSentWithTLS } from '../email-utils';
 import type { IOutgoingMessage, Label, ParsedMessage } from '../../types';
 import { sanitizeTipTapHtml } from '../sanitize-tip-tap-html';
@@ -19,6 +20,7 @@ import type { CreateDraftData } from '../schemas';
 import { createMimeMessage } from 'mimetext';
 import { people } from '@googleapis/people';
 import { cleanSearchValue } from '../utils';
+import * as cheerio from 'cheerio';
 import { env } from '../../env';
 import { Effect } from 'effect';
 import * as he from 'he';
@@ -114,24 +116,27 @@ export class GoogleMailManager implements MailManager {
           userId: 'me',
           id: messageId,
         });
-        const attachmentParts = res.data.payload?.parts
-          ? this.findAttachments(res.data.payload.parts)
-          : [];
+        const attachmentParts = this.findAttachments(res.data.payload ? [res.data.payload] : []);
 
         const attachments = await Promise.all(
-          attachmentParts.map(async (part) => {
+          attachmentParts.map(async (part, index) => {
             const attachmentId = part.body?.attachmentId;
-            if (!attachmentId) {
+            const embeddedData = part.body?.data;
+            if (!attachmentId && typeof embeddedData !== 'string') {
               return null;
             }
 
             try {
-              const attachmentData = await this.getAttachment(messageId, attachmentId);
+              const attachmentData = embeddedData
+                ? fromBase64Url(embeddedData)
+                : attachmentId
+                  ? await this.getAttachment(messageId, attachmentId)
+                  : '';
               return {
                 filename: part.filename || '',
                 mimeType: part.mimeType || '',
                 size: Number(part.body?.size || 0),
-                attachmentId: attachmentId,
+                attachmentId: this.attachmentPartId(messageId, part, index),
                 headers:
                   part.headers?.map((h) => ({
                     name: h.name ?? '',
@@ -401,6 +406,20 @@ export class GoogleMailManager implements MailManager {
           };
         let hasUnread = false;
         const labels = new Set<string>();
+        const inlineBudget = { bytes: 4 * MAX_INLINE_IMAGE_BYTES, images: 40 };
+        const attachmentSlots = Array.from({ length: 4 }, () => Promise.resolve());
+        let attachmentSlot = 0;
+        const fetchInlineAttachment = (messageId: string, attachmentId: string) => {
+          const slot = attachmentSlot++ % attachmentSlots.length;
+          const work = (attachmentSlots[slot] ?? Promise.resolve()).then(() =>
+            this.getAttachment(messageId, attachmentId),
+          );
+          attachmentSlots[slot] = work.then(
+            () => undefined,
+            () => undefined,
+          );
+          return work;
+        };
         const messages: ParsedMessage[] = await Promise.all(
           res.data.messages.map(async (message) => {
             const bodyData =
@@ -418,43 +437,13 @@ export class GoogleMailManager implements MailManager {
                 : he.decode(fromBinary(bodyData))
               : '';
 
-            let processedBody = decodedBody;
-            if (message.payload?.parts) {
-              const inlineImages = message.payload.parts.filter((part) => {
-                const contentDisposition =
-                  part.headers?.find((h) => h.name?.toLowerCase() === 'content-disposition')
-                    ?.value || '';
-                const isInline = contentDisposition.toLowerCase().includes('inline');
-                const hasContentId = part.headers?.some(
-                  (h) => h.name?.toLowerCase() === 'content-id',
-                );
-                return isInline && hasContentId;
-              });
-
-              for (const part of inlineImages) {
-                const contentId = part.headers?.find(
-                  (h) => h.name?.toLowerCase() === 'content-id',
-                )?.value;
-                if (contentId && part.body?.attachmentId) {
-                  try {
-                    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-                    const imageData = await this.getAttachment(message.id!, part.body.attachmentId);
-                    if (imageData) {
-                      const cleanContentId = contentId.replace(/[<>]/g, '');
-
-                      const escapedContentId = cleanContentId.replace(
-                        /[.*+?^${}()|[\]\\]/g,
-                        '\\$&',
-                      );
-                      processedBody = processedBody.replace(
-                        new RegExp(`cid:${escapedContentId}`, 'g'),
-                        `data:${part.mimeType};base64,${imageData}`,
-                      );
-                    }
-                  } catch {}
-                }
-              }
-            }
+            const processedBody = await this.resolveInlineImages(
+              message.payload,
+              message.id,
+              decodedBody,
+              inlineBudget,
+              fetchInlineAttachment,
+            );
 
             const parsedData = this.parse(message);
             if (parsedData.tags) {
@@ -467,15 +456,13 @@ export class GoogleMailManager implements MailManager {
             }
 
             // Only store attachment metadata, not the actual attachment data
-            const attachmentParts = message.payload?.parts
-              ? this.findAttachments(message.payload.parts)
-              : [];
+            const attachmentParts = this.findAttachments(message.payload ? [message.payload] : []);
 
-            const attachments = attachmentParts.map((part) => ({
+            const attachments = attachmentParts.map((part, index) => ({
               filename: part.filename || '',
               mimeType: part.mimeType || '',
               size: Number(part.body?.size || 0),
-              attachmentId: part.body?.attachmentId || '',
+              attachmentId: this.attachmentPartId(message.id ?? '', part, index),
               headers:
                 part.headers?.map((h) => ({
                   name: h.name ?? '',
@@ -533,6 +520,31 @@ export class GoogleMailManager implements MailManager {
       async () => {
         const res = await this.gmail.users.messages.delete({ userId: 'me', id });
         return res.data;
+      },
+      { id },
+    );
+  }
+  public deleteThread(id: string): Promise<void> {
+    return this.withErrorHandler(
+      'deleteThread',
+      async () => {
+        try {
+          await this.gmail.users.threads.delete({
+            userId: 'me',
+            id,
+            quotaUser: this.getQuotaUser(),
+          });
+        } catch (error) {
+          // A repeat request can finish local cleanup after Gmail already deleted the thread.
+          if (
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            String(error.code) === '404'
+          )
+            return;
+          throw error;
+        }
       },
       { id },
     );
@@ -1434,6 +1446,104 @@ export class GoogleMailManager implements MailManager {
     }
   }
 
+  private async resolveInlineImages(
+    payload: gmail_v1.Schema$MessagePart | null | undefined,
+    messageId: string | null | undefined,
+    html: string,
+    budget: { bytes: number; images: number },
+    fetchAttachment: (messageId: string, attachmentId: string) => Promise<string>,
+  ): Promise<string> {
+    if (!payload || !/cid:/i.test(html)) return html;
+    const $ = cheerio.load(html);
+    const cidFromSource = (source: string) => {
+      if (!/^cid:/i.test(source.trim())) return null;
+      try {
+        return decodeURIComponent(source.trim().slice(4)).replace(/^<|>$/g, '').trim();
+      } catch {
+        return null;
+      }
+    };
+    const references = new Map<string, number>();
+    $('img[src]').each((_, element) => {
+      const cid = cidFromSource($(element).attr('src') ?? '');
+      if (cid) references.set(cid, (references.get(cid) ?? 0) + 1);
+    });
+    if (!references.size) return html;
+    const parts = new Map<string, gmail_v1.Schema$MessagePart>();
+    const queue = [{ part: payload, depth: 0 }];
+    for (let index = 0; index < queue.length && index < 512; index++) {
+      const entry = queue[index];
+      if (!entry) continue;
+      const { part, depth } = entry;
+      const cid = part.headers
+        ?.find((header) => header.name?.toLowerCase() === 'content-id')
+        ?.value?.trim()
+        .replace(/^<|>$/g, '')
+        .trim();
+      if (cid && references.has(cid) && !parts.has(cid)) parts.set(cid, part);
+      if (depth < 20 && part.mimeType !== 'message/rfc822') {
+        for (const child of (part.parts ?? []).slice(0, 512 - queue.length)) {
+          queue.push({ part: child, depth: depth + 1 });
+        }
+      }
+    }
+    let messageBytes = 2 * MAX_INLINE_IMAGE_BYTES;
+    let messageImages = 20;
+    const images = new Map<string, string>();
+    for (const [cid, count] of references) {
+      const part = parts.get(cid);
+      if (!part || !/^image\/(?:png|jpe?g|gif|webp|avif)$/i.test(part.mimeType ?? '')) continue;
+      const size = part.body?.size;
+      if (size != null && (!Number.isFinite(size) || size < 0 || size > MAX_INLINE_IMAGE_BYTES))
+        continue;
+      const reserved = (size || MAX_INLINE_IMAGE_BYTES) * count;
+      if (
+        count > messageImages ||
+        count > budget.images ||
+        reserved > messageBytes ||
+        reserved > budget.bytes
+      )
+        continue;
+      // Reserve before awaiting: messages share this budget and fetch at most four parts at once.
+      messageImages -= count;
+      budget.images -= count;
+      messageBytes -= reserved;
+      budget.bytes -= reserved;
+      let image: ReturnType<typeof inlineImageDataUrl> = null;
+      try {
+        const data =
+          part.body?.data ||
+          (messageId && part.body?.attachmentId
+            ? await fetchAttachment(messageId, part.body.attachmentId)
+            : '');
+        image = inlineImageDataUrl(part.mimeType ?? '', data);
+      } catch {
+        // The renderer shows an unavailable placeholder for unresolved CID references.
+      }
+      messageBytes += reserved;
+      budget.bytes += reserved;
+      const actualBytes = (image?.bytes ?? 0) * count;
+      if (image && actualBytes <= messageBytes && actualBytes <= budget.bytes) {
+        messageBytes -= actualBytes;
+        budget.bytes -= actualBytes;
+        images.set(cid, image.url);
+      }
+    }
+    $('img[src]').each((_, element) => {
+      const cid = cidFromSource($(element).attr('src') ?? '');
+      const image = cid ? images.get(cid) : undefined;
+      if (image) $(element).attr('src', image);
+    });
+    return $.html();
+  }
+
+  private attachmentPartId(messageId: string, part: gmail_v1.Schema$MessagePart, index: number) {
+    return (
+      part.body?.attachmentId ||
+      (part.partId ? `part:${messageId}:id:${part.partId}` : `part:${messageId}:index:${index}`)
+    );
+  }
+
   private findAttachments(parts: gmail_v1.Schema$MessagePart[]): gmail_v1.Schema$MessagePart[] {
     let results: gmail_v1.Schema$MessagePart[] = [];
 
@@ -1449,14 +1559,8 @@ export class GoogleMailManager implements MailManager {
         }
       }
 
-      if (part.parts && Array.isArray(part.parts)) {
+      if (part.parts && Array.isArray(part.parts) && part.mimeType !== 'message/rfc822') {
         results = results.concat(this.findAttachments(part.parts));
-      }
-
-      if (part.body?.attachmentId && part.mimeType === 'message/rfc822') {
-        if (part.filename && part.filename.length > 0) {
-          results.push(part);
-        }
       }
     }
 
@@ -1473,10 +1577,15 @@ export class GoogleMailManager implements MailManager {
     }
 
     const userLabels = await this.getUserLabels();
-    const existing = userLabels.find((l) => l.name?.toLowerCase() === labelName.toLowerCase());
+    const existing = userLabels.find(
+      (label) => label.id === labelName || label.name?.toLowerCase() === labelName.toLowerCase(),
+    );
     if (existing && existing.id) {
       this.labelIdCache[labelName] = existing.id;
       return existing.id;
+    }
+    if (labelName.startsWith('Label_')) {
+      throw new Error('This Gmail label no longer exists. Refresh labels and try again.');
     }
     const prettifiedName = labelName.charAt(0).toUpperCase() + labelName.slice(1).toLowerCase();
     await this.createLabel({ name: prettifiedName });

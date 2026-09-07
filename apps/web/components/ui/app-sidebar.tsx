@@ -1,23 +1,17 @@
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-  DialogTrigger,
-} from '@/components/ui/dialog';
 import { Sidebar, SidebarContent, SidebarFooter, SidebarHeader } from '@/components/ui/sidebar';
 import { navigationConfig, bottomNavItems } from '@/config/navigation';
+import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useAIFullScreen } from '@/hooks/use-ai-sidebar';
 import { useSidebar } from '@/components/ui/sidebar';
 import { CreateEmail } from '../create/create-email';
+import { useSettings } from '@/hooks/use-settings';
 // import { useMutation } from '@tanstack/react-query';
 import { PencilCompose, X } from '../icons/icons';
 import { useBilling } from '@/hooks/use-billing';
 import { useIsMobile } from '@/hooks/use-mobile';
-import React, { useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { useSession } from '@/lib/auth-client';
-import { useSettings } from '@/hooks/use-settings';
 import { useStats } from '@/hooks/use-stats';
 import { useLocation } from 'react-router';
 // import { useTRPC } from '@/providers/query-provider';
@@ -27,7 +21,6 @@ import { m } from '@/paraglide/messages';
 // import { Video } from 'lucide-react';
 import { NavUser } from './nav-user';
 import { NavMain } from './nav-main';
-import { useQueryState } from 'nuqs';
 // import { toast } from 'sonner';
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
@@ -94,7 +87,11 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   }, [location.pathname, stats, showUnreadBadge]);
 
   const showComposeButton = currentSection === 'mail';
-  const { state } = useSidebar();
+  const { state, openMobile, setOpenMobile } = useSidebar();
+  const [isComposeOpen] = useQueryState('isComposeOpen');
+  useEffect(() => {
+    if (isComposeOpen && openMobile) setOpenMobile(false);
+  }, [isComposeOpen, openMobile, setOpenMobile]);
 
   //   const handleCreateMeet = async () => {
   //     try {
@@ -111,6 +108,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
 
   return (
     <div>
+      <CreateEmail />
       {!isFullScreen && (
         <Sidebar
           collapsible="icon"
@@ -192,50 +190,53 @@ function ComposeButton() {
   const { state } = useSidebar();
   const isMobile = useIsMobile();
 
-  const [dialogOpen, setDialogOpen] = useQueryState('isComposeOpen');
-  const [, setDraftId] = useQueryState('draftId');
-  const [, setTo] = useQueryState('to');
-  const [, setActiveReplyId] = useQueryState('activeReplyId');
-  const [, setMode] = useQueryState('mode');
+  const [, setComposeState] = useQueryStates({
+    isComposeOpen: parseAsString,
+    draftId: parseAsString,
+    composeSession: parseAsString,
+    threadId: parseAsString,
+    activeReplyId: parseAsString,
+    mode: parseAsString,
+    to: parseAsString,
+    subject: parseAsString,
+    body: parseAsString,
+    cc: parseAsString,
+    bcc: parseAsString,
+  });
 
-  const handleOpenChange = async (open: boolean) => {
-    if (!open) {
-      setDialogOpen(null);
-    } else {
-      setDialogOpen('true');
-    }
-    setDraftId(null);
-    setTo(null);
-    setActiveReplyId(null);
-    setMode(null);
+  const openNewEmail = () => {
+    return setComposeState({
+      isComposeOpen: 'true',
+      draftId: null,
+      composeSession: crypto.randomUUID(),
+      threadId: null,
+      activeReplyId: null,
+      mode: null,
+      to: null,
+      subject: null,
+      body: null,
+      cc: null,
+      bcc: null,
+    });
   };
   return (
-    <Dialog open={!!dialogOpen} onOpenChange={handleOpenChange}>
-      <DialogTrigger asChild>
-        <button
-          type="button"
-          className="bg-mainBlue hover:bg-mainBlue/90 duration-(--motion-duration-fast) ease-(--motion-easing-standard) relative mb-1 inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1 self-stretch overflow-hidden rounded-full transition-all dark:border-none"
-        >
-          {state === 'collapsed' && !isMobile ? (
-            <PencilCompose className="mt-0.5 fill-white text-black" />
-          ) : (
-            <div className="flex items-center justify-center gap-2.5 pl-0.5 pr-1">
-              <PencilCompose className="fill-white" />
-              <div className="justify-start text-sm leading-none text-white">
-                {m['common.commandPalette.commands.newEmail']()}
-              </div>
+    <>
+      <button
+        type="button"
+        onClick={() => void openNewEmail()}
+        className="bg-mainBlue hover:bg-mainBlue/90 duration-(--motion-duration-fast) ease-(--motion-easing-standard) relative mb-1 inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1 self-stretch overflow-hidden rounded-full transition-all dark:border-none"
+      >
+        {state === 'collapsed' && !isMobile ? (
+          <PencilCompose className="mt-0.5 fill-white text-black" />
+        ) : (
+          <div className="flex items-center justify-center gap-2.5 pl-0.5 pr-1">
+            <PencilCompose className="fill-white" />
+            <div className="justify-start text-sm leading-none text-white">
+              {m['common.commandPalette.commands.newEmail']()}
             </div>
-          )}
-        </button>
-      </DialogTrigger>
-
-      <DialogContent className="bg-background h-screen w-screen max-w-none border-none p-0 shadow-none">
-        <DialogTitle className="sr-only">Compose email</DialogTitle>
-        <DialogDescription className="sr-only">
-          Compose a new email message with recipients, subject, body, and attachments.
-        </DialogDescription>
-        <CreateEmail />
-      </DialogContent>
-    </Dialog>
+          </div>
+        )}
+      </button>
+    </>
   );
 }

@@ -75,3 +75,21 @@ under Upcoming. Home includes overdue tasks before today's work.
 
 See the [comparison and screenshot evidence](audits/web-parity-2026-09-06.md) for
 verified behavior and remaining backend/native limits.
+
+## Web mail safety (2026-09-06)
+
+Thread identities include their account in the web UI. Backend scope validation
+resolves owned accounts and strips the UI wrapper before calling the provider.
+Root cache persistence and Undo records are bound to the signed-in user. Compose
+uses one guarded Sheet. Draft changes save in order and failed sends retain text.
+
+Outbox lists pending, sending, sent, cancelled and uncertain delivery records from
+one fixed account Durable Object. The provider call runs once after a saved state
+reservation. Uncertain delivery requires checking Sent instead of an automatic
+resend. Label rules add approved custom labels without removing Inbox or manual
+labels. Email HTML uses a scriptless frame with explicit remote-image permission.
+
+Calendar edits preserve account and occurrence identity, merge guest changes with
+provider conflict checks, support self RSVP, and retain forms on write failure.
+See the [replacement assessment](audits/notion-mail-replacement-2026-09-06.md) for
+feature limits and the required real provider acceptance run.

@@ -1,4 +1,5 @@
-import { trpcClient } from '@/providers/query-provider';
+import { getScopedTRPCClient } from '@/providers/query-provider';
+import { parseThreadIdentity } from '@zero/shared';
 import { LABELS, FOLDERS } from '@/lib/utils';
 
 export type ThreadDestination = 'inbox' | 'archive' | 'spam' | 'bin' | 'snoozed' | null;
@@ -8,6 +9,7 @@ export interface MoveThreadOptions {
   threadIds: string[];
   currentFolder: FolderLocation;
   destination: ThreadDestination;
+  connectionId?: string | null;
 }
 
 export function isActionAvailable(folder: FolderLocation, action: ThreadDestination): boolean {
@@ -46,7 +48,25 @@ export function getAvailableActions(folder: FolderLocation): ThreadDestination[]
   return allPossibleActions.filter((action) => isActionAvailable(folder, action));
 }
 
-export async function moveThreadsTo({ threadIds, currentFolder, destination }: MoveThreadOptions) {
+/** Split before sending so provider IDs cannot cross account boundaries. */
+export function groupThreadIds(threadIds: string[], fallbackConnectionId: string | null = null) {
+  const groups = new Map<string | null, string[]>();
+  for (const value of threadIds) {
+    const identity = parseThreadIdentity(value);
+    const connectionId = identity.connectionId ?? fallbackConnectionId;
+    const group = groups.get(connectionId) ?? [];
+    group.push(identity.threadId);
+    groups.set(connectionId, group);
+  }
+  return groups;
+}
+
+export async function moveThreadsTo({
+  threadIds,
+  currentFolder,
+  destination,
+  connectionId = null,
+}: MoveThreadOptions) {
   try {
     if (!threadIds.length) return;
     const isInInbox = currentFolder === FOLDERS.INBOX || !currentFolder;
@@ -98,11 +118,18 @@ export async function moveThreadsTo({ threadIds, currentFolder, destination }: M
       return;
     }
 
-    return trpcClient.mail.modifyLabels.mutate({
-      threadId: threadIds,
-      addLabels: addLabel ? [addLabel] : [],
-      removeLabels: removeLabel ? [removeLabel] : [],
-    });
+    const results = await Promise.allSettled(
+      [...groupThreadIds(threadIds, connectionId)].map(([accountId, ids]) =>
+        getScopedTRPCClient(accountId).mail.modifyLabels.mutate({
+          threadId: ids,
+          addLabels: addLabel ? [addLabel] : [],
+          removeLabels: removeLabel ? [removeLabel] : [],
+        }),
+      ),
+    );
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure?.status === 'rejected') throw failure.reason;
+    return results.map((result) => (result.status === 'fulfilled' ? result.value : undefined));
   } catch (error) {
     console.error(`Error moving thread(s):`, error);
     throw error;

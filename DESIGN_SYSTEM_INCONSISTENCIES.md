@@ -56,7 +56,7 @@ iOS callers route through `AccentPreference.color` / `AppTheme.Accents.<name>`. 
 
 **Before:** Web relied on raw Tailwind classes (`gap-1`, `gap-2`). Values matched iOS / macOS Spacing scale but were not exposed as semantic tokens.
 
-**After:** `--space-xs / sm / md / lg / xl / 2xl` CSS custom properties on `:root` mirror the iOS / macOS Spacing scale (4 / 8 / 12 / 16 / 24 / 32 px). Exposed via Tailwind v4 `@theme inline` as `--spacing-*` so `p-md`, `gap-xl`, `mt-2xl` resolve to the aligned scale.
+**After:** `--space-xs / sm / md / lg / xl / 2xl` CSS custom properties on `:root` mirror the iOS / macOS Spacing scale (4 / 8 / 12 / 16 / 24 / 32 px). Exposed via Tailwind v4 `@theme inline` as `--spacing-space-*`, so `p-space-md`, `gap-space-xl` and `mt-space-2xl` use the aligned scale. On 2026-09-06, the aliases gained the `space` prefix: the old `--spacing-xl` overrode `max-w-xl` and crushed dialogs to 24px. Native spacing values are unchanged.
 
 ### ✅ Token naming semantic aliases on web
 

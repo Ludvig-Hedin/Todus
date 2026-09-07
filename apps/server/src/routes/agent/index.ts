@@ -25,12 +25,32 @@ import {
   type DB,
 } from './db';
 import {
+  connectionToDriver,
+  findLegacyConnectionById,
+  getZeroSocketAgent,
+  isMissingConnectionColorError,
+  reSyncThread,
+} from '../../lib/server-utils';
+import {
+  getCachedMemories,
+  formatMemoriesForPrompt,
+  addMemories,
+  invalidateMemoryCache,
+  preloadMemories,
+} from '../../lib/mem0';
+import {
   appendResponseMessages,
   createDataStreamResponse,
   generateText,
   streamText,
   type StreamTextOnFinishCallback,
 } from 'ai';
+import type {
+  IGetThreadResponse,
+  IGetThreadsResponse,
+  MailManager,
+  ThreadSummary,
+} from '../../lib/driver/types';
 import {
   IncomingMessageType,
   OutgoingMessageType,
@@ -45,8 +65,13 @@ import {
 } from '../../types';
 import { generateWhatUserCaresAbout, type UserTopic } from '../../lib/analyze/interests';
 import { DurableObjectOAuthClientProvider } from 'agents/mcp/do-oauth-client-provider';
+import { MailDeliveryStore, type DeliveryRecord } from '../../lib/mail-delivery-store';
 import { AiChatPrompt, GmailSearchAssistantSystemPrompt } from '../../lib/prompts';
+import { resolveModel, type AIProvider } from '../../lib/ai-model-resolver';
+import { getSharedAIProfilePromptForUser } from '../../lib/ai-profile';
+import { injectMentionContextIntoMessages } from '../../lib/mentions';
 import { Migratable, Queryable, Transfer } from 'dormroom';
+import { toAttachmentFiles } from '../../lib/attachments';
 import type { CreateDraftData } from '../../lib/schemas';
 import { drizzle } from 'drizzle-orm/durable-sqlite';
 import { getPrompt } from '../../pipelines.effect';
@@ -56,45 +81,20 @@ import { ToolOrchestrator } from './orchestrator';
 import { eq, desc, isNotNull } from 'drizzle-orm';
 import migrations from './db/drizzle/migrations';
 import { getPromptName } from '../../pipelines';
+import type { MentionRef } from '@zero/shared';
 import { connection } from '../../db/schema';
 import type { WSMessage } from 'partyserver';
 import { tools as authTools } from './tools';
 import { processToolCalls } from './utils';
-import { createDb } from '../../db';
-import type { Message } from 'ai';
-import { create } from './db';
-// anthropic import removed — model resolution now handled by ai-model-resolver.ts
-import { google } from '@ai-sdk/google';
-import {
-  connectionToDriver,
-  findLegacyConnectionById,
-  getZeroSocketAgent,
-  isMissingConnectionColorError,
-  reSyncThread,
-} from '../../lib/server-utils';
-import {
-  getCachedMemories,
-  formatMemoriesForPrompt,
-  addMemories,
-  invalidateMemoryCache,
-  preloadMemories,
-} from '../../lib/mem0';
-import { injectMentionContextIntoMessages } from '../../lib/mentions';
-import type { MentionRef } from '@zero/shared';
-import type {
-  IGetThreadResponse,
-  IGetThreadsResponse,
-  MailManager,
-  ThreadSummary,
-} from '../../lib/driver/types';
 import { type ZeroEnv } from '../../env';
 import { type Connection } from 'agents';
-import { resolveModel, type AIProvider } from '../../lib/ai-model-resolver';
+import { google } from '@ai-sdk/google';
 import * as schema from './db/schema';
 import { threads } from './db/schema';
 import { Effect, pipe } from 'effect';
-// groq import removed — model resolution now handled by ai-model-resolver.ts
-import { getSharedAIProfilePromptForUser } from '../../lib/ai-profile';
+import { createDb } from '../../db';
+import type { Message } from 'ai';
+import { create } from './db';
 
 const decoder = new TextDecoder();
 const maxCount = 20;
@@ -656,6 +656,39 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
       throw new Error('No driver available');
     }
     return this.driver.normalizeIds(ids);
+  }
+
+  async prepareDelivery(input: Omit<DeliveryRecord, 'status' | 'createdAt' | 'updatedAt'>) {
+    return new MailDeliveryStore(this.ctx.storage).prepare(input);
+  }
+
+  async getDeliveryStatus(messageId: string) {
+    return new MailDeliveryStore(this.ctx.storage).get(messageId);
+  }
+
+  async listDeliveries(before?: string) {
+    return new MailDeliveryStore(this.ctx.storage).list(before);
+  }
+
+  async cancelDelivery(messageId: string) {
+    return new MailDeliveryStore(this.ctx.storage).cancel(messageId);
+  }
+
+  async deliverMail(
+    messageId: string,
+    fingerprint: string,
+    payload: IOutgoingMessage & { draftId?: string },
+  ) {
+    if (!this.driver) await this.setupAuth();
+    if (!this.driver) throw new Error('The sending account is unavailable.');
+    const { draftId, ...mail } = payload;
+    const ready = {
+      ...mail,
+      attachments: toAttachmentFiles(mail.attachments),
+    } as unknown as IOutgoingMessage;
+    return new MailDeliveryStore(this.ctx.storage).deliver(messageId, fingerprint, () =>
+      draftId ? this.sendDraft(draftId, ready) : this.create(ready),
+    );
   }
 
   async sendDraft(id: string, data: IOutgoingMessage) {
@@ -1414,8 +1447,23 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
     }
   }
 
-  async modifyThreadLabelsInDB(threadId: string, addLabels: string[], removeLabels: string[]) {
+  // User actions reach the provider first. History ingestion passes false to avoid replaying it.
+  async modifyThreadLabelsInDB(
+    threadId: string,
+    addLabels: string[],
+    removeLabels: string[],
+    syncProvider = true,
+  ) {
     try {
+      if (syncProvider && (!this.driver || !this.connection)) await this.setupAuth();
+      if (syncProvider && this.connection?.providerId === 'google') {
+        const localOnly = new Set(['SNOOZED', 'MUTE']);
+        const providerAdd = addLabels.filter((label) => !localOnly.has(label));
+        const providerRemove = removeLabels.filter((label) => !localOnly.has(label));
+        if (providerAdd.length || providerRemove.length) {
+          await this.modifyLabels([threadId], providerAdd, providerRemove);
+        }
+      }
       const currentLabelsData = await getThreadLabels(this.db, threadId);
       const currentLabels = currentLabelsData.map((l) => l.id);
 

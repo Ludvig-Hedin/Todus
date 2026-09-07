@@ -70,6 +70,7 @@ import { useTRPC } from '@/providers/query-provider';
 import { Textarea } from '@/components/ui/textarea';
 import { useMutation } from '@tanstack/react-query';
 import { useThreadNotes } from '@/hooks/use-notes';
+import { parseThreadIdentity } from '@zero/shared';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -241,7 +242,13 @@ function SortableNote({
   );
 }
 
-export function NotesPanel({ threadId, open, onOpenChange, showTrigger = true }: NotesPanelProps) {
+export function NotesPanel({
+  threadId: selectedThreadId,
+  open,
+  onOpenChange,
+  showTrigger = true,
+}: NotesPanelProps) {
+  const threadId = parseThreadIdentity(selectedThreadId).threadId;
   const {
     data: { notes },
     refetch,
@@ -862,17 +869,19 @@ export function NotesPanel({ threadId, open, onOpenChange, showTrigger = true }:
               <DialogContent showOverlay className="max-w-sm">
                 <DialogHeader>
                   <DialogTitle>{m['common.notes.deleteConfirm']()}</DialogTitle>
-                  <DialogDescription>{m['common.notes.deleteConfirmDescription']()}</DialogDescription>
+                  <DialogDescription>
+                    {m['common.notes.deleteConfirmDescription']()}
+                  </DialogDescription>
                 </DialogHeader>
 
-                  <DialogFooter className="gap-2">
-                    <Button variant="ghost" onClick={() => setNoteToDelete(null)}>
-                      {m['common.actions.cancel']()}
-                    </Button>
-                    <Button variant="destructive" onClick={() => void handleConfirmDeleteNote()}>
-                      {m['common.notes.actions.delete']()}
-                    </Button>
-                  </DialogFooter>
+                <DialogFooter className="gap-2">
+                  <Button variant="ghost" onClick={() => setNoteToDelete(null)}>
+                    {m['common.actions.cancel']()}
+                  </Button>
+                  <Button variant="destructive" onClick={() => void handleConfirmDeleteNote()}>
+                    {m['common.notes.actions.delete']()}
+                  </Button>
+                </DialogFooter>
               </DialogContent>
             </Dialog>
           </div>

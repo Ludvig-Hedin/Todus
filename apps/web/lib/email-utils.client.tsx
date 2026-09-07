@@ -4,7 +4,13 @@ import { trpcClient } from '@/providers/query-provider';
 import { renderToString } from 'react-dom/server';
 import type { ParsedMessage } from '@/types';
 
-export const handleUnsubscribe = async ({ emailData }: { emailData: ParsedMessage }) => {
+export const handleUnsubscribe = async ({
+  emailData,
+  client = trpcClient,
+}: {
+  emailData: ParsedMessage;
+  client?: typeof trpcClient;
+}) => {
   try {
     if (emailData.listUnsubscribe) {
       const listUnsubscribeAction = getListUnsubscribeAction({
@@ -14,7 +20,7 @@ export const handleUnsubscribe = async ({ emailData }: { emailData: ParsedMessag
       if (listUnsubscribeAction) {
         switch (listUnsubscribeAction.type) {
           case 'get':
-            window.open(listUnsubscribeAction.url, '_blank');
+            window.open(listUnsubscribeAction.url, '_blank', 'noopener,noreferrer');
             break;
           case 'post':
             const controller = new AbortController();
@@ -36,7 +42,7 @@ export const handleUnsubscribe = async ({ emailData }: { emailData: ParsedMessag
             clearTimeout(timeoutId);
             return true;
           case 'email':
-            await trpcClient.mail.send.mutate({
+            const result = await client.mail.send.mutate({
               to: [
                 {
                   email: listUnsubscribeAction.emailAddress,
@@ -48,6 +54,8 @@ export const handleUnsubscribe = async ({ emailData }: { emailData: ParsedMessag
                 : 'Unsubscribe Request',
               message: 'Todus sent this email to unsubscribe from this mailing list.',
             });
+            if (!result.success)
+              throw new Error(result.error || 'Unsubscribe email could not be sent.');
             return true;
         }
         // track('Unsubscribe', {

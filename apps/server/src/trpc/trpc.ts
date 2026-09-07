@@ -1,10 +1,12 @@
 import {
   findLegacyConnections,
+  findLegacyConnection,
   getActiveConnection,
   getZeroDB,
   isMissingConnectionColorError,
 } from '../lib/server-utils';
 import { Ratelimit, type RatelimitConfig } from '@upstash/ratelimit';
+import { resolveMailRequestScope } from '../lib/mail-request-scope';
 import { createLoggingMiddleware } from '../lib/trpc-logging';
 import type { HonoContext, HonoVariables } from '../ctx';
 import { getConnInfo } from 'hono/cloudflare-workers';
@@ -70,7 +72,18 @@ export const privateProcedure = publicProcedure.use(async ({ ctx, next }) => {
   return next({ ctx: { ...ctx, sessionUser: ctx.sessionUser } });
 });
 
-export const activeConnectionProcedure = privateProcedure.use(async ({ ctx, next }) => {
+const scopedConnectionProcedure = privateProcedure
+  .use(async ({ ctx, path, getRawInput, next }) => {
+    const rawScope = ctx.c.req.query('connectionId');
+    if (rawScope !== undefined && (!rawScope.trim() || rawScope.length > 256)) {
+      throw new TRPCError({ code: 'BAD_REQUEST', message: 'Invalid mail account.' });
+    }
+    const mailScope = resolveMailRequestScope(path, await getRawInput(), rawScope);
+    return next({ ctx: { ...ctx, mailScope } });
+  })
+  .use(async ({ ctx, next }) => next({ getRawInput: async () => ctx.mailScope.input }));
+
+export const activeConnectionProcedure = scopedConnectionProcedure.use(async ({ ctx, next }) => {
   const { addRequestSpan, completeRequestSpan } = await import('../lib/trace-context');
 
   // Start connection validation span
@@ -86,7 +99,15 @@ export const activeConnectionProcedure = privateProcedure.use(async ({ ctx, next
   );
 
   try {
-    const activeConnection = await getActiveConnection();
+    const requestedId = ctx.mailScope.connectionId;
+    const activeConnection = requestedId
+      ? await (await getZeroDB(ctx.sessionUser.id))
+          .findUserConnection(requestedId)
+          .catch(async (error) => {
+            if (!isMissingConnectionColorError(error)) throw error;
+            return findLegacyConnection(ctx.sessionUser.id, requestedId);
+          })
+      : await getActiveConnection();
 
     if (!activeConnection) {
       throw new TRPCError({

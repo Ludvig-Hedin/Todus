@@ -329,7 +329,7 @@ export default function CategoriesSettingsPage() {
       id: `custom-${crypto.randomUUID()}`,
       name: 'New Category',
       searchValue: '',
-      order: categories.length,
+      order: Math.max(-1, ...categories.map((category) => category.order)) + 1,
       isDefault: false,
     };
     setCategories([...categories, newCategory]);
