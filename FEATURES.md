@@ -383,7 +383,7 @@ All routers live under [apps/server/src/trpc/routes/](apps/server/src/trpc/route
 
 #### `calendar` — [calendar.ts](apps/server/src/trpc/routes/calendar.ts)
 
-`calendars` (list), `events` (per-calendar), `eventsMulti` (across calendars), `createEvent`, `updateEvent`, `deleteEvent`, `respondToEvent`. Web guest edits use conflict checks and notifications; RSVP updates only the connected attendee.
+`calendars` / `calendarsMulti` (complete discovery), `freeBusy` (checked availability), `events` (per-calendar), `eventsMulti` (across calendars), `createEvent`, `updateEvent`, `deleteEvent`, `respondToEvent`. Web guest edits use conflict checks and notifications; RSVP updates only the connected attendee. Composer availability checks selected owned Google calendars over 7 or 14 days, uses the settings timezone and weekday work hours, then rechecks up to five times before inserting text. It does not book an event.
 
 #### `meet` — [meet.ts](apps/server/src/trpc/routes/meet.ts)
 | Procedure | Purpose |

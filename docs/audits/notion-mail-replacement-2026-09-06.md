@@ -61,7 +61,7 @@ Notion reference groups are linked below the table so each feature can be checke
 | AI reply writing                                   | Draft and quick reply help                | Existing previews and separate user Send action                        | Present; reply quality needs real examples                            |
 | Snippets / templates                               | Named slash snippets with reusable fields | Searchable templates insert at cursor, retain filled fields            | Partial; named slash shortcut parity absent                           |
 | Notion page context                                | AI can use linked Notion context          | Todus docs/tasks context differs                                       | Not a direct replacement                                              |
-| Mail meeting scheduling                            | Availability and booking workflow         | Calendar navigation and event creation                                 | Partial; availability insertion/booking links missing                 |
+| Mail meeting scheduling                            | Availability and booking workflow         | Selected-calendar availability inserted into compose or reply         | Added with fresh recheck; public booking links missing                 |
 | Calendar day/week/month/year/agenda                | Calendar integration                      | Existing views, corrected ranges and multi-day spans                   | Present; source and local UI evidence                                 |
 | Secondary calendars / account identity             | Calendar integration                      | Per-account discovery and writes                                       | Repaired                                                              |
 | Guests and RSVP                                    | Standard calendar need                    | Guest list edits, notifications, self RSVP, conflict checks            | Added; real invite/update/cancel unverified                           |
@@ -257,7 +257,7 @@ Before the CEO switches, prove these on a dedicated Google test account:
 ## Remaining product gaps
 
 Notion's historical relabel preview, correction learning, arbitrary custom views,
-availability insertion, booking links, named slash snippets and Notion-context import
+booking links, named slash snippets and Notion-context import
 remain distinct missing features. Device-local signatures, default-account Drafts,
 native bookmark account handling and limited alias RSVP need clear product expectations.
 These are not hidden behind a “ready” label.
@@ -265,3 +265,29 @@ These are not hidden behind a “ready” label.
 Owner decision at the release boundary: designate the Google acceptance account and
 permit test mail/calendar writes plus the reviewed release route. The code and evidence
 should be concrete before that request. The boss's mailbox must not be the test fixture.
+
+
+## Availability insertion, September 7
+
+The composer now offers meeting times from selected Google calendars. It reads every
+selected calendar, uses the chosen settings timezone, and offers weekday slots from
+09:00 to 17:00 for 15, 30, 45 or 60 minutes over the next 7 or 14 days. These defaults
+are explicit. Up to five selected times are checked again and inserted as text at the
+original cursor only if the draft and signed-in owner still match. No event is booked.
+
+Unknown accounts, missing tokens, incomplete discovery pages, missing free/busy
+calendars, provider errors and invalid busy intervals fail visibly. The source review
+caught the shared dialog's opt-in panel styling; the new dialog now uses it.
+
+Intercepted browser evidence: two selected times preserved existing reply text and
+inserted the timezone; initial selection and insertion caused two free/busy reads.
+A new busy interval refused insertion and left the draft unchanged. A provider error
+showed an error with no suggested times. Changing meeting length cleared the prior
+selection. A draft edit made while the picker was open refused insertion and preserved
+the edit. The 375 px dialog had no horizontal overflow. These are fake-provider UI
+checks, not evidence of a Google request or a real booking. Source tests were added
+for complete-result checks, half-open overlaps, work hours and Stockholm clock changes;
+they were not run under the shared-machine rule.
+
+Screenshots: [desktop picker](assets/notion-mail-2026-09-07/calendar-availability-desktop.png)
+and [phone conflict](assets/notion-mail-2026-09-07/calendar-availability-conflict-mobile.png).

@@ -14,6 +14,7 @@
  *     (optional `connectionId` targets a specific user-owned connection's calendar)
  */
 import { activeConnectionProcedure, multiConnectionProcedure, router } from '../trpc';
+import { freeBusyInputSchema, readFreeBusyResult } from './calendar-free-busy';
 import { collectAllPages } from './calendar-pagination';
 import { getZeroDB } from '../../lib/server-utils';
 import { OAuth2Client } from 'google-auth-library';
@@ -131,11 +132,17 @@ export async function calendarFetchAllPages<T>(
       maxItems,
       onRepeatedToken: () => {
         onIncomplete?.();
-        console.error(`[calendar] Repeated page token for ${path}; returning collected results`);
+        throw new TRPCError({
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'Calendar results are incomplete. Try again.',
+        });
       },
       onPageCap: () => {
         onIncomplete?.();
-        console.warn(`[calendar] Pagination capped at ${maxPages} pages for ${path}`);
+        throw new TRPCError({
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'Calendar results exceeded the safe page limit.',
+        });
       },
     },
   );
@@ -422,16 +429,7 @@ export const calendarRouter = router({
         .optional(),
     )
     .query(async ({ ctx, input }) => {
-      const { activeConnection } = ctx;
-
-      // Resolve the target connection. `findUserConnection` is user-scoped, so a
-      // client can only ever read its own connections (no IDOR).
-      let targetConnection = activeConnection;
-      if (input?.connectionId && input.connectionId !== activeConnection.id) {
-        const db = await getZeroDB(ctx.sessionUser.id);
-        const found = await db.findUserConnection(input.connectionId);
-        if (found) targetConnection = found;
-      }
+      const targetConnection = await resolveTargetConnection(ctx, input?.connectionId);
 
       if (targetConnection.providerId !== 'google') {
         return { calendars: [], scopeMissing: false };
@@ -487,14 +485,17 @@ export const calendarRouter = router({
     )
     .query(async ({ ctx, input }) => {
       const { connections } = ctx;
+      if (
+        input?.connectionIds?.some((id) => !connections.some((connection) => connection.id === id))
+      ) {
+        throw new TRPCError({ code: 'NOT_FOUND', message: 'Selected calendar account not found.' });
+      }
 
       const targetConnections = input?.connectionIds
         ? connections.filter((c) => input.connectionIds!.includes(c.id))
         : connections;
 
-      const googleConnections = targetConnections.filter(
-        (c) => c.providerId === 'google' && c.refreshToken,
-      );
+      const googleConnections = targetConnections.filter((c) => c.providerId === 'google');
 
       type CalendarGroup = {
         connectionId: string;
@@ -513,8 +514,10 @@ export const calendarRouter = router({
 
       const results = await Promise.allSettled(
         googleConnections.map(async (conn): Promise<CalendarGroup> => {
-          const auth = buildAuthClient(conn.refreshToken!);
           try {
+            if (!conn.refreshToken)
+              throw new Error('Reconnect this Google account to read its calendars.');
+            const auth = buildAuthClient(conn.refreshToken);
             const calendarItems = await calendarFetchAllPages<GCalCalendar>(
               auth,
               '/users/me/calendarList',
@@ -564,13 +567,70 @@ export const calendarRouter = router({
         if (result.status === 'fulfilled') {
           if (result.value.scopeMissing) anyScopeMissing = true;
           groups.push(result.value);
-        }
-        // Rejected promises are unexpected here (the inner map catches everything),
-        // but if one slips through we simply omit that connection's group.
+        } else
+          throw new TRPCError({
+            code: 'INTERNAL_SERVER_ERROR',
+            message: 'Could not read all calendar accounts. Try again.',
+          });
       }
 
       return { groups, scopeMissing: anyScopeMissing };
     }),
+
+  /** Read every selected calendar before suggesting meeting times. No events are created. */
+  freeBusy: multiConnectionProcedure.input(freeBusyInputSchema).query(async ({ ctx, input }) => {
+    const selection = new Map<string, Set<string>>();
+    for (const account of input.accounts) {
+      const ids = selection.get(account.connectionId) ?? new Set<string>();
+      account.calendarIds.forEach((id) => ids.add(id));
+      if (ids.size > 50)
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'Select at most 50 calendars per account.',
+        });
+      selection.set(account.connectionId, ids);
+    }
+    // Validate the entire selection before making any provider calls.
+    const accounts = [...selection].map(([id, calendars]) => {
+      const connection = ctx.connections.find((item) => item.id === id);
+      if (!connection || connection.providerId !== 'google') {
+        throw new TRPCError({ code: 'NOT_FOUND', message: 'Selected Google account not found.' });
+      }
+      if (!connection.refreshToken) {
+        throw new TRPCError({
+          code: 'UNAUTHORIZED',
+          message: 'Reconnect the selected Google account.',
+        });
+      }
+      return { connection, calendarIds: [...calendars] };
+    });
+    const results = await Promise.all(
+      accounts.map(async ({ connection, calendarIds }) => {
+        const response = await calendarFetchJSON<unknown>(
+          buildAuthClient(connection.refreshToken!),
+          '/freeBusy',
+          {
+            method: 'POST',
+            body: {
+              timeMin: input.timeMin,
+              timeMax: input.timeMax,
+              calendarExpansionMax: 50,
+              items: calendarIds.map((id) => ({ id })),
+            },
+          },
+        );
+        try {
+          return readFreeBusyResult(response, calendarIds, input.timeMin, input.timeMax);
+        } catch (error) {
+          throw new TRPCError({
+            code: 'INTERNAL_SERVER_ERROR',
+            message: error instanceof Error ? error.message : 'Availability could not be checked.',
+          });
+        }
+      }),
+    );
+    return { busy: results.flat(), checkedAt: new Date().toISOString() };
+  }),
 
   /** Fetch calendar events from ALL connections in parallel — for unified calendar view */
   eventsMulti: multiConnectionProcedure

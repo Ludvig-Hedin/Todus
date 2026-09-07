@@ -43,7 +43,7 @@ All other files map 1:1 (`mail.ts`→`mail`, `docs.ts`→`docs`, …). `groups-c
 | `notes` | Per-thread notes |
 | `mentions` | @-mention resolution |
 | `avatar` / `bimi` | Sender avatars / BIMI brand logos |
-| `calendar` | Calendar events CRUD (Google) |
+| `calendar` | Calendar events CRUD, complete calendar discovery, and selected-calendar free/busy checks (Google) |
 | `tasks` / `folders` | Tasks + task folders / folder items |
 | `docs` | Docs/workspaces (Tiptap), tree |
 | `meet` | Meetings (Recall.ai bot, transcripts, media) |

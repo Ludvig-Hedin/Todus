@@ -66,6 +66,7 @@ import { compressImages } from '@/lib/image-compression';
 
 const shortcodeRegex = /:([a-zA-Z0-9_+-]+):/g;
 import { TemplateButton } from './template-button';
+import { AvailabilityButton } from './availability-button';
 
 type ThreadContent = {
   from: string;
@@ -1129,6 +1130,7 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
                 <Plus className="h-3 w-3 fill-[#9A9A9A]" />
                 <span className="hidden px-0.5 text-sm md:block">Add</span>
               </Button>
+              <AvailabilityButton editor={editor} />
               <TemplateButton
                 editor={editor}
                 open={isTemplateMenuOpen}
