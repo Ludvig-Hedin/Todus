@@ -1695,9 +1695,11 @@ export class GoogleMailManager implements MailManager {
     }
 
     const userLabels = await this.getUserLabels();
-    const existing = userLabels.find(
-      (label) => label.id === labelName || label.name?.toLowerCase() === labelName.toLowerCase(),
-    );
+    const existing =
+      userLabels.find((label) => label.id === labelName) ??
+      (labelName.startsWith('Label_')
+        ? undefined
+        : userLabels.find((label) => label.name?.toLowerCase() === labelName.toLowerCase()));
     if (existing && existing.id) {
       this.labelIdCache[labelName] = existing.id;
       return existing.id;

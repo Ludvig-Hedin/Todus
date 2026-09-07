@@ -8,6 +8,7 @@ import { OutgoingMessageType } from '../routes/agent/types';
 import type { InsertThread } from '../routes/agent/db';
 import { GoogleMailManager } from './driver/google';
 import type { gmail_v1 } from '@googleapis/gmail';
+import type { MailManager } from './driver/types';
 import { FOLDER_NAMES } from './utils';
 import type { ZeroEnv } from '../env';
 import { Effect } from 'effect';
@@ -38,10 +39,10 @@ async function forEachThread(ids: string[], action: (id: string) => Promise<void
 }
 
 /** Apply only provider reads. Replaying a page cannot send mail or replay historical label edits. */
-async function refreshThread(
+export async function refreshThread(
   connectionId: string,
   id: string,
-  driver: GoogleMailManager,
+  driver: Pick<MailManager, 'get'>,
   env: ZeroEnv,
 ) {
   let snapshot;
@@ -91,7 +92,7 @@ async function refreshThread(
   }
 }
 
-async function refreshState(connectionId: string, threadIds: string[]) {
+export async function refreshState(connectionId: string, threadIds: string[]) {
   const agent = await getZeroSocketAgent(connectionId);
   await agent.invalidateDoStateCache();
   await sendDoState(connectionId);

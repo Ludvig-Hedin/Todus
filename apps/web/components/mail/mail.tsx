@@ -22,21 +22,24 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { useActiveConnection, useConnections } from '@/hooks/use-connections';
 import { useConnectionFilter } from '@/providers/connection-filter-provider';
 import { useReplyNavigation } from '@/providers/reply-navigation-provider';
+import { AccountQueryProvider, useTRPC } from '@/providers/query-provider';
 import { useMutation, useQueries, useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AutoLabelDialog } from '@/components/labels/auto-label-dialog';
 import { useCommandPalette } from '../context/command-palette-context';
+import SelectAllCheckbox from '@/components/mail/select-all-checkbox';
 import { useOptimisticActions } from '@/hooks/use-optimistic-actions';
 import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
 import { useHotkeys, useHotkeysContext } from 'react-hotkeys-hook';
 import { ThreadDisplay } from '@/components/mail/thread-display';
+import { useSavedMailViews } from '@/hooks/use-saved-mail-views';
 import { Check, ChevronDown, RefreshCcw } from 'lucide-react';
 import { useMediaQuery } from '../../hooks/use-media-query';
 import { Link, useNavigate, useParams } from 'react-router';
 import useSearchLabels from '@/hooks/use-labels-search';
 import * as CustomIcons from '@/components/icons/icons';
 import { MailList } from '@/components/mail/mail-list';
-import { useTRPC } from '@/providers/query-provider';
+import { BulkMailToolbar } from './bulk-mail-toolbar';
 import { useMail } from '@/components/mail/use-mail';
 import { SidebarToggle } from '../ui/sidebar-toggle';
 import { PricingDialog } from '../ui/pricing-dialog';
@@ -218,7 +221,15 @@ export function MailLayout() {
   const prevFolderRef = useRef(folder);
   const { enableScope, disableScope } = useHotkeysContext();
   const { data: activeConnection } = useActiveConnection();
-  const { activeFilters, clearAllFilters } = useCommandPalette();
+  const { activeFilters, clearAllFilters, openSavedViews } = useCommandPalette();
+  const savedView = useSavedMailViews();
+  const autoLabelConnection = savedView.requested
+    ? savedView.active
+      ? savedView.connections.data?.connections.find(
+          (item) => item.id === savedView.active?.connectionId,
+        )
+      : undefined
+    : activeConnection;
   const [, setIsCommandPaletteOpen] = useQueryState('isCommandPaletteOpen');
   const localAutoSyncInFlightRef = useRef(false);
   const trpc = useTRPC();
@@ -429,9 +440,9 @@ export function MailLayout() {
             // onMouseEnter={handleMailListMouseEnter}
             // onMouseLeave={handleMailListMouseLeave}
           >
-            <div className="w-full md:h-[calc(100dvh-10px)]">
+            <div className="flex h-dvh min-h-0 w-full flex-col overflow-hidden md:h-[calc(100dvh-10px)]">
               {mailboxFailures.length > 0 && (
-                <div role="alert" className="space-y-1 border-b p-3 text-sm">
+                <div role="alert" className="shrink-0 space-y-1 border-b p-3 text-sm">
                   <p>Some mail could not load. The list is incomplete.</p>
                   {mailboxFailures.map((failure) => (
                     <p key={failure} className="text-muted-foreground break-words text-xs">
@@ -448,10 +459,58 @@ export function MailLayout() {
                   </Button>
                 </div>
               )}
-              <div className="z-15 sticky top-0 p-4 pb-0">
+              <div className="z-15 shrink-0 p-4 pb-0">
+                {savedView.requested && (
+                  <div
+                    role="status"
+                    className="bg-muted/30 mb-2 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-sm"
+                  >
+                    <div className="min-w-0 basis-full">
+                      <p className="font-medium">
+                        {savedView.active?.name ??
+                          (savedView.loading ? 'Loading saved view…' : 'Saved view unavailable')}
+                      </p>
+                      <p className="text-muted-foreground break-words text-xs">
+                        {savedView.active
+                          ? `${savedView.connections.data?.connections.find((item) => item.id === savedView.active?.connectionId)?.email ?? ''} · ${savedView.active.folder} · ${savedView.active.query || 'All messages'}${savedView.active.labelIds.length ? ` · ${savedView.active.labelIds.length} label filters` : ''}`
+                          : savedView.error}
+                      </p>
+                    </div>
+                    <Button size="sm" variant="ghost" onClick={() => openSavedViews(true)}>
+                      {savedView.active ? 'Edit view' : 'Manage views'}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={clearAllFilters}>
+                      Clear view
+                    </Button>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-2">
                   <SidebarToggle className="order-1 h-10 w-10 shrink-0" />
+                  <div className="order-3 flex h-10 shrink-0 items-center px-2">
+                    <SelectAllCheckbox />
+                  </div>
 
+                  {autoLabelConnection?.providerId === 'google' && (
+                    <div className="order-3 flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                      <AccountQueryProvider
+                        key={autoLabelConnection.id}
+                        connectionId={autoLabelConnection.id}
+                      >
+                        <AutoLabelDialog
+                          accountEmail={autoLabelConnection.email}
+                          accountId={autoLabelConnection.id}
+                          selectedThreads={mail.bulkSelected}
+                        />
+                      </AccountQueryProvider>
+                      <span
+                        className="text-muted-foreground max-w-44 truncate text-xs"
+                        title={`${savedView.requested ? 'Account' : 'Default account'}: ${autoLabelConnection.email}`}
+                      >
+                        {savedView.requested ? 'Account' : 'Default account'}:{' '}
+                        {autoLabelConnection.email}
+                      </span>
+                    </div>
+                  )}
                   {mail.bulkSelected.length === 0 ? (
                     <>
                       <div className="relative order-2 min-w-0 grow basis-[calc(100%_-_6rem)]">
@@ -466,14 +525,18 @@ export function MailLayout() {
                           <Search className="fill-muted-foreground h-4 w-4" />
 
                           <span className="ml-3 hidden truncate pr-20 lg:inline-block">
-                            {activeFilters.length > 0
-                              ? activeFilters.map((f) => f.display).join(', ')
-                              : 'Search or filter mail'}
+                            {savedView.active
+                              ? savedView.active.query || savedView.active.name
+                              : activeFilters.length > 0
+                                ? activeFilters.map((f) => f.display).join(', ')
+                                : 'Search or filter mail'}
                           </span>
                           <span className="ml-3 inline-block truncate pr-20 lg:hidden">
-                            {activeFilters.length > 0
-                              ? `${activeFilters.length} filter${activeFilters.length > 1 ? 's' : ''}`
-                              : 'Search mail'}
+                            {savedView.active
+                              ? savedView.active.name
+                              : activeFilters.length > 0
+                                ? `${activeFilters.length} filter${activeFilters.length > 1 ? 's' : ''}`
+                                : 'Search mail'}
                           </span>
                         </Button>
 
@@ -504,15 +567,13 @@ export function MailLayout() {
                             Drafts: {activeConnection?.email}
                           </span>
                         )}
-                        {activeConnection?.providerId === 'google' && folder === 'inbox' && (
-                          <>
-                            <CategoryDropdown isMultiSelectMode={mail.bulkSelected.length > 0} />
-                            <AutoLabelDialog
-                              key={activeConnection.id}
-                              accountEmail={activeConnection.email}
-                            />
-                          </>
-                        )}
+                        {activeConnection?.providerId === 'google' &&
+                          folder === 'inbox' &&
+                          !savedView.requested && (
+                            <>
+                              <CategoryDropdown isMultiSelectMode={mail.bulkSelected.length > 0} />
+                            </>
+                          )}
                         <Tooltip>
                           <TooltipTrigger asChild>
                             <Button
@@ -534,30 +595,40 @@ export function MailLayout() {
                             </span>
                           </TooltipContent>
                         </Tooltip>
+                        <Button variant="outline" className="h-10" onClick={() => openSavedViews()}>
+                          Saved views
+                        </Button>
                         <DailyBriefBell />
                       </div>
                     </>
                   ) : (
-                    <div className="flex flex-1 items-center justify-between">
-                      <div className="text-foreground text-sm font-medium">
-                        {mail.bulkSelected.length} selected
+                    <div className="order-2 w-full min-w-0 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-foreground text-sm font-medium">
+                          {mail.bulkSelected.length} selected
+                        </div>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={handleExitBulkSelection}
+                              className="h-8 gap-2 rounded-full"
+                            >
+                              <X className="h-3 w-3" />
+                              <span className="text-xs">ESC</span>
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            {m['common.actions.exitSelectionModeEsc']()}
+                          </TooltipContent>
+                        </Tooltip>
                       </div>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={handleExitBulkSelection}
-                            className="h-8 gap-2 rounded-full"
-                          >
-                            <X className="h-3 w-3" />
-                            <span className="text-xs">ESC</span>
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          {m['common.actions.exitSelectionModeEsc']()}
-                        </TooltipContent>
-                      </Tooltip>
+                      <BulkMailToolbar
+                        selectedIds={mail.bulkSelected}
+                        folder={folder}
+                        scopeKey={savedView.scopeKey}
+                      />
                     </div>
                   )}
 
@@ -573,7 +644,7 @@ export function MailLayout() {
                 </div>
               </div>
 
-              <div className="px-4 pt-2">
+              <div className="shrink-0 px-4 pt-2">
                 <div
                   className={cn(
                     `${category === 'Important' ? 'bg-[#F59E0D]' : category === 'All Mail' ? 'bg-[#006FFE]' : category === 'Personal' ? 'bg-[#39ae4a]' : category === 'Updates' ? 'bg-[#8B5CF6]' : category === 'Promotions' ? 'bg-[#F43F5E]' : category === 'Unread' ? 'bg-[#FF4800]' : 'bg-[#F59E0D]'}`,
@@ -583,7 +654,7 @@ export function MailLayout() {
                 />
               </div>
 
-              <div className="z-1 relative flex h-[calc(100dvh-(2px+2px))] flex-col overflow-hidden pt-0 md:h-[calc(100dvh-4rem)]">
+              <div className="z-1 relative flex min-h-0 flex-1 flex-col overflow-hidden pt-0">
                 <MailAssistantNudges folder={folder} />
                 <div className="min-h-0 flex-1">
                   <MailList />

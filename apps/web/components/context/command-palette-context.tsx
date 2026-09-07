@@ -26,6 +26,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentType,
 } from 'react';
@@ -37,16 +38,28 @@ import {
   CommandItem,
   CommandList,
 } from '@/components/ui/command';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { SavedMailViewsProvider, useMailFilterScope } from '@/hooks/use-saved-mail-views';
+import { savedMailViewSchema, type SavedMailView } from '@zero/server/schemas';
 import { getMainSearchTerm, parseNaturalLanguageSearch } from '@/lib/utils';
+import { useReplyNavigation } from '@/providers/reply-navigation-provider';
 import { DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { useTRPC, useTRPCClient } from '@/providers/query-provider';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
 import { useSearchValue } from '@/hooks/use-search-value';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import useSearchLabels from '@/hooks/use-labels-search';
 import { useLocation, useNavigate } from 'react-router';
 import { navigationConfig } from '@/config/navigation';
 import { Separator } from '@/components/ui/separator';
-import { useTRPC } from '@/providers/query-provider';
 import { Calendar } from '@/components/ui/calendar';
-import { useMutation } from '@tanstack/react-query';
 import { useThreads } from '@/hooks/use-threads';
 import { useLabels } from '@/hooks/use-labels';
 import { Label } from '@/components/ui/label';
@@ -57,13 +70,13 @@ import { VisuallyHidden } from 'radix-ui';
 import { m } from '@/paraglide/messages';
 import { Pencil2 } from '../icons/icons';
 import { Button } from '../ui/button';
-import { useQueryState } from 'nuqs';
 import { toast } from 'sonner';
 
 type CommandPaletteContext = {
   activeFilters: ActiveFilter[];
   clearAllFilters: () => void;
   openPalette: () => void;
+  openSavedViews: (editCurrent?: boolean) => void;
 };
 
 interface CommandItem {
@@ -85,13 +98,6 @@ interface FilterOption {
   action: (...args: string[]) => string;
   requiresInput?: boolean;
   icon?: ComponentType<{ size?: number; strokeWidth?: number; className?: string }>;
-}
-
-interface SavedSearch {
-  id: string;
-  name: string;
-  query: string;
-  createdAt: Date;
 }
 
 interface ActiveFilter {
@@ -122,54 +128,32 @@ export function useCommandPalette() {
 }
 
 const RECENT_SEARCHES_KEY = 'mail-recent-searches';
-const SAVED_SEARCHES_KEY = 'mail-saved-searches';
 const ACTIVE_FILTERS_KEY = 'mail-active-filters';
 
-const getRecentSearches = (): string[] => {
+const getRecentSearches = (ownerId: string | null): string[] => {
+  if (!ownerId) return [];
   try {
-    const searches = localStorage.getItem(RECENT_SEARCHES_KEY);
-    return searches ? JSON.parse(searches) : [];
+    const searches = localStorage.getItem(`${RECENT_SEARCHES_KEY}:${encodeURIComponent(ownerId)}`);
+    const parsed: unknown = searches ? JSON.parse(searches) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((value): value is string => typeof value === 'string').slice(0, 10)
+      : [];
   } catch {
     return [];
   }
 };
 
-const saveRecentSearch = (search: string) => {
+const saveRecentSearch = (search: string, ownerId: string | null) => {
+  if (!ownerId) return;
   try {
-    const searches = getRecentSearches();
+    const searches = getRecentSearches(ownerId);
     const updated = [search, ...searches.filter((s) => s !== search)].slice(0, 10);
-    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(updated));
+    localStorage.setItem(
+      `${RECENT_SEARCHES_KEY}:${encodeURIComponent(ownerId)}`,
+      JSON.stringify(updated),
+    );
   } catch (error) {
     console.error('Failed to save recent search:', error);
-  }
-};
-
-const getSavedSearches = (): SavedSearch[] => {
-  try {
-    const searches = localStorage.getItem(SAVED_SEARCHES_KEY);
-    return searches ? JSON.parse(searches) : [];
-  } catch {
-    return [];
-  }
-};
-
-const saveSavedSearch = (search: SavedSearch) => {
-  try {
-    const searches = getSavedSearches();
-    const updated = [search, ...searches];
-    localStorage.setItem(SAVED_SEARCHES_KEY, JSON.stringify(updated));
-  } catch (error) {
-    console.error('Failed to save search:', error);
-  }
-};
-
-const deleteSavedSearch = (id: string) => {
-  try {
-    const searches = getSavedSearches();
-    const updated = searches.filter((s) => s.id !== id);
-    localStorage.setItem(SAVED_SEARCHES_KEY, JSON.stringify(updated));
-  } catch (error) {
-    console.error('Failed to delete saved search:', error);
   }
 };
 
@@ -186,10 +170,34 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
   const [, threads] = useThreads();
   const [activeFilters, setActiveFilters] = useState<ActiveFilter[]>([]);
   const [recentSearches, setRecentSearches] = useState<string[]>([]);
-  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
+  const scope = useMailFilterScope();
+  const savedViews = scope.saved;
+  const { requestNavigation } = useReplyNavigation();
+  const { setLabels } = useSearchLabels();
+  const client = useTRPCClient();
+  const queryClient = useQueryClient();
+  const managerRequest = useRef(0);
+  const requestedViewRef = useRef(savedViews.requestedId);
+  requestedViewRef.current = savedViews.requestedId;
+  const ownerRef = useRef(savedViews.ownerId);
+  ownerRef.current = savedViews.ownerId;
+  useEffect(() => {
+    ownerRef.current = savedViews.ownerId;
+    return () => {
+      ownerRef.current = null;
+    };
+  }, [savedViews.ownerId]);
+  const activeFiltersKey = savedViews.ownerId
+    ? `${ACTIVE_FILTERS_KEY}:${encodeURIComponent(savedViews.ownerId)}`
+    : null;
+  const [viewDraft, setViewDraft] = useState<SavedMailView | null>(null);
+  const [editingView, setEditingView] = useState(false);
+  const [savingView, setSavingView] = useState(false);
+  const [viewError, setViewError] = useState<string | null>(null);
+  const [, setViewState] = useQueryStates({ savedView: parseAsString, inboxView: parseAsString });
+  const [inboxView] = useQueryState('inboxView');
   //   const [selectedLabels] = useState<string[]>([]);
   const [filterBuilderState, setFilterBuilderState] = useState<Record<string, string>>({});
-  const [saveSearchName, setSaveSearchName] = useState('');
   const [emailSuggestions, setEmailSuggestions] = useState<string[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [commandInputValue, setCommandInputValue] = useState('');
@@ -208,13 +216,26 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
   );
 
   useEffect(() => {
-    setRecentSearches(getRecentSearches());
-    setSavedSearches(getSavedSearches());
+    setRecentSearches(getRecentSearches(savedViews.ownerId));
+    setActiveFilters([]);
+    setViewDraft(null);
+    setViewError(null);
+    setSearchValue({ value: '', highlight: '', folder: '' });
 
     try {
-      const saved = localStorage.getItem(ACTIVE_FILTERS_KEY);
+      if (!activeFiltersKey) return;
+      const saved = localStorage.getItem(activeFiltersKey);
       if (saved) {
-        const filters = JSON.parse(saved);
+        const parsed: unknown = JSON.parse(saved);
+        const filters = Array.isArray(parsed)
+          ? parsed.filter((item: unknown): item is ActiveFilter => {
+              if (!item || typeof item !== 'object') return false;
+              const value = item as Record<string, unknown>;
+              return ['id', 'type', 'value', 'display'].every(
+                (key) => typeof value[key] === 'string',
+              );
+            })
+          : [];
         setActiveFilters(filters);
         const query = filters.map((f: ActiveFilter) => f.value).join(' ');
         if (query) {
@@ -228,7 +249,7 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
     } catch (error) {
       console.error('Failed to load active filters:', error);
     }
-  }, []);
+  }, [savedViews.ownerId, activeFiltersKey]);
 
   useEffect(() => {
     if (threads && Array.isArray(threads)) {
@@ -249,7 +270,6 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
     if (!open) {
       setCurrentView('main');
       setSearchQuery('');
-      setSaveSearchName('');
       setFilterBuilderState({});
       setCommandInputValue('');
     }
@@ -377,29 +397,41 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  const addFilter = useCallback((filter: ActiveFilter) => {
-    setActiveFilters((prev) => {
-      const updated = [...prev.filter((f) => f.type !== filter.type), filter];
-      try {
-        localStorage.setItem(ACTIVE_FILTERS_KEY, JSON.stringify(updated));
-      } catch (error) {
-        console.error('Failed to save filters:', error);
-      }
-      return updated;
-    });
-  }, []);
+  const addFilter = useCallback(
+    (filter: ActiveFilter) => {
+      if (!savedViews.ownerId || ownerRef.current !== savedViews.ownerId) return;
+      void savedViews.setRequestedId(null);
+      setActiveFilters((prev) => {
+        const updated = [...prev.filter((f) => f.type !== filter.type), filter];
+        try {
+          if (activeFiltersKey && ownerRef.current === savedViews.ownerId)
+            localStorage.setItem(activeFiltersKey, JSON.stringify(updated));
+        } catch (error) {
+          console.error('Failed to save filters:', error);
+        }
+        return updated;
+      });
+    },
+    [activeFiltersKey, savedViews.ownerId, savedViews.setRequestedId],
+  );
 
-  const removeFilter = useCallback((filterId: string) => {
-    setActiveFilters((prev) => {
-      const updated = prev.filter((f) => f.id !== filterId);
-      try {
-        localStorage.setItem(ACTIVE_FILTERS_KEY, JSON.stringify(updated));
-      } catch (error) {
-        console.error('Failed to save filters:', error);
-      }
-      return updated;
-    });
-  }, []);
+  const removeFilter = useCallback(
+    (filterId: string) => {
+      if (!savedViews.ownerId || ownerRef.current !== savedViews.ownerId) return;
+      void savedViews.setRequestedId(null);
+      setActiveFilters((prev) => {
+        const updated = prev.filter((f) => f.id !== filterId);
+        try {
+          if (activeFiltersKey && ownerRef.current === savedViews.ownerId)
+            localStorage.setItem(activeFiltersKey, JSON.stringify(updated));
+        } catch (error) {
+          console.error('Failed to save filters:', error);
+        }
+        return updated;
+      });
+    },
+    [activeFiltersKey, savedViews.ownerId, savedViews.setRequestedId],
+  );
 
   useEffect(() => {
     // Only clear filters when navigating away from the mail section entirely (e.g. to /settings).
@@ -411,9 +443,13 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
   }, [pathname]);
 
   const clearAllFilters = useCallback(() => {
+    if (!savedViews.ownerId || ownerRef.current !== savedViews.ownerId) return;
+    void setViewState({ savedView: null, inboxView: null });
+    setLabels([]);
     setActiveFilters([]);
     try {
-      localStorage.removeItem(ACTIVE_FILTERS_KEY);
+      if (activeFiltersKey && ownerRef.current === savedViews.ownerId)
+        localStorage.removeItem(activeFiltersKey);
     } catch (error) {
       console.error('Failed to clear filters:', error);
     }
@@ -423,15 +459,24 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
       folder: searchValue.folder,
       isAISearching: false,
     });
-  }, [searchValue.folder, setSearchValue]);
+  }, [
+    activeFiltersKey,
+    savedViews.ownerId,
+    searchValue.folder,
+    setSearchValue,
+    setLabels,
+    setViewState,
+  ]);
 
   const executeSearch = useCallback(
     (query: string, isNaturalLanguage = false) => {
+      if (!savedViews.ownerId || ownerRef.current !== savedViews.ownerId) return;
+      void savedViews.setRequestedId(null);
       setOpen(null);
 
       if (query && query.trim()) {
-        saveRecentSearch(query);
-        setRecentSearches(getRecentSearches());
+        saveRecentSearch(query, savedViews.ownerId);
+        setRecentSearches(getRecentSearches(savedViews.ownerId));
       }
 
       let finalQuery = query;
@@ -470,8 +515,171 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
         description: finalQuery,
       });
     },
-    [activeFilters, searchValue.folder, setSearchValue, addFilter],
+    [
+      activeFilters,
+      searchValue.folder,
+      setSearchValue,
+      addFilter,
+      savedViews.ownerId,
+      savedViews.setRequestedId,
+    ],
   );
+
+  const openSavedViews = useCallback(
+    async (editCurrent = false, editViewId?: string) => {
+      const owner = savedViews.ownerId;
+      if (!owner) return;
+      const request = ++managerRequest.current;
+      setViewDraft(null);
+      setViewError(null);
+      setCurrentView('savedSearches');
+      setOpen('true');
+      try {
+        const fresh = await savedViews.refresh();
+        if (ownerRef.current !== owner || managerRequest.current !== request) return;
+        const definition = fresh.settings.settings.savedMailViews.find(
+          (view) => view.id === savedViews.requested,
+        );
+        const targetId = editViewId ?? (editCurrent ? savedViews.requested : null);
+        const current = targetId
+          ? fresh.settings.settings.savedMailViews.find((view) => view.id === targetId)
+          : null;
+        if ((editCurrent || editViewId) && !current)
+          throw new Error('This view was removed. Create a new view instead.');
+        const folder = ['inbox', 'archive', 'sent', 'snoozed', 'spam', 'bin'].includes(scope.folder)
+          ? (scope.folder as SavedMailView['folder'])
+          : 'inbox';
+        setViewDraft(
+          current ?? {
+            id: crypto.randomUUID(),
+            name: '',
+            query: definition?.query ?? scope.query,
+            connectionId:
+              definition?.connectionId ?? scope.singleConnectionId ?? scope.accountIds[0] ?? '',
+            folder: definition?.folder ?? folder,
+            labelIds: [...(definition?.labelIds ?? scope.labels)],
+            labelSourceConnectionId: definition
+              ? definition.labelSourceConnectionId
+              : scope.labelSourceConnectionId,
+            grouping: definition?.grouping ?? (inboxView === 'people' ? 'people' : 'threads'),
+          },
+        );
+        setEditingView(!!current);
+      } catch (cause) {
+        if (ownerRef.current === owner && managerRequest.current === request) {
+          setViewError(cause instanceof Error ? cause.message : 'Could not load saved views.');
+        }
+      }
+    },
+    [
+      savedViews.ownerId,
+      savedViews.requested,
+      savedViews.refresh,
+      scope.folder,
+      scope.query,
+      scope.singleConnectionId,
+      scope.accountIds,
+      scope.labels,
+      scope.labelSourceConnectionId,
+      inboxView,
+      setOpen,
+    ],
+  );
+
+  const persistView = async (view: SavedMailView | null, deleteId?: string) => {
+    if (savingView || !savedViews.ownerId || !savedViews.freshReady) return;
+    const owner = savedViews.ownerId;
+    setSavingView(true);
+    setViewError(null);
+    try {
+      const parsed = view ? savedMailViewSchema.safeParse(view) : null;
+      if (parsed && !parsed.success)
+        throw new Error(parsed.error.issues[0]?.message ?? 'Check this view.');
+      const fresh = await client.settings.get.query();
+      if (ownerRef.current !== owner) return;
+      if (fresh.settingsReadError) throw new Error(fresh.settingsReadError);
+      if (
+        fresh.ignoredSavedMailViews &&
+        !window.confirm(
+          `${fresh.ignoredSavedMailViews} saved view records could not be read. Save the valid views and remove those records? Mail is not changed.`,
+        )
+      )
+        return;
+      const existing = fresh.settings.savedMailViews;
+      if (editingView && view && !existing.some((item) => item.id === view.id)) {
+        throw new Error('This view was removed. Create a new view instead.');
+      }
+      const next =
+        view && parsed?.success
+          ? [...existing.filter((item) => item.id !== view.id), parsed.data]
+          : existing.filter((item) => item.id !== deleteId);
+      const result = await client.settings.saveMailViews.mutate({ views: next });
+      if (ownerRef.current !== owner) return;
+      if (!result.success) throw new Error('The view was not saved.');
+      queryClient.setQueryData(trpc.settings.get.queryKey(), {
+        ...fresh,
+        settings: { ...fresh.settings, savedMailViews: next },
+      });
+      void queryClient.invalidateQueries({ queryKey: trpc.settings.get.queryKey() });
+      if (deleteId && requestedViewRef.current === deleteId) clearAllFilters();
+      if (view) {
+        setViewDraft(null);
+        setEditingView(false);
+      }
+    } catch (error) {
+      if (ownerRef.current === owner)
+        setViewError(error instanceof Error ? error.message : 'Could not save the view.');
+    } finally {
+      if (ownerRef.current === owner) setSavingView(false);
+    }
+  };
+
+  const applySavedView = async (view: SavedMailView) => {
+    const owner = savedViews.ownerId;
+    if (
+      !owner ||
+      !savedViews.freshReady ||
+      !savedViews.connections.data?.connections.some((item) => item.id === view.connectionId)
+    ) {
+      setViewError('This mailbox is unavailable. Edit the view or connect its account.');
+      return;
+    }
+    let current: SavedMailView | undefined;
+    try {
+      const fresh = await savedViews.refresh();
+      if (ownerRef.current !== owner) return;
+      current = fresh.settings.settings.savedMailViews.find((item) => item.id === view.id);
+      if (
+        !current ||
+        !fresh.connections.connections.some((item) => item.id === current?.connectionId)
+      ) {
+        throw new Error('This view or mailbox is unavailable.');
+      }
+    } catch (cause) {
+      if (ownerRef.current === owner)
+        setViewError(cause instanceof Error ? cause.message : 'Could not load the view.');
+      return;
+    }
+    const target = current;
+    await requestNavigation(() => {
+      if (ownerRef.current !== owner) return;
+      const params = new URLSearchParams(window.location.search);
+      for (const key of [
+        'threadId',
+        'mode',
+        'activeReplyId',
+        'replyDraftId',
+        'personEmail',
+        'personName',
+        'isCommandPaletteOpen',
+      ])
+        params.delete(key);
+      params.set('savedView', target.id);
+      params.set('inboxView', target.grouping);
+      setOpen(null);
+      navigate(`/mail/${target.folder}?${params.toString()}`);
+    });
+  };
 
   const quickFilterOptions = useMemo(
     () => [
@@ -538,7 +746,9 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
 
   const handleSearch = useCallback(
     async (query: string, useNaturalLanguage = true) => {
-      if (isProcessing) return;
+      if (isProcessing || !savedViews.ownerId || ownerRef.current !== savedViews.ownerId) return;
+      const owner = savedViews.ownerId;
+      void savedViews.setRequestedId(null);
       setIsProcessing(true);
 
       try {
@@ -546,6 +756,7 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
 
         if (useNaturalLanguage) {
           const result = await generateSearchQuery({ query });
+          if (ownerRef.current !== owner) return;
           finalQuery = result.query;
 
           const searchFilter: ActiveFilter = {
@@ -586,8 +797,8 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
         }
 
         if (query && query.trim()) {
-          saveRecentSearch(query);
-          setRecentSearches(getRecentSearches());
+          saveRecentSearch(query, savedViews.ownerId);
+          setRecentSearches(getRecentSearches(savedViews.ownerId));
         }
 
         setSearchValue({
@@ -604,13 +815,24 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
 
         setOpen(null);
       } catch (error) {
+        if (ownerRef.current !== owner) return;
         console.error('Search error:', error);
         toast.error('Failed to process search');
       } finally {
-        setIsProcessing(false);
+        if (ownerRef.current === owner) setIsProcessing(false);
       }
     },
-    [activeFilters, searchValue.folder, isProcessing],
+    [
+      activeFilters,
+      searchValue.folder,
+      isProcessing,
+      savedViews.ownerId,
+      savedViews.setRequestedId,
+      generateSearchQuery,
+      addFilter,
+      setOpen,
+      setSearchValue,
+    ],
   );
 
   const quickSearchResults = useMemo(() => {
@@ -690,14 +912,12 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
       // description: 'Filter emails by criteria',
     });
 
-    // searchCommands.push({
-    //   title: 'Saved Searches',
-    //   icon: Save,
-    //   onClick: () => {
-    //     setCurrentView('savedSearches');
-    //   },
-    //   description: 'View and manage saved searches',
-    // });
+    searchCommands.push({
+      title: 'Saved mail views',
+      icon: Star,
+      onClick: () => openSavedViews(),
+      description: 'Create, open, or edit a saved mail search',
+    });
 
     // searchCommands.push({
     //   title: 'Filter Builder',
@@ -778,7 +998,7 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
     });
 
     return result;
-  }, [pathname, setIsComposeOpen, quickFilterOptions]);
+  }, [pathname, setIsComposeOpen, quickFilterOptions, openSavedViews]);
 
   const hasMatchingCommands = useMemo(() => {
     if (!commandInputValue.trim()) return true;
@@ -904,7 +1124,7 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
                         [
                           'Search Emails',
                           'Filter Emails',
-                          'Saved Searches',
+                          'Saved mail views',
                           'Filter Builder',
                         ].includes(item.title)
                       ) {
@@ -1523,78 +1743,217 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
 
   const renderSavedSearchesView = () => (
     <>
-      <div className="flex items-center border-b px-3">
-        <button
-          className="text-muted-foreground hover:text-foreground mr-2"
-          onClick={() => setCurrentView('main')}
-        >
-          ←
-        </button>
-        <h3 className="font-medium">Saved Searches</h3>
+      <div className="flex items-center justify-between gap-2 border-b p-3">
+        <Button variant="ghost" size="sm" onClick={() => setCurrentView('main')}>
+          Back
+        </Button>
+        <h3 className="font-medium">Saved mail views</h3>
+        <Button size="sm" variant="outline" disabled={savingView} onClick={() => openSavedViews()}>
+          New view
+        </Button>
       </div>
-
-      {searchValue.value && (
-        <div className="border-b p-3">
-          <div className="flex items-center gap-2">
-            <Input
-              placeholder="Name this search..."
-              value={saveSearchName}
-              onChange={(e) => setSaveSearchName(e.target.value)}
-              className="h-8"
-            />
-            <Button
-              size="sm"
-              onClick={() => {
-                if (saveSearchName.trim()) {
-                  const newSearch: SavedSearch = {
-                    id: `saved-${Date.now()}`,
-                    name: saveSearchName.trim(),
-                    query: searchValue.value,
-                    createdAt: new Date(),
-                  };
-                  saveSavedSearch(newSearch);
-                  setSavedSearches(getSavedSearches());
-                  setSaveSearchName('');
-                }
-              }}
-              disabled={!saveSearchName.trim()}
-            >
-              Save Current
-            </Button>
-          </div>
-        </div>
-      )}
-
-      <ScrollArea className="h-[400px]">
-        <div className="p-4">
-          {savedSearches.length === 0 ? (
-            <p className="text-muted-foreground text-center text-sm">No saved searches yet</p>
-          ) : (
-            <div className="space-y-2">
-              {savedSearches.map((search) => (
-                <div
-                  key={search.id}
-                  className="hover:bg-accent group flex items-center justify-between rounded-md border p-3"
-                >
-                  <div
-                    className="flex-1 cursor-pointer"
-                    onClick={() => executeSearch(search.query)}
-                  >
-                    <p className="text-sm font-medium">{search.name}</p>
-                    <p className="text-muted-foreground text-xs">{search.query}</p>
-                  </div>
-                  <button
-                    onClick={() => {
-                      deleteSavedSearch(search.id);
-                      setSavedSearches(getSavedSearches());
-                    }}
-                    className="opacity-0 transition-opacity group-hover:opacity-100"
-                  >
-                    <Trash2 className="text-destructive h-4 w-4" />
-                  </button>
-                </div>
-              ))}
+      <ScrollArea className="max-h-[65dvh]">
+        <div className="space-y-4 p-4">
+          <p className="text-muted-foreground text-xs">
+            Save an exact Gmail query for one mailbox. Views do not move or hide mail.
+          </p>
+          {savedViews.refreshError && (
+            <div role="alert" className="text-sm">
+              Could not load your saved views.
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setViewError(null);
+                  void savedViews.refresh().catch(() => undefined);
+                }}
+              >
+                Retry
+              </Button>
             </div>
+          )}
+          {!!savedViews.settings.data?.ignoredSavedMailViews && (
+            <p role="alert" className="text-sm">
+              Some saved views could not be read. The stored records are unchanged. Saving here will
+              ask before removing those records.
+            </p>
+          )}
+          {savedViews.settings.data?.settingsReadError && (
+            <p role="alert" className="text-destructive text-sm">
+              {savedViews.settings.data.settingsReadError}
+            </p>
+          )}
+          {viewDraft && savedViews.freshReady && (
+            <fieldset disabled={savingView} className="space-y-3 rounded-lg border p-3">
+              <Label htmlFor="saved-view-name">Name</Label>
+              <Input
+                id="saved-view-name"
+                maxLength={60}
+                value={viewDraft.name}
+                onChange={(event) => setViewDraft({ ...viewDraft, name: event.target.value })}
+              />
+              <Label htmlFor="saved-view-query">Gmail query</Label>
+              <Input
+                id="saved-view-query"
+                maxLength={2000}
+                value={viewDraft.query}
+                placeholder="has:attachment from:client.example"
+                onChange={(event) => setViewDraft({ ...viewDraft, query: event.target.value })}
+              />
+              <p className="text-muted-foreground text-xs">
+                For example: is:unread, has:attachment, or subject:invoice. An empty query includes
+                all mail in the chosen folder.
+              </p>
+              <Label htmlFor="saved-view-account">Mailbox</Label>
+              <Select
+                disabled={savingView}
+                value={viewDraft.connectionId}
+                onValueChange={(connectionId) => setViewDraft({ ...viewDraft, connectionId })}
+              >
+                <SelectTrigger id="saved-view-account">
+                  <SelectValue placeholder="Choose mailbox" />
+                </SelectTrigger>
+                <SelectContent>
+                  {savedViews.connections.data?.connections
+                    .filter((item) => item.providerId === 'google')
+                    .map((item) => (
+                      <SelectItem key={item.id} value={item.id}>
+                        {item.email}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-2">
+                  <Label htmlFor="saved-view-folder">Folder</Label>
+                  <Select
+                    disabled={savingView}
+                    value={viewDraft.folder}
+                    onValueChange={(folder: SavedMailView['folder']) =>
+                      setViewDraft({ ...viewDraft, folder })
+                    }
+                  >
+                    <SelectTrigger id="saved-view-folder">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {['inbox', 'archive', 'sent', 'snoozed', 'spam', 'bin'].map((folder) => (
+                        <SelectItem key={folder} value={folder}>
+                          {folder === 'bin' ? 'Trash' : folder}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="saved-view-grouping">Display</Label>
+                  <Select
+                    disabled={savingView}
+                    value={viewDraft.grouping}
+                    onValueChange={(grouping: SavedMailView['grouping']) =>
+                      setViewDraft({ ...viewDraft, grouping })
+                    }
+                  >
+                    <SelectTrigger id="saved-view-grouping">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="threads">Threads</SelectItem>
+                      <SelectItem value="people">People</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              {viewDraft.labelIds.length > 0 && (
+                <div className="text-xs">
+                  {viewDraft.labelIds.length} label filters included.{' '}
+                  {viewDraft.folder !== 'inbox' && 'Label filters require Inbox.'}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      setViewDraft({
+                        ...viewDraft,
+                        labelIds: [],
+                        labelSourceConnectionId: undefined,
+                      })
+                    }
+                  >
+                    Clear label filters
+                  </Button>
+                </div>
+              )}
+              <div className="flex gap-2">
+                <Button
+                  disabled={
+                    savingView ||
+                    !viewDraft.name.trim() ||
+                    !viewDraft.connectionId ||
+                    (viewDraft.folder !== 'inbox' && viewDraft.labelIds.length > 0)
+                  }
+                  onClick={() => void persistView(viewDraft)}
+                >
+                  {savingView ? 'Saving…' : editingView ? 'Save changes' : 'Save view'}
+                </Button>
+                <Button variant="ghost" onClick={() => setViewDraft(null)} disabled={savingView}>
+                  Cancel
+                </Button>
+              </div>
+            </fieldset>
+          )}
+          {viewError && (
+            <p role="alert" className="text-destructive text-sm">
+              {viewError}
+            </p>
+          )}
+          {savedViews.refreshing ? (
+            <p role="status">Loading views…</p>
+          ) : savedViews.refreshError ? null : savedViews.views.length === 0 ? (
+            <p className="text-muted-foreground text-sm">No saved views yet.</p>
+          ) : (
+            savedViews.views.map((view) => (
+              <div
+                key={view.id}
+                className="flex flex-wrap items-center gap-2 rounded-lg border p-3"
+              >
+                <button
+                  type="button"
+                  disabled={!savedViews.freshReady || savingView}
+                  className="min-w-0 flex-1 rounded text-left focus-visible:outline focus-visible:outline-2"
+                  onClick={() => void applySavedView(view)}
+                >
+                  <p className="text-sm font-medium">{view.name}</p>
+                  <p className="text-muted-foreground break-words text-xs">
+                    {savedViews.connections.data?.connections.find(
+                      (item) => item.id === view.connectionId,
+                    )?.email ?? 'Unavailable mailbox'}{' '}
+                    · {view.folder} · {view.query || 'All messages'}
+                  </p>
+                </button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={savingView}
+                  onClick={() => {
+                    void openSavedViews(false, view.id);
+                  }}
+                >
+                  Edit
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={savingView}
+                  aria-label={`Delete view ${view.name}`}
+                  onClick={() => {
+                    if (window.confirm(`Delete view "${view.name}"? This does not delete mail.`))
+                      void persistView(null, view.id);
+                  }}
+                >
+                  <Trash2 className="size-4" />
+                </Button>
+              </div>
+            ))
           )}
         </div>
       </ScrollArea>
@@ -1925,6 +2284,7 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
         activeFilters,
         clearAllFilters,
         openPalette: () => setOpen('true'),
+        openSavedViews,
       }}
     >
       <CommandDialog
@@ -1951,7 +2311,9 @@ export function CommandPalette({ children }: { children: React.ReactNode }) {
 export function CommandPaletteProvider({ children }: { children: React.ReactNode }) {
   return (
     <Suspense>
-      <CommandPalette>{children}</CommandPalette>
+      <SavedMailViewsProvider>
+        <CommandPalette>{children}</CommandPalette>
+      </SavedMailViewsProvider>
     </Suspense>
   );
 }

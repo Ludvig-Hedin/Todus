@@ -34,7 +34,7 @@ All other files map 1:1 (`mail.ts`→`mail`, `docs.ts`→`docs`, …). `groups-c
 | `mailAssistant` | Compose/reply AI help |
 | `ai` | AI chat / SSE streaming, model selection |
 | `assistant` | Briefing / open-loop assistant, person & workstream memory, feedback, snapshots |
-| `brain` | Background email-intelligence enable/disable + state |
+| `brain` | Background mail intelligence, editable label rules, and reviewed past-mail preview/apply batches |
 | `connections` | Connected mailbox accounts (list/add/delete) |
 | `labels` | Gmail label management |
 | `categories` | Email category management |

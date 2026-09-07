@@ -12,6 +12,7 @@ import { useConnectionFilter } from '@/providers/connection-filter-provider';
 import { useDoState, type State } from '@/components/mail/use-do-state';
 import { useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { getAccountQueryClient } from '@/providers/query-provider';
+import { useSavedMailViews } from '@/hooks/use-saved-mail-views';
 import { IncomingMessageType } from '@/components/party';
 import { parseThreadIdentity } from '@zero/shared';
 import { useSession } from '@/lib/auth-client';
@@ -39,11 +40,14 @@ export function MailRealtimeProvider({ children }: PropsWithChildren) {
   const { data: connections } = useConnections();
   const { data: activeConnection } = useActiveConnection();
   const { enabledConnectionIds } = useConnectionFilter();
+  const savedView = useSavedMailViews();
   const [, setDoState] = useDoState();
   const [agents, setAgents] = useState<RegisteredAgent[]>([]);
   const ownerId = session?.user.id ?? null;
   const ownedIds = new Set(connections?.connections.map((item) => item.id) ?? []);
-  const connectionIds = [...new Set([...enabledConnectionIds, activeConnection?.id])]
+  const connectionIds = [
+    ...new Set([...enabledConnectionIds, activeConnection?.id, savedView.active?.connectionId]),
+  ]
     .filter((id): id is string => !!ownerId && !!id && ownedIds.has(id))
     .sort();
   const current = useRef({ ownerId, connectionIds, defaultId: activeConnection?.id });

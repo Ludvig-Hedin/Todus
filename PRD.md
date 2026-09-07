@@ -341,3 +341,26 @@ remain drafts until the user sends them. See the [feature comparison](docs/audit
 - Real acceptance requires received test mail, correct Sent copies and attachments,
   interrupted-send recovery, sync recovery and guest calendar updates. Local fixtures
   and source review do not meet this requirement by themselves.
+
+## Web mail replacement behavior, September 7, 2026
+
+The web mail client supports saved views tied to one owned Gmail account, exact query,
+folder and Threads/People display. List reads, full selection and bulk actions share
+that scope. An unavailable view stops actions and offers a clear way back to Inbox.
+
+Auto label separates future rules from reviewed past mail. Optional agency examples
+are editable drafts. Users review up to 20 chosen threads before applying only selected
+suggestions. Batches retain their rule/result snapshot and progress for 24 hours.
+They need an open panel to continue. Label changes are additive; uncertain mail stays
+in Inbox. Explicit Todus removals are remembered for that thread's stable label ID.
+This is not generalized learning from every manual change in Gmail.
+
+Compose and reply can suggest weekday meeting times from selected calendars, with an
+explicit timezone and a fresh check before insertion. They do not book a meeting.
+Account signatures sync across web devices, retain an existing browser fallback until
+explicitly replaced, and treat an empty saved value as no personal signature.
+
+Mail must remain recoverable during failed saves and uncertain sends. Readiness for
+sole-mailbox use still requires the live Google, delivery, calendar and release checks
+in `docs/audits/notion-mail-replacement-2026-09-06.md`. Source and fixture screenshots
+alone do not satisfy that gate.

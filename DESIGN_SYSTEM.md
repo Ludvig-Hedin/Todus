@@ -215,3 +215,11 @@ Unified naming AND timing across platforms. Map ad-hoc durations to these tokens
 1. Implement the allowlist check (mirror `TodusDeveloperAccess.isAllowlisted`).
 2. Gate a settings entry behind it.
 3. Render Colors / Typography / Radius / Spacing / Motion / Components sections — pull values from the platform's source-of-truth file so the viewer self-updates as tokens evolve.
+
+
+### Web dialog select layer, September 7, 2026
+
+Shared dialogs use overlay layer 99 and panel layer 100. `SelectContent` uses layer
+101 so its portal remains visible and receives pointer input above a dialog. This
+fix applies to the saved-mail-view manager and other dialog-based select controls.
+The change does not alter native tokens.

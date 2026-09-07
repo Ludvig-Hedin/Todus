@@ -13,7 +13,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { loadAccountSignature, buildEmailSignature } from '@/lib/email-signature';
+import {
+  loadBrowserAccountSignature,
+  resolveAccountSignature,
+  buildEmailSignature,
+} from '@/lib/email-signature';
 import { useActiveConnection } from '@/hooks/use-connections';
 import { getSendAttemptId } from '@/lib/email-send-attempt';
 import { useSession } from '@/lib/auth-client';
@@ -41,9 +45,9 @@ import { gitHubEmojis } from '@tiptap/extension-emoji';
 import { AnimatePresence, motion } from 'motion/react';
 import { zodResolver } from '@hookform/resolvers/zod';
 
+import { useMutation, useIsRestoring } from '@tanstack/react-query';
 import { useNetworkStatus } from '@/app/hooks/use-network-status';
 import { useTRPC } from '@/providers/query-provider';
-import { useMutation } from '@tanstack/react-query';
 import { useSettings } from '@/hooks/use-settings';
 
 import { cn, formatFileSize } from '@/lib/utils';
@@ -65,8 +69,8 @@ import type { ImageQuality } from '@/lib/image-compression';
 import { compressImages } from '@/lib/image-compression';
 
 const shortcodeRegex = /:([a-zA-Z0-9_+-]+):/g;
-import { TemplateButton } from './template-button';
 import { AvailabilityButton } from './availability-button';
+import { TemplateButton } from './template-button';
 
 type ThreadContent = {
   from: string;
@@ -157,8 +161,11 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     ref,
   ) {
     const { data: aliases } = useEmailAliases();
-    const { data: connectionsData } = useConnections();
-    const { data: settings } = useSettings();
+    const connectionsQuery = useConnections();
+    const { data: connectionsData } = connectionsQuery;
+    const settingsQuery = useSettings({ freshOnMount: true });
+    const isRestoringSettings = useIsRestoring();
+    const { data: settings } = settingsQuery;
     const { isOnline } = useNetworkStatus();
     const [draftId, setDraftId] = useQueryState('draftId');
     const effectiveInitialDraftId = initialDraftId !== undefined ? initialDraftId : draftId;
@@ -222,10 +229,24 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     const [isTemplateMenuOpen, setIsTemplateMenuOpen] = useState(false);
     const [includeSignature, setIncludeSignature] = useState(true);
     const { data: signatureAccount } = useActiveConnection();
-    const accountSignature = useMemo(
-      () => loadAccountSignature(signatureAccount?.id),
-      [signatureAccount?.id],
-    );
+    const signatureReady =
+      !!sendingSession?.user.id &&
+      settingsQuery.isSuccess &&
+      settingsQuery.isFetchedAfterMount &&
+      !settingsQuery.isFetching &&
+      !isRestoringSettings &&
+      !settings?.settingsReadError &&
+      connectionsQuery.isSuccess &&
+      !!signatureAccount?.id &&
+      !!connectionsData?.connections.some((connection) => connection.id === signatureAccount.id);
+    const accountSignature = useMemo(() => {
+      if (!signatureReady || !signatureAccount?.id) return '';
+      return resolveAccountSignature(
+        settings?.settings.accountSignatures ?? {},
+        signatureAccount.id,
+        loadBrowserAccountSignature(signatureAccount.id),
+      ).text;
+    }, [signatureReady, settings?.settings.accountSignatures, signatureAccount?.id]);
     const [didOverrideSignature, setDidOverrideSignature] = useState(false);
     const processAndSetAttachments = async (
       filesToProcess: File[],
@@ -433,6 +454,10 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     const proceedWithSend = async () => {
       try {
         if (isLoading || isSavingDraft) return;
+        if (includeSignature && !signatureReady) {
+          toast.error('Load your signature first, or turn Signature off to send without it.');
+          return;
+        }
 
         const values = getValues();
 
@@ -846,14 +871,19 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
     ]);
 
     useEffect(() => {
-      if (didOverrideSignature) {
+      if (didOverrideSignature || !signatureReady) {
         return;
       }
 
       const signaturePreference =
         Boolean(accountSignature) || (settings?.settings?.todusSignature ?? true);
       setIncludeSignature(signaturePreference);
-    }, [didOverrideSignature, accountSignature, settings?.settings?.todusSignature]);
+    }, [
+      didOverrideSignature,
+      signatureReady,
+      accountSignature,
+      settings?.settings?.todusSignature,
+    ]);
 
     const handleQualityChange = async (newQuality: ImageQuality) => {
       setImageQuality(newQuality);
@@ -1063,17 +1093,44 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
               )}
             >
               <EditorContent editor={editor} className="w-full max-w-full overflow-x-auto" />
-              {includeSignature && (accountSignature || settings?.settings.todusSignature) && (
+              {includeSignature && !signatureReady && (
                 <div
-                  aria-label="Email signature preview"
-                  className="border-border/50 mt-4 border-t pt-3 text-sm"
+                  role="status"
+                  className="text-muted-foreground flex flex-wrap items-center gap-2 text-xs"
                 >
-                  {accountSignature && <p className="whitespace-pre-wrap">{accountSignature}</p>}
-                  {settings?.settings.todusSignature && (
-                    <p className="text-muted-foreground mt-2 text-xs">Sent via Todus</p>
-                  )}
+                  <span>
+                    {settingsQuery.isError ||
+                    connectionsQuery.isError ||
+                    settings?.settingsReadError
+                      ? 'Could not load your signature. Your draft is still here.'
+                      : 'Loading your signature…'}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      void settingsQuery.refetch();
+                      void connectionsQuery.refetch();
+                    }}
+                  >
+                    Retry signature
+                  </Button>
                 </div>
               )}
+              {includeSignature &&
+                signatureReady &&
+                (accountSignature || settings?.settings.todusSignature) && (
+                  <div
+                    aria-label="Email signature preview"
+                    className="border-border/50 mt-4 border-t pt-3 text-sm"
+                  >
+                    {accountSignature && <p className="whitespace-pre-wrap">{accountSignature}</p>}
+                    {settings?.settings.todusSignature && (
+                      <p className="text-muted-foreground mt-2 text-xs">Sent via Todus</p>
+                    )}
+                  </div>
+                )}
             </div>
           </div>
         </div>
@@ -1090,7 +1147,13 @@ export const EmailComposer = forwardRef<EmailComposerHandle, EmailComposerProps>
                 // resolving, when the user has scheduled an invalid time, and
                 // when the device is offline (matches iOS behaviour; Send is
                 // never tappable without connectivity).
-                disabled={isLoading || settingsLoading || !isScheduleValid || !isOnline}
+                disabled={
+                  isLoading ||
+                  settingsLoading ||
+                  !isScheduleValid ||
+                  !isOnline ||
+                  (includeSignature && !signatureReady)
+                }
                 aria-label={
                   !isOnline ? 'Offline. Connect to send' : isLoading ? 'Sending' : 'Send message'
                 }

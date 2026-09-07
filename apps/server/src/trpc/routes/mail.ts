@@ -28,6 +28,7 @@ import { EProviders, type ISubscribeBatch } from '../../types';
 import { processEmailHtml } from '../../lib/email-processor';
 import { defaultPageSize, FOLDERS } from '../../lib/utils';
 import { serializedFileSchema } from '../../lib/schemas';
+import { getLabelStateClient } from '../../lib/label-corrections';
 import { getContext } from 'hono/context-storage';
 import { type HonoContext } from '../../ctx';
 import { TRPCError } from '@trpc/server';
@@ -676,6 +677,25 @@ export const mailRouter = router({
       const { threadIds } = result;
 
       if (threadIds.length) {
+        if (activeConnection.providerId === 'google') {
+          const labelsClient = await getLabelStateClient(activeConnection.id, executionCtx);
+          const failures: unknown[] = [];
+          for (let offset = 0; offset < threadIds.length; offset += 4) {
+            const results = await Promise.allSettled(
+              threadIds.slice(offset, offset + 4).map((id) =>
+                labelsClient.mutateLabelsRemembering({
+                  ownerId: ctx.sessionUser.id, connectionId: activeConnection.id,
+                  threadId: id, mode: 'manual', addLabels, removeLabels,
+                }),
+              ),
+            );
+            for (const result of results) {
+              if (result.status === 'rejected') failures.push(result.reason);
+            }
+          }
+          if (failures.length) throw failures[0];
+          return { success: true };
+        }
         await Promise.all(
           threadIds.map((threadId) =>
             modifyThreadLabelsInDB(activeConnection.id, threadId, addLabels, removeLabels),

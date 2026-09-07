@@ -121,8 +121,8 @@ Manifest backing the design-system page: [apps/web/app/(routes)/settings/design-
 
 | Component | Purpose |
 | --- | --- |
-| [mail.tsx](apps/web/components/mail/mail.tsx) | Mail layout container |
-| [mail-list.tsx](apps/web/components/mail/mail-list.tsx) | Thread list |
+| [mail.tsx](apps/web/components/mail/mail.tsx) | Mail layout, exact saved mailbox views and pinned account label preview |
+| [mail-list.tsx](apps/web/components/mail/mail-list.tsx) | Thread list and saved-view People groups drawn only from loaded matching mail |
 | [mail-display.tsx](apps/web/components/mail/mail-display.tsx) | Thread display panel |
 | [mail-content.tsx](apps/web/components/mail/mail-content.tsx)                         | Isolated HTML reader, remote-image permission, Retry and plain text |
 | [outbox-dialog.tsx](apps/web/components/mail/outbox-dialog.tsx)                       | Account send status, pending cancellation and queue retry           |
@@ -136,7 +136,8 @@ Manifest backing the design-system page: [apps/web/app/(routes)/settings/design-
 | [snooze-dialog.tsx](apps/web/components/mail/snooze-dialog.tsx) | Snooze date picker |
 | [navbar.tsx](apps/web/components/mail/navbar.tsx) | Mail navigation header |
 | [render-labels.tsx](apps/web/components/mail/render-labels.tsx) | Inline label pills |
-| [select-all-checkbox.tsx](apps/web/components/mail/select-all-checkbox.tsx) | Bulk-select control |
+| [select-all-checkbox.tsx](apps/web/components/mail/select-all-checkbox.tsx) | Visible loaded/full matching selection using the same view scope |
+| [bulk-mail-toolbar.tsx](apps/web/components/mail/bulk-mail-toolbar.tsx) | Selected-thread actions, pending lock, reply-save preflight and one-account label controls |
 | [email-verification-badge.tsx](apps/web/components/mail/email-verification-badge.tsx) | Verified-sender badge |
 | [optimistic-thread-state.tsx](apps/web/components/mail/optimistic-thread-state.tsx) | Optimistic UI helpers |
 | [use-mail.ts](apps/web/components/mail/use-mail.ts) | Mail state hook |
@@ -324,7 +325,9 @@ All routers live under [apps/server/src/trpc/routes/](apps/server/src/trpc/route
 | `getState` | Current brain processing state |
 | `generateSummary` | Summarize a thread/conversation |
 | `getLabels` | List AI label classifications |
-| `updateLabels` | Update label set |
+| `updateLabels` | Update future-mail rules |
+| `labelPreviewStatus` / `createLabelPreview` | Read or replace a 24-hour account-owned preview batch of up to 20 threads |
+| `stepLabelPreview` / `approveLabelPreview` | Classify one item or apply only an explicitly approved stored suggestion |
 | `getPrompts` | List per-use-case prompts |
 | `updatePrompt` | Override a system prompt |
 
@@ -1081,3 +1084,16 @@ Native mail recovery, reply headers, Mac search and document save ordering were
 hardened. Source changes do not establish daily-use readiness. See the
 [native parity and Notion Mail audit](docs/audits/native-readiness-notion-mail-2026-09-06.md)
 for current gaps, fixes and evidence limits.
+
+
+### Web mail saved settings, September 7, 2026
+
+`settings.saveMailViews` stores reviewed view definitions for owned Gmail accounts.
+`settings.saveSignature` saves one owned mailbox signature, including an explicit empty
+value. Both use atomic JSON-field updates. Generic settings updates keep the current
+stored signatures and views. Settings reads never erase malformed stored data.
+
+The signature page labels legacy values Browser only and offers explicit Save/import.
+Compose and reply wait for fresh settings and owned-account verification before using
+a signature. Saved values win; legacy browser text remains active only if no server
+entry exists. Native signature storage and per-alias signatures are unchanged.

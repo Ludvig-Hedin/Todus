@@ -6,17 +6,13 @@ import {
 } from '@/providers/query-provider';
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { backgroundQueueAtom, isThreadInBackgroundQueueAtom } from '@/store/backgroundQueue';
-import { useConnectionFilter } from '@/providers/connection-filter-provider';
 import type { IGetThreadResponse } from '../../server/src/lib/driver/types';
 import { parseThreadIdentity, qualifyThreadId } from '@zero/shared';
-import { useSearchValue } from '@/hooks/use-search-value';
-import { useActiveConnection } from './use-connections';
-import useSearchLabels from './use-labels-search';
+import { useMailFilterScope } from '@/hooks/use-saved-mail-views';
 import { useSession } from '@/lib/auth-client';
 import { useAtom, useAtomValue } from 'jotai';
 import { useSettings } from './use-settings';
 import { useEffect, useMemo } from 'react';
-import { useParams } from 'react-router';
 import { useTheme } from 'next-themes';
 import { useQueryState } from 'nuqs';
 
@@ -25,39 +21,42 @@ const THREAD_DETAIL_STALE_TIME_MS = 1000 * 60 * 15;
 const THREAD_PREFETCH_COUNT = 3;
 
 export const useThreads = () => {
-  const { folder } = useParams<{ folder: string }>();
-  const [searchValue] = useSearchValue();
+  const scope = useMailFilterScope();
+  const { folder, query, labels, labelSourceConnectionId, singleConnectionId } = scope;
   const [backgroundQueue] = useAtom(backgroundQueueAtom);
   const isInQueue = useAtomValue(isThreadInBackgroundQueueAtom);
   const trpc = useTRPC();
   const trpcClient = useTRPCClient();
-  const { labels, labelSourceConnectionId } = useSearchLabels();
   const queryClient = useQueryClient();
   const [selectedThreadId] = useQueryState('threadId');
-  const { enabledConnectionIds } = useConnectionFilter();
-  const { data: activeConnection } = useActiveConnection();
-
-  // Convert Set to sorted array for stable query key
-  const enabledIds = useMemo(() => [...enabledConnectionIds].sort(), [enabledConnectionIds]);
+  const enabledIds = scope.accountIds;
 
   const isUnifiedView =
+    !scope.saved.requested &&
     folder !== 'draft' &&
     enabledIds.length > 0 &&
-    (enabledIds.length > 1 || enabledIds[0] !== activeConnection?.id);
-  const singleInput = { q: searchValue.value, folder, labelIds: labels, labelSourceConnectionId };
+    (enabledIds.length > 1 || enabledIds[0] !== singleConnectionId);
+  const singleInput = { q: query, folder, labelIds: labels, labelSourceConnectionId };
   const singleOptions = trpc.mail.listThreads.infiniteQueryOptions(singleInput, {
     initialCursor: '',
     getNextPageParam: (lastPage) => lastPage?.nextPageToken ?? null,
     staleTime: THREAD_SUMMARY_STALE_TIME_MS,
     refetchOnMount: false,
     refetchOnReconnect: true,
-    enabled: !isUnifiedView && !!activeConnection?.id,
+    enabled: scope.ready && !isUnifiedView && !!singleConnectionId,
   });
   const singleConnectionQuery = useInfiniteQuery({
     ...singleOptions,
-    queryKey: [...singleOptions.queryKey, { connectionId: activeConnection?.id }],
+    queryKey: [
+      ...singleOptions.queryKey,
+      {
+        connectionId: singleConnectionId,
+        savedView: scope.saved.requested ? scope.saved.scopeKey : undefined,
+      },
+    ],
     queryFn: async ({ pageParam, signal }) => {
-      const connectionId = activeConnection!.id;
+      if (!scope.ready || !singleConnectionId) throw new Error('Choose an available mail view.');
+      const connectionId = singleConnectionId;
       const page = await getScopedTRPCClient(connectionId).mail.listThreads.query(
         {
           ...singleInput,
@@ -81,7 +80,7 @@ export const useThreads = () => {
       ['mail', 'listThreadsMulti'],
       {
         folder,
-        q: searchValue.value,
+        q: query,
         labelIds: labels,
         labelSourceConnectionId,
         connectionIds: enabledIds,
@@ -90,10 +89,11 @@ export const useThreads = () => {
     ],
     initialPageParam: {} as Record<string, string>,
     queryFn: async ({ pageParam, signal }) => {
+      if (!scope.ready || !isUnifiedView) throw new Error('Choose an available mail view.');
       const page = await trpcClient.mail.listThreadsMulti.query(
         {
           folder,
-          q: searchValue.value,
+          q: query,
           labelIds: labels,
           labelSourceConnectionId,
           connectionIds: enabledIds,
@@ -127,6 +127,7 @@ export const useThreads = () => {
 
   // Unified thread list regardless of mode
   const threads = useMemo(() => {
+    if (!scope.ready) return [];
     if (isUnifiedView) {
       return multiConnectionQuery.data
         ? multiConnectionQuery.data.pages
@@ -143,6 +144,7 @@ export const useThreads = () => {
           .filter((e) => !isInQueue(`thread:${e.id}`))
       : [];
   }, [
+    scope.ready,
     isUnifiedView,
     singleConnectionQuery.data,
     singleConnectionQuery.dataUpdatedAt,
@@ -177,7 +179,7 @@ export const useThreads = () => {
   }, [isUnifiedView, isEmpty, multiConnectionQuery.data, singleConnectionQuery.data]);
 
   const loadMore = async () => {
-    if (activeQuery.isLoading || activeQuery.isFetching) return;
+    if (!scope.ready || activeQuery.isLoading || activeQuery.isFetching) return;
     if (isUnifiedView) {
       await multiConnectionQuery.fetchNextPage();
       return;

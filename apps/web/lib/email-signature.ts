@@ -1,10 +1,24 @@
-export function loadAccountSignature(connectionId?: string | null): string {
-  if (!connectionId || typeof window === 'undefined') return '';
+// Call only after this connection has been verified as owned by the current user.
+export function loadBrowserAccountSignature(connectionId: string): string | null {
+  if (typeof window === 'undefined') return null;
   try {
-    return window.localStorage.getItem(`web_signature_${connectionId}`) ?? '';
+    return window.localStorage.getItem(`web_signature_${connectionId}`);
   } catch {
-    return '';
+    return null;
   }
+}
+
+export function resolveAccountSignature(
+  signatures: Record<string, string>,
+  connectionId: string,
+  browserValue: string | null,
+): { text: string; source: 'server' | 'browser' | 'none' } {
+  if (Object.prototype.hasOwnProperty.call(signatures, connectionId)) {
+    return { text: signatures[connectionId] ?? '', source: 'server' };
+  }
+  return browserValue === null
+    ? { text: '', source: 'none' }
+    : { text: browserValue, source: 'browser' };
 }
 
 const htmlEntities: Record<string, string> = {

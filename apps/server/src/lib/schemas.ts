@@ -204,7 +204,45 @@ const categoriesSchema = z.array(mailCategorySchema).superRefine((cats, ctx) => 
   }
 });
 
+export const savedMailViewSchema = z
+  .object({
+    id: z.string().uuid(),
+    name: z.string().trim().min(1).max(60),
+    query: z.string().trim().max(2000),
+    connectionId: z.string().min(1),
+    folder: z.enum(['inbox', 'archive', 'sent', 'snoozed', 'spam', 'bin']),
+    labelIds: z.array(z.string().min(1)).max(50).default([]),
+    labelSourceConnectionId: z.string().min(1).optional(),
+    grouping: z.enum(['threads', 'people']).default('threads'),
+  })
+  .superRefine((view, ctx) => {
+    if (view.folder !== 'inbox' && view.labelIds.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Label filters are supported in Inbox views only.',
+      });
+    }
+    if (view.labelIds.some((id) => id.startsWith('Label_')) && !view.labelSourceConnectionId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Choose the mailbox that owns these custom labels.',
+      });
+    }
+  });
+export type SavedMailView = z.infer<typeof savedMailViewSchema>;
+export const savedMailViewsSchema = z
+  .array(savedMailViewSchema)
+  .max(20)
+  .refine(
+    (views) => new Set(views.map((view) => view.id)).size === views.length,
+    'Saved view IDs must be unique.',
+  );
+
+export const accountSignatureSchema = z.string().max(10000);
+
 export const userSettingsSchema = z.object({
+  accountSignatures: z.record(z.string().min(1).max(255), accountSignatureSchema).default({}),
+  savedMailViews: savedMailViewsSchema.default([]),
   language: z.string(),
   timezone: z.string(),
   location: z.string().default(''),
@@ -269,6 +307,8 @@ export const userSettingsSchema = z.object({
 export type UserSettings = z.infer<typeof userSettingsSchema>;
 
 export const defaultUserSettings: UserSettings = {
+  accountSignatures: {},
+  savedMailViews: [],
   language: 'en',
   timezone: 'UTC',
   location: '',

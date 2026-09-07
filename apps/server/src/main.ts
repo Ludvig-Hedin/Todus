@@ -24,9 +24,9 @@ import { deliveryFingerprint, getDeliveryClient } from './lib/mail-delivery';
 import { getZeroAgent, getZeroDB, verifyToken } from './lib/server-utils';
 import { SyncThreadsWorkflow } from './workflows/sync-threads-workflow';
 import { ShardRegistry, ZeroAgent, ZeroDriver } from './routes/agent';
+import { eq, and, desc, asc, inArray, gt, sql } from 'drizzle-orm';
 import { wakeSnoozedThreads } from './lib/wake-snoozed-threads';
 import { ThreadSyncWorker } from './routes/agent/sync-worker';
-import { eq, and, desc, asc, inArray, gt } from 'drizzle-orm';
 import { oAuthDiscoveryMetadata } from 'better-auth/plugins';
 import { ThinkingMCP } from './lib/sequential-thinking';
 import { serializeSignedCookie } from 'better-call';
@@ -157,6 +157,14 @@ export class DbRpcDO extends RpcTarget {
 
   async updateUserSettings(settings: typeof defaultUserSettings) {
     return await this.mainDo.updateUserSettings(this.userId, settings);
+  }
+
+  async saveAccountSignature(connectionId: string, value: string) {
+    return await this.mainDo.saveAccountSignature(this.userId, connectionId, value);
+  }
+
+  async saveMailViews(views: typeof defaultUserSettings.savedMailViews) {
+    return await this.mainDo.saveMailViews(this.userId, views);
   }
 
   async createConnection(
@@ -398,7 +406,7 @@ class ZeroDB extends DurableObject<ZeroEnv> {
     return await this.db.insert(userSettings).values({
       id: crypto.randomUUID(),
       userId,
-      settings,
+      settings: { ...settings, accountSignatures: {}, savedMailViews: [] },
       createdAt: new Date(),
       updatedAt: new Date(),
     });
@@ -410,14 +418,61 @@ class ZeroDB extends DurableObject<ZeroEnv> {
       .values({
         id: crypto.randomUUID(),
         userId,
-        settings,
+        settings: { ...settings, accountSignatures: {}, savedMailViews: [] },
         createdAt: new Date(),
         updatedAt: new Date(),
       })
       .onConflictDoUpdate({
         target: userSettings.userId,
         set: {
-          settings,
+          // Full settings forms can hold old copies of these independently edited fields.
+          settings: sql`${JSON.stringify(settings)}::jsonb || jsonb_build_object(
+            'accountSignatures', COALESCE(${userSettings.settings}->'accountSignatures', '{}'::jsonb),
+            'savedMailViews', COALESCE(${userSettings.settings}->'savedMailViews', '[]'::jsonb)
+          )`,
+          updatedAt: new Date(),
+        },
+      });
+  }
+
+  async saveAccountSignature(userId: string, connectionId: string, value: string) {
+    if (!(await this.findUserConnection(userId, connectionId))) {
+      throw new Error('This mailbox is unavailable.');
+    }
+    const entry = { [connectionId]: value };
+    return await this.db
+      .insert(userSettings)
+      .values({
+        id: crypto.randomUUID(),
+        userId,
+        settings: { ...defaultUserSettings, accountSignatures: entry },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: userSettings.userId,
+        set: {
+          settings: sql`jsonb_set(${userSettings.settings}, '{accountSignatures}',
+          COALESCE(${userSettings.settings}->'accountSignatures', '{}'::jsonb) || ${JSON.stringify(entry)}::jsonb, true)`,
+          updatedAt: new Date(),
+        },
+      });
+  }
+
+  async saveMailViews(userId: string, views: typeof defaultUserSettings.savedMailViews) {
+    return await this.db
+      .insert(userSettings)
+      .values({
+        id: crypto.randomUUID(),
+        userId,
+        settings: { ...defaultUserSettings, savedMailViews: views },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: userSettings.userId,
+        set: {
+          settings: sql`jsonb_set(${userSettings.settings}, '{savedMailViews}', ${JSON.stringify(views)}::jsonb, true)`,
           updatedAt: new Date(),
         },
       });

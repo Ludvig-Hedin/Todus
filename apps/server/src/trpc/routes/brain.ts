@@ -1,13 +1,113 @@
+import {
+  getLabelPreviewClient,
+  publicLabelPreview,
+  processLabelPreview,
+} from '../../lib/auto-label-preview';
 import { EProviders, EPrompts, type ISubscribeBatch } from '../../types';
 import { disableBrainFunction, getPrompts } from '../../lib/brain';
 import { autoLabelRulesSchema } from '../../lib/auto-label-rules';
+import { connectionToDriver } from '../../lib/server-utils';
 import { activeConnectionProcedure, router } from '../trpc';
 import { setSubscribedState } from '../../lib/utils';
+import { getContext } from 'hono/context-storage';
+import type { HonoContext } from '../../ctx';
 import { defaultLabels } from '../../types';
+import { TRPCError } from '@trpc/server';
 import { env } from '../../env';
 import { z } from 'zod';
 
+const threadIdsSchema = z
+  .array(
+    z
+      .string()
+      .max(128)
+      .regex(/^[a-f0-9]+$/i),
+  )
+  .min(1)
+  .max(20);
+const previewProcedure = activeConnectionProcedure.use(({ ctx, next }) => {
+  if (ctx.activeConnection.providerId !== 'google')
+    throw new TRPCError({ code: 'BAD_REQUEST', message: 'Label previews need a Gmail account.' });
+  return next({ ctx });
+});
+
 export const brainRouter = router({
+  labelPreviewStatus: previewProcedure.query(async ({ ctx }) => {
+    const client = await getLabelPreviewClient(
+      ctx.activeConnection.id,
+      getContext<HonoContext>().executionCtx,
+    );
+    return publicLabelPreview(
+      await client.labelPreviewStore({
+        type: 'get',
+        ownerId: ctx.sessionUser.id,
+        connectionId: ctx.activeConnection.id,
+      }),
+    );
+  }),
+  createLabelPreview: previewProcedure
+    .input(z.object({ rules: autoLabelRulesSchema, ids: threadIdsSchema }))
+    .mutation(async ({ ctx, input }) => {
+      const client = await getLabelPreviewClient(
+        ctx.activeConnection.id,
+        getContext<HonoContext>().executionCtx,
+      );
+      return publicLabelPreview(
+        await client.labelPreviewStore({
+          rules: input.rules,
+          threadIds: input.ids,
+          type: 'create',
+          ownerId: ctx.sessionUser.id,
+          connectionId: ctx.activeConnection.id,
+        }),
+      );
+    }),
+  approveLabelPreview: previewProcedure
+    .input(z.object({ jobId: z.string().uuid(), ids: threadIdsSchema }))
+    .mutation(async ({ ctx, input }) => {
+      const client = await getLabelPreviewClient(
+        ctx.activeConnection.id,
+        getContext<HonoContext>().executionCtx,
+      );
+      return publicLabelPreview(
+        await client.labelPreviewStore({
+          jobId: input.jobId,
+          threadIds: input.ids,
+          type: 'approve',
+          ownerId: ctx.sessionUser.id,
+          connectionId: ctx.activeConnection.id,
+        }),
+      );
+    }),
+  stepLabelPreview: previewProcedure
+    .input(
+      z.object({
+        jobId: z.string().uuid(),
+        id: z
+          .string()
+          .max(128)
+          .regex(/^[a-f0-9]+$/i),
+        retry: z.boolean().default(false),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const client = await getLabelPreviewClient(
+        ctx.activeConnection.id,
+        getContext<HonoContext>().executionCtx,
+      );
+      return processLabelPreview(
+        {
+          jobId: input.jobId,
+          threadId: input.id,
+          retry: input.retry,
+          type: 'claim',
+          ownerId: ctx.sessionUser.id,
+          connectionId: ctx.activeConnection.id,
+        },
+        (action) => client.labelPreviewStore(action),
+        connectionToDriver(ctx.activeConnection),
+      );
+    }),
   enableBrain: activeConnectionProcedure.mutation(async ({ ctx }) => {
     const connection = ctx.activeConnection as { id: string; providerId: EProviders };
     await setSubscribedState(connection.id, connection.providerId);

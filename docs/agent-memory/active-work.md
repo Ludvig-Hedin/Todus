@@ -13,7 +13,6 @@ working tree and one branch (`main`).
 
 | Task | Agent | Branch | Touched areas (globs) | Status | Updated |
 |------|-------|--------|-----------------------|--------|---------|
-| _(none)_ | — | — | — | — | — |
 
 Stale rows are worse than no rows. If a row is older than a few days and its work is in
 `git log`, delete it.

@@ -29,6 +29,7 @@ import { ThreadContextMenu } from '@/components/context/thread-context';
 import { useOptimisticActions } from '@/hooks/use-optimistic-actions';
 import { parseAsString, useQueryState, useQueryStates } from 'nuqs';
 import { useMail, type Config } from '@/components/mail/use-mail';
+import { useSavedMailViews } from '@/hooks/use-saved-mail-views';
 import { type ThreadDestination } from '@/lib/thread-actions';
 import type { MailSelectMode, ThreadProps } from '@/types';
 import { useSearchValue } from '@/hooks/use-search-value';
@@ -283,10 +284,9 @@ const ThreadContent = memo(
           >
             <div
               className={cn(
-                'z-25 bg-popover absolute right-2 flex -translate-y-1/2 items-center gap-0.5 rounded-lg border p-0.5 shadow-[0_2px_8px_rgba(0,0,0,0.06)] transition-opacity duration-100',
-                'opacity-35 focus-within:opacity-100 group-hover:opacity-100',
-                (isMailSelected || isKeyboardFocused) && 'opacity-100',
-                index === 0 ? 'top-4' : 'top-[-1px]',
+                'z-25 bg-popover absolute right-2 top-2 hidden items-center gap-0.5 rounded-lg border p-0.5 shadow-[0_2px_8px_rgba(0,0,0,0.06)] transition-opacity duration-100 md:flex',
+                'opacity-0 focus-within:opacity-100 group-hover:opacity-100',
+                isKeyboardFocused && 'opacity-100',
               )}
             >
               <Tooltip>
@@ -465,6 +465,16 @@ const ThreadContent = memo(
                           </span>
                         ) : null} */}
                       </span>
+                      {displayStarred && (
+                        <span role="img" aria-label="Starred" className="inline-flex shrink-0">
+                          <Star2 className="size-3 fill-yellow-400 stroke-yellow-400" />
+                        </span>
+                      )}
+                      {displayImportant && (
+                        <span role="img" aria-label="Important" className="inline-flex shrink-0">
+                          <ExclamationCircle className="size-3 fill-orange-400" />
+                        </span>
+                      )}
                       {hasDraft ? (
                         <Tooltip>
                           <TooltipTrigger asChild>
@@ -489,7 +499,7 @@ const ThreadContent = memo(
                           isMailSelected && 'opacity-100',
                         )}
                       >
-                        {formatDate(receivedOn.split('.')[0] || '')}
+                        {formatDate(receivedOn)}
                       </p>
                     ) : null}
                   </div>
@@ -589,7 +599,15 @@ type DraftRowSummary = {
 };
 
 const Draft = memo(
-  ({ message, index }: { message: { id: string; $raw?: unknown }; index: number }) => {
+  ({
+    message,
+    index,
+    isKeyboardFocused,
+  }: {
+    message: { id: string; $raw?: unknown };
+    index: number;
+    isKeyboardFocused?: boolean;
+  }) => {
     // Render directly from the parsed draft already attached to the listThreads
     // page payload via `$raw`. Previously this component called
     // `useDraft(message.id)` per row, which fanned out into N tRPC requests on
@@ -669,8 +687,8 @@ const Draft = memo(
         >
           <div
             className={cn(
-              'shadow-xs bg-popover absolute right-2 z-20 flex -translate-y-1/2 items-center gap-1 rounded-xl border p-1 opacity-0 focus-within:opacity-100 group-hover:opacity-100',
-              index === 0 ? 'top-4' : 'top-[-1px]',
+              'shadow-xs bg-popover absolute right-2 top-2 z-20 flex items-center gap-1 rounded-xl border p-1 opacity-100 md:opacity-0 md:focus-within:opacity-100 md:group-hover:opacity-100',
+              isKeyboardFocused && 'md:opacity-100',
             )}
             aria-busy={optimisticState.isRemoving}
           >
@@ -692,7 +710,7 @@ const Draft = memo(
               </TooltipContent>
             </Tooltip>
           </div>
-          <div className="flex w-full items-center justify-between gap-4 px-4">
+          <div className="flex w-full items-center justify-between gap-4 pl-4 pr-14 md:pr-4">
             <div className="flex w-full justify-between">
               <div className="w-full">
                 <div className="flex w-full flex-row items-center justify-between">
@@ -789,6 +807,15 @@ const PersonRow = memo(function PersonRow({
   );
 });
 
+function MobileMailScrollEnd() {
+  return (
+    <div
+      aria-hidden="true"
+      className="h-[calc(9rem+env(safe-area-inset-bottom))] shrink-0 md:hidden"
+    />
+  );
+}
+
 /** Full People list — groups inbox threads by sender */
 const PeopleList = memo(function PeopleList({
   onSelectPerson,
@@ -846,6 +873,7 @@ const PeopleList = memo(function PeopleList({
           onClick={() => onSelectPerson(sender.email, sender.name)}
         />
       ))}
+      <MobileMailScrollEnd />
     </div>
   );
 });
@@ -950,19 +978,22 @@ const PersonThreadsView = memo(function PersonThreadsView({
             {(index) => {
               const item = threads[index];
               return item ? (
-                <Thread
-                  key={item.id}
-                  message={item}
-                  isKeyboardFocused={false}
-                  index={index}
-                  onClick={(msg) => async () => {
-                    const id = msg.threadId ?? msg.id;
-                    await requestNavigation(async () => {
-                      await setThreadId(id);
-                      await setDraftId(null);
-                    });
-                  }}
-                />
+                <>
+                  <Thread
+                    key={item.id}
+                    message={item}
+                    isKeyboardFocused={false}
+                    index={index}
+                    onClick={(msg) => async () => {
+                      const id = msg.threadId ?? msg.id;
+                      await requestNavigation(async () => {
+                        await setThreadId(id);
+                        await setDraftId(null);
+                      });
+                    }}
+                  />
+                  {index === threads.length - 1 && <MobileMailScrollEnd />}
+                </>
               ) : (
                 <></>
               );
@@ -978,6 +1009,113 @@ const PersonThreadsView = memo(function PersonThreadsView({
     </div>
   );
 });
+
+// Saved views group only their filtered pages, never the default-account sender index.
+function SavedViewPeople({
+  items,
+  loading,
+  hasMore,
+  loadMore,
+  onClick,
+}: {
+  items: ReturnType<typeof useThreads>[1];
+  loading: boolean;
+  hasMore: boolean;
+  loadMore: () => void;
+  onClick: ThreadProps['onClick'];
+}) {
+  const [selectedEmail, setSelectedEmail] = useState<string | null>(null);
+  const groups = useMemo(() => {
+    const result = new Map<string, { sender: SenderEntry; items: typeof items }>();
+    for (const item of items) {
+      const email = item.latestSender?.email?.trim().toLowerCase() ?? '';
+      const group = result.get(email);
+      if (group) {
+        group.items.push(item);
+        group.sender.threadCount += 1;
+      } else {
+        result.set(email, {
+          sender: {
+            email,
+            name: item.latestSender?.name ?? (email ? null : 'Unknown sender'),
+            threadCount: 1,
+            latestDate: item.latestReceivedOn ?? null,
+            latestSubject: item.latestSubject ?? null,
+          },
+          items: [item],
+        });
+      }
+    }
+    return result;
+  }, [items]);
+  const selected = selectedEmail === null ? null : groups.get(selectedEmail);
+  return (
+    <div className="flex h-full flex-col overflow-hidden">
+      <p className="text-muted-foreground px-4 py-2 text-xs">
+        {loading && !items.length ? (
+          'Loading matching threads…'
+        ) : (
+          <>
+            People in {items.length} loaded matching threads.{' '}
+            {hasMore ? 'Load more to include older matches.' : 'All matching pages are loaded.'}
+          </>
+        )}
+      </p>
+      {selectedEmail !== null && (
+        <Button variant="ghost" className="self-start" onClick={() => setSelectedEmail(null)}>
+          <ChevronLeft className="size-4" />
+          All people
+        </Button>
+      )}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {selectedEmail !== null
+          ? (selected?.items.map((item, index) => (
+              <Thread
+                key={item.id}
+                message={item}
+                index={index}
+                isKeyboardFocused={false}
+                onClick={onClick}
+              />
+            )) ?? <p className="p-4 text-sm">No loaded threads from this sender.</p>)
+          : [...groups.entries()].map(([email, group]) =>
+              email ? (
+                <PersonRow
+                  key={email}
+                  sender={group.sender}
+                  onClick={() => setSelectedEmail(email)}
+                />
+              ) : (
+                <Button
+                  key="unknown"
+                  variant="ghost"
+                  className="m-2"
+                  onClick={() => setSelectedEmail('')}
+                >
+                  Unknown sender ({group.items.length})
+                </Button>
+              ),
+            )}
+        {!loading && items.length === 0 && (
+          <p className="p-4 text-sm">No mail matches this view.</p>
+        )}
+        {hasMore && (
+          <div className="p-3">
+            <Button variant="outline" disabled={loading} onClick={loadMore}>
+              {loading ? 'Loading…' : 'Load more matching mail'}
+            </Button>
+          </div>
+        )}
+        {loading && !hasMore && (
+          <p role="status" className="p-3 text-sm">
+            Loading mail…
+          </p>
+        )}
+        <MobileMailScrollEnd />
+      </div>
+    </div>
+  );
+}
 
 export const MailList = memo(
   function MailList() {
@@ -1011,13 +1149,15 @@ export const MailList = memo(
     // shared key meant opening the AI sidebar wiped the People view back to
     // Threads, and visiting People view caused the AI to read an unrecognized
     // viewMode value.
+    const savedView = useSavedMailViews();
     const [viewMode, setViewMode] = useQueryState('inboxView');
     const [personEmail, setPersonEmail] = useQueryState('personEmail');
     const [personName, setPersonName] = useQueryState('personName');
-    const isPeopleView = viewMode === 'people';
+    const isPeopleView = (savedView.requested ? savedView.active?.grouping : viewMode) === 'people';
 
     // Only show the toggle for inbox (meaningful to group by sender)
-    const showViewToggle = (!folder || folder === 'inbox') && !!activeConnection;
+    const showViewToggle =
+      !savedView.requested && (!folder || folder === 'inbox') && !!activeConnection;
 
     useEffect(() => {
       const handleKeyDown = (event: KeyboardEvent) => {
@@ -1187,7 +1327,7 @@ export const MailList = memo(
       ],
     );
 
-    const isFiltering = searchValue.value.trim().length > 0;
+    const isFiltering = !!savedView.requested || searchValue.value.trim().length > 0;
 
     useEffect(() => {
       if (isFiltering && !isLoading) {
@@ -1198,6 +1338,8 @@ export const MailList = memo(
     }, [isLoading, isFiltering, setSearchValue]);
 
     const clearFilters = () => {
+      void savedView.setRequestedId(null);
+      void setViewMode(null);
       setSearchValue({
         value: '',
         highlight: '',
@@ -1231,6 +1373,7 @@ export const MailList = memo(
                 <div className="h-4 w-4 animate-spin rounded-full border-2 border-neutral-900 border-t-transparent dark:border-white dark:border-t-transparent" />
               </div>
             ) : null}
+            {index === filteredItems.length - 1 && <MobileMailScrollEnd />}
           </>
         ) : (
           <></>
@@ -1304,7 +1447,27 @@ export const MailList = memo(
                 <BackgroundRefreshIndicator label="Updating mail" />
               </div>
             ) : null}
-            {personEmail ? (
+            {savedView.active ? (
+              isError ? (
+                <div role="alert" className="space-y-2 p-4 text-sm">
+                  Could not load this view.
+                  <Button variant="outline" onClick={() => void refetch()}>
+                    Retry
+                  </Button>
+                </div>
+              ) : (
+                <SavedViewPeople
+                  key={savedView.scopeKey}
+                  items={filteredItems}
+                  loading={isLoading || isFetching}
+                  hasMore={!!hasNextPage}
+                  loadMore={() => {
+                    void loadMore();
+                  }}
+                  onClick={handleMailClick}
+                />
+              )
+            ) : personEmail ? (
               <PersonThreadsView
                 email={personEmail}
                 name={personName}
@@ -1342,7 +1505,10 @@ export const MailList = memo(
               )}
             >
               <>
-                {isLoading || isRestoring || (isFetching && items.length === 0) ? (
+                {savedView.loading ||
+                isLoading ||
+                isRestoring ||
+                (isFetching && items.length === 0) ? (
                   // Show skeleton rows while loading/restoring IDB cache so user sees structure, not "It's empty here"
                   <div className="flex flex-1 flex-col gap-0.5 px-1 pt-2">
                     {Array.from({ length: 9 }).map((_, i) => (
@@ -1360,7 +1526,17 @@ export const MailList = memo(
                       </div>
                     ))}
                   </div>
-                ) : !isConnectionLoading && !activeConnection ? (
+                ) : savedView.error ? (
+                  <div
+                    role="alert"
+                    className="flex w-full flex-col items-center justify-center gap-3 p-6 text-center text-sm"
+                  >
+                    <p>{savedView.error}</p>
+                    <Button variant="outline" onClick={clearFilters}>
+                      Clear view
+                    </Button>
+                  </div>
+                ) : !savedView.active && !isConnectionLoading && !activeConnection ? (
                   <div className="flex w-full items-center justify-center">
                     <div className="flex max-w-sm flex-col items-center justify-center gap-2 text-center">
                       <EmptyStateIcon width={200} height={200} />

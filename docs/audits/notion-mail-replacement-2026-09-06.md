@@ -46,17 +46,17 @@ Notion reference groups are linked below the table so each feature can be checke
 | Rich compose / attachments / CC / BCC              | Supported                                 | Existing Tiptap compose and attachments                                | Present; real attachment round trip unverified                        |
 | Draft saving                                       | Supported                                 | Full-form revision tracking and serialized saves                       | Repaired; close waits for successful save                             |
 | Reply / reply all / forward                        | Supported                                 | Subject fallback and preserved failed reply                            | Repaired; provider threading acceptance required                      |
-| Signatures                                         | Supported                                 | Account-specific plain-text signature plus optional Todus footer       | Present; web signature is device-local, not synced                    |
+| Signatures                                         | Supported                                 | Synced account plain-text signature plus optional Todus footer         | Added web sync; per-alias/rich signatures remain partial                    |
 | Undo Send                                          | Supported                                 | Atomic pending-only cancellation, user-bound recovery                  | Repaired; cancellation race needs live proof                          |
 | Send later                                         | Supported                                 | Durable operation identity, queue scheduling and visible Outbox        | Repaired; long-delay and failure recovery proof required              |
 | Delivery status                                    | Standard mailbox state                    | Pending, Sending, Sent, Cancelled, Check delivery                      | Clearer explicit uncertain-send state; not proof of recipient receipt |
 | Snooze                                             | Supported                                 | Wake metadata before hiding; scheduled return to Inbox                 | Repaired; cron/provider run unverified                                |
 | Message HTML                                       | Email reader                              | Scriptless isolated frame, blocked remote images, retry and plain text | Repaired; representative real MIME corpus still required              |
 | Automatic labels                                   | Natural-language rules                    | Saved rules now drive pipeline; approved labels only; additive         | Core available; quality not benchmarked                               |
-| Label preview on examples                          | Supported                                 | No sample preview before saving rules                                  | Missing                                                               |
-| Apply rules to chosen past-mail window             | Supported                                 | Rules apply to new/updated processing                                  | Missing dedicated historical relabel flow                             |
-| Learn from manual corrections                      | Supported                                 | Manual labels preserved; no correction-learning guarantee              | Missing                                                               |
-| Saved views / custom properties                    | Rich filters, grouping and sorting        | Label category presets and sender grouping                             | Partial; not arbitrary Notion view parity                             |
+| Label preview on examples                          | Supported                                 | Same classifier on a bounded reviewed batch                            | Added; live AI quality still needs evaluation                                                               |
+| Apply rules to chosen past-mail window             | Supported                                 | Search/date/page selection, up to 20 reviewed threads per batch          | Added with pause/resume/retry; no whole-mailbox background job                             |
+| Learn from manual corrections                      | Supported                                 | Todus manual removals block later auto re-adds on that thread           | Correction preservation added; generalized learning still missing                                                               |
+| Saved views / custom properties                    | Rich filters, grouping and sorting        | Owned exact-query views, folders and filtered People grouping           | Added core views; arbitrary properties/sort remain partial                             |
 | Noise control                                      | Views and inbox routing                   | Conservative labels and existing Gmail spam handling                   | Keeps uncertain mail visible; no claim of learned routing             |
 | AI reply writing                                   | Draft and quick reply help                | Existing previews and separate user Send action                        | Present; reply quality needs real examples                            |
 | Snippets / templates                               | Named slash snippets with reusable fields | Searchable templates insert at cursor, retain filled fields            | Partial; named slash shortcut parity absent                           |
@@ -256,9 +256,9 @@ Before the CEO switches, prove these on a dedicated Google test account:
 
 ## Remaining product gaps
 
-Notion's historical relabel preview, correction learning, arbitrary custom views,
+Generalized correction learning, arbitrary custom properties/sort, public
 booking links, named slash snippets and Notion-context import
-remain distinct missing features. Device-local signatures, default-account Drafts,
+remain distinct missing features. Default-account Drafts,
 native bookmark account handling and limited alias RSVP need clear product expectations.
 These are not hidden behind a “ready” label.
 
@@ -291,3 +291,130 @@ they were not run under the shared-machine rule.
 
 Screenshots: [desktop picker](assets/notion-mail-2026-09-07/calendar-availability-desktop.png)
 and [phone conflict](assets/notion-mail-2026-09-07/calendar-availability-conflict-mobile.png).
+
+
+## Reviewed labels and saved mail views, September 7
+
+Auto label has separate future-rule and past-mail panels. The optional agency examples
+add Clients, Team, Finance, Scheduling and Reading as editable drafts without replacing
+existing names or saving rules. The preview uses the same classifier as incoming mail.
+Users choose up to 20 threads from selection or paged Gmail search with date limits,
+review matched labels and choose exactly which matches to apply. No-match and failed
+items stay visible. The stored rules/results are fixed for the batch. Progress lasts
+24 hours; processing needs the panel open, and close/pause stops after the current item.
+
+Fake-provider browser checks previewed two threads without an approval or rule-save
+request. One matched and one did not. Applying one selected match sent one approval
+and processed only that thread. Agency examples stayed unsaved. The 375 px panel had
+no horizontal overflow. This proves UI requests and state, not model quality or Gmail
+writes. The preview footer now says Close; Save rules belongs only to the future-rule
+panel, so the two actions are distinct.
+
+Saved views replace the unreachable global saved-search screen. Each view stores an
+owned Gmail account, exact query, supported folder, optional Inbox labels and Threads
+or People display. People groups only the currently loaded matching threads, with
+explicit pagination. Invalid or unavailable ownership/settings stop the view and its
+bulk selection instead of falling back to a different inbox. Reads no longer erase
+stored settings when a field fails validation.
+
+The browser created and edited a view for the second account. Requests used that exact
+account and query. People mode grouped the two loaded matches and drilling into one
+sender showed only that sender's matching row. It made no unfiltered sender-list call.
+The screenshot pass also found a shared select portal below the dialog overlay. Raising
+that portal above the dialog fixed normal pointer selection of the mailbox.
+
+Screenshots: [label preview](assets/notion-mail-2026-09-07/label-preview-desktop.png)
+and [phone apply progress](assets/notion-mail-2026-09-07/label-apply-mobile.png).
+
+
+### Manual correction preservation
+
+A custom label removed through Todus is remembered by its stable Gmail label ID for
+that account and thread. The preference is recorded only after the provider accepts
+the change. Later automatic suggestions cannot re-add it. Explicit manual Add clears
+the preference; reviewed Apply may override it without erasing it. All three provider
+write paths share a per-thread queue. Label IDs take precedence over lookalike names.
+
+Renames keep the ID preference. A deleted and recreated label has a new ID and no old
+preference. An unchanged rule with the old renamed name may create a new label. Gmail
+UI removals are not recorded by this path. This is source-reviewed correction
+preservation, not a claim that the model learns preferences across other messages.
+Focused tests were written but not run. No real provider mutation was performed.
+
+
+### Synced signatures and protected settings
+
+Per-account web signatures now have explicit server Save and browser import. A saved
+empty value means no personal signature. Existing browser-only text remains active
+for its verified owned mailbox until a server entry replaces it. Compose waits for a
+fresh settings read and cache restore before using a signature; errors offer Retry
+signature or explicit Signature off. Dirty settings text survives failed saves/refetch.
+
+Dedicated signature and saved-view writes change only their own JSON fields. Generic
+settings writes atomically preserve the current database values for both fields,
+avoiding erasure from another tab's old full-settings snapshot. There is no new table.
+This atomic SQL behavior was source-reviewed, not executed against a database here.
+
+The browser showed the existing local signature as Browser only. A failed save kept
+edited text and an error. Retry stored the intended account value. Saving an empty
+signature stored an explicit empty entry and retained the old local text for optional
+import. The 375 px settings page and settled confirmation toast fit the screen.
+[Phone screenshot](assets/notion-mail-2026-09-07/synced-signatures-mobile.png).
+
+
+### Bulk controls and list layout
+
+The existing Select all component had no caller. It is now visible and stays mounted,
+with keyboard and pointer input. Full matching selection uses the same saved query,
+folder and account as the list. In the browser, both the page and full-selection request
+used the second account and `is:unread has:attachment`. The full-selection request added
+only paging size, not a broader filter. Missing-view checks made no list request,
+disabled selection and hid the account-specific Auto label action.
+
+Selected threads now expose Archive, Trash, read/unread and label actions with the
+existing Undo and partial-failure handling. Labels require one selected account and
+say so when selection spans accounts. Draft IDs cannot enter normal thread actions.
+A pending action disables repeated input. Reply-save preflight protects an open draft.
+
+The old list height ignored the header. At 1440 by 1000 pixels, the visible panel ended
+at y=996 but the scroll surface ended at y=1132, clipping its last 136 pixels. The layout
+now assigns the remaining height below the header to the list. Saved-view details also
+use a full text row, with buttons below, for readable phone widths.
+
+
+### Final smart-mail browser pass, 7 September
+
+The saved-view manager saved an edited name and People display through the dedicated
+settings endpoint. A reload used the changed server query, `subject:decision`, on
+the second account. An unavailable view disabled selection and made no fallback inbox
+visible. One shared fresh read protects persisted view definitions. Ordinary background
+account reads keep an accepted selection; changed definitions, ownership and errors
+still invalidate its scope. This fixes a browser-found Select all reset.
+
+Bulk Archive followed by Undo made no mail mutation request. A rejected Mark read
+request kept both selected messages and showed the provider error. Explicit Add label
+then sent both raw thread IDs and the stable label ID to the second account only. The
+label appeared in both rows after the fake response.
+[Phone bulk controls](assets/notion-mail-2026-09-07/bulk-actions-mobile.png).
+
+An 80-message list now reaches its last row inside the desktop panel. Phone scroll
+space puts the final row above the floating controls. The last title ended at y=633.5
+in a 375 by 812 viewport; the assistant control began at y=748. Neither layout had
+horizontal page overflow. Desktop row actions stay inside their own row and appear
+on hover or keyboard focus. Phone status icons and draft discard remain available.
+The final pass also found that stripping fractional seconds removed the UTC suffix
+from message dates. Passing the full timestamp fixes the two-hour difference between
+Threads and People in the Stockholm fixture. The final browser retake showed 12:13 PM
+in both displays.
+[Desktop list](assets/notion-mail-2026-09-07/mail-list-last-row-desktop.png),
+[phone list](assets/notion-mail-2026-09-07/mail-list-last-row-mobile.png),
+[unavailable view](assets/notion-mail-2026-09-07/saved-view-unavailable-mobile.png).
+
+A saved empty signature suppressed the old browser signature in a fresh composer.
+A server signature containing literal HTML characters stayed plain text in the fake
+send payload. The chosen account, sender alias and attachment survived that failed send.
+
+All of these browser requests used intercepted fixtures. This proves the UI and
+request boundaries, not real Google delivery, AI quality or database behavior. Pure
+regression tests were authored and source-reviewed but not run. The combined release
+gate, authenticated Google acceptance and cutover permission remain required.

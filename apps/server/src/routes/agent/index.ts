@@ -31,6 +31,7 @@ import {
   connectionToDriver,
   findLegacyConnectionById,
   getZeroSocketAgent,
+  modifyThreadLabelsInDB,
   isMissingConnectionColorError,
   reSyncThread,
 } from '../../lib/server-utils';
@@ -66,11 +67,14 @@ import {
   type ISnoozeBatch,
   type ParsedMessage,
 } from '../../types';
+import { AutoLabelPreviewStore, type PreviewStoreAction } from '../../lib/auto-label-preview-store';
+import { mutateLabelsWithCorrections, type LabelMutationInput } from '../../lib/label-corrections';
 import { generateWhatUserCaresAbout, type UserTopic } from '../../lib/analyze/interests';
 import { DurableObjectOAuthClientProvider } from 'agents/mcp/do-oauth-client-provider';
 import { MailDeliveryStore, type DeliveryRecord } from '../../lib/mail-delivery-store';
 import { AiChatPrompt, GmailSearchAssistantSystemPrompt } from '../../lib/prompts';
 import { resolveModel, type AIProvider } from '../../lib/ai-model-resolver';
+import { refreshThread, refreshState } from '../../lib/gmail-history-sync';
 import { getSharedAIProfilePromptForUser } from '../../lib/ai-profile';
 import { injectMentionContextIntoMessages } from '../../lib/mentions';
 import { Migratable, Queryable, Transfer } from 'dormroom';
@@ -349,6 +353,7 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
   transfer = new Transfer(this);
   sql: SqlStorage;
   private db: DB;
+  private labelMutationTails = new Map<string, Promise<unknown>>();
   private syncThreadsInProgress: Map<string, boolean> = new Map();
   private driver: MailManager | null = null;
   private agent: DurableObjectStub<ZeroAgent> | null = null;
@@ -659,6 +664,79 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
       throw new Error('No driver available');
     }
     return this.driver.normalizeIds(ids);
+  }
+
+  async mutateLabelsRemembering(input: LabelMutationInput) {
+    if (!this.driver || !this.connection) await this.setupAuth();
+    if (
+      !this.driver ||
+      !this.connection ||
+      this.connection.providerId !== 'google' ||
+      this.connection.id !== input.connectionId ||
+      this.connection.userId !== input.ownerId ||
+      !/^[a-f0-9]{1,128}$/i.test(input.threadId)
+    )
+      throw new Error('The labeling account or thread is unavailable.');
+    const driver = this.driver;
+    const previous = this.labelMutationTails.get(input.threadId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => {})
+      .then(async () => {
+        const guard = async () => {
+          if (
+            this.connection?.id !== input.connectionId ||
+            this.connection.userId !== input.ownerId
+          ) {
+            throw new Error('The labeling account changed.');
+          }
+          if (input.mode === 'reviewed') {
+            await new AutoLabelPreviewStore(this.ctx.storage).act({
+              type: 'check',
+              ownerId: input.ownerId,
+              connectionId: input.connectionId,
+              jobId: input.jobId,
+              token: input.token,
+            });
+          }
+        };
+        await guard();
+        return mutateLabelsWithCorrections(
+          this.ctx.storage,
+          input,
+          driver,
+          guard,
+          async (localAdd, localRemove) => {
+            let snapshotError: unknown;
+            try {
+              await refreshThread(input.connectionId, input.threadId, driver, this.env);
+              if (localAdd.length || localRemove.length) {
+                await modifyThreadLabelsInDB(
+                  input.connectionId,
+                  input.threadId,
+                  localAdd,
+                  localRemove,
+                );
+              }
+            } catch (error) {
+              snapshotError = error;
+            }
+            await refreshState(input.connectionId, [input.threadId]);
+            if (snapshotError) throw snapshotError;
+          },
+        );
+      });
+    this.labelMutationTails.set(input.threadId, next);
+    try {
+      return await next;
+    } finally {
+      if (this.labelMutationTails.get(input.threadId) === next) {
+        this.labelMutationTails.delete(input.threadId);
+      }
+    }
+  }
+
+  async labelPreviewStore(action: PreviewStoreAction) {
+    return new AutoLabelPreviewStore(this.ctx.storage).act(action);
   }
 
   async prepareDelivery(input: Omit<DeliveryRecord, 'status' | 'createdAt' | 'updatedAt'>) {
