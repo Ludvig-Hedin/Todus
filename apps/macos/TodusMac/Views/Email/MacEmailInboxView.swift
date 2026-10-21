@@ -21,6 +21,21 @@ private struct MacSenderGroup: Identifiable {
 
 /// Email inbox view — split layout: thread list on the left, thread detail on the right.
 /// Clicking a thread shows it inline rather than in a modal sheet, matching the web app's side-panel pattern.
+private struct MacThreadRowBackground: ViewModifier {
+    let isSelected: Bool
+    @State private var isHovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                isSelected
+                    ? MacTheme.accent.opacity(0.1)
+                    : (isHovering ? MacTheme.surfaceHover : Color.clear)
+            )
+            .onHover { isHovering = $0 }
+    }
+}
+
 struct MacEmailInboxView: View {
     @Environment(MacAppServices.self) private var services
     @AppStorage("threadGroupingEnabled") private var threadGroupingEnabled = true
@@ -119,26 +134,32 @@ struct MacEmailInboxView: View {
                         }
                 )
 
-            // RIGHT: thread detail, sender thread list, or placeholder
-            if let threadId = selectedThreadId {
-                MacEmailThreadView(threadId: threadId, onClose: {
-                    withAnimation(MacTheme.Motion.fast) {
-                        selectedThreadId = nil
-                    }
-                })
-                // Use id() so the view fully resets when switching threads
-                .id(threadId)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.opacity)
-            } else if viewMode == .people, let senderEmail = selectedSenderEmail,
-                      let group = macSenderGroups.first(where: { $0.email == senderEmail }) {
-                // Show threads from this sender in the detail panel
-                macSenderDetailPanel(group)
+            // RIGHT: thread detail, sender thread list, or placeholder. A ZStack lets the
+            // outgoing and incoming panes cross-fade in place; in the HStack they briefly
+            // split the width and the new mail body measured itself at half width.
+            ZStack {
+                // RIGHT: thread detail, sender thread list, or placeholder
+                if let threadId = selectedThreadId {
+                    MacEmailThreadView(threadId: threadId, onClose: {
+                        withAnimation(MacTheme.Motion.fast) {
+                            selectedThreadId = nil
+                        }
+                    })
+                    // Use id() so the view fully resets when switching threads
+                    .id(threadId)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .transition(.opacity)
-            } else {
-                emptyDetailPlaceholder
+                } else if viewMode == .people, let senderEmail = selectedSenderEmail,
+                          let group = macSenderGroups.first(where: { $0.email == senderEmail }) {
+                    // Show threads from this sender in the detail panel
+                    macSenderDetailPanel(group)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.opacity)
+                } else {
+                    emptyDetailPlaceholder
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(MacTheme.Motion.fast, value: selectedThreadId)
@@ -555,19 +576,14 @@ struct MacEmailInboxView: View {
             .padding(.horizontal, MacTheme.spacing12)
             .padding(.vertical, MacTheme.spacing8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                // Highlight selected thread with accent tint; otherwise subtle hover
-                selectedThreadId == thread.id
-                    ? MacTheme.accent.opacity(0.1)
-                    : (hoveredThreadId == thread.id ? MacTheme.surfaceHover : Color.clear)
-            )
+            // Highlight selected thread with accent tint; otherwise subtle hover. Hover
+            // state lives in the row, so moving the pointer no longer re-renders the
+            // whole inbox and the open thread.
+            .modifier(MacThreadRowBackground(isSelected: selectedThreadId == thread.id))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .macClickablePointer()
-        .onHover { hovering in
-            hoveredThreadId = hovering ? thread.id : nil
-        }
         .contextMenu {
             let senderDisplay = thread.from.name.isEmpty ? thread.from.email : thread.from.name
             Button {

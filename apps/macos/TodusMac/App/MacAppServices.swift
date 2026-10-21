@@ -438,6 +438,43 @@ final class MacAppServices {
         // every row paints initials → real avatar instead of going straight to
         // the cached URL.
         Task { @MainActor in await MacAvatarCache.shared.bootstrap() }
+
+        startNewMailAlerts()
+    }
+
+    /// Checks for new inbox mail every 90 s while signed in and posts a notification
+    /// for each new unread thread when Todus is not the frontmost app. The check also
+    /// runs while Todus is in front, without alerting, so mail already seen there
+    /// does not alert later.
+    private func startNewMailAlerts() {
+        emailService.onNewMail = { [weak self] alerts in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.notificationService.checkAuthorization()
+                for alert in alerts.prefix(3) {
+                    self.notificationService.scheduleNewEmailNotification(
+                        threadId: alert.threadId,
+                        from: alert.from,
+                        subject: alert.subject
+                    )
+                }
+            }
+        }
+        Task { @MainActor [weak self] in
+            // Reads stored mail every 90 s; a Gmail sync (20 full thread fetches on the
+            // server) runs only every fourth check, so an idle Mac stays cheap overnight.
+            var tick = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(tick == 0 ? 15 : 90))
+                guard let self else { return }
+                guard self.authService.isAuthenticated, self.emailService.hasConnection else { continue }
+                await self.emailService.checkForNewMail(
+                    notify: self.emailNotificationsEnabled && !NSApp.isActive,
+                    syncFirst: tick % 4 == 3
+                )
+                tick += 1
+            }
+        }
     }
 
     /// Reflect the current `voiceAssistantEnabled` / `voiceWakeWordEnabled`

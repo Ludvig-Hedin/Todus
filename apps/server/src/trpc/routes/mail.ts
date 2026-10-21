@@ -250,12 +250,15 @@ export const mailRouter = router({
       const { folder, maxResults, cursor, q, labelIds } = input;
       const { activeConnection } = ctx;
       const executionCtx = getContext<HonoContext>().executionCtx;
-      const { stub: agent } = await getZeroAgent(activeConnection.id, executionCtx);
+      // Only drafts and search need the agent. Resolving it probes every shard, so the
+      // plain inbox/folder read skips it.
+      const getAgent = async () => (await getZeroAgent(activeConnection.id, executionCtx)).stub;
 
       console.debug('[listThreads] input:', { folder, maxResults, cursor, q, labelIds });
 
       if (folder === FOLDERS.DRAFT) {
         console.debug('[listThreads] Listing drafts');
+        const agent = await getAgent();
         const drafts = await agent.listDrafts({
           q,
           maxResults,
@@ -274,6 +277,7 @@ export const mailRouter = router({
       if (effectiveLabelIds === null) return { threads: [], nextPageToken: null };
 
       if (q) {
+        const agent = await getAgent();
         threadsResponse = await agent.rawListThreads({
           query: q,
           maxResults,

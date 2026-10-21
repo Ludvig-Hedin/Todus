@@ -617,7 +617,7 @@ struct MacEmailThreadView: View {
         let msgId = message.id
         let darkMode = emailDarkMessages.contains(msgId)
         let heightBinding = Binding<CGFloat>(
-            get: { webViewHeights[msgId] ?? 300 },
+            get: { webViewHeights[msgId] ?? 0 },
             set: { webViewHeights[msgId] = $0 }
         )
 
@@ -756,8 +756,11 @@ struct MacEmailThreadView: View {
                 if !message.body.isEmpty {
                     // PassthroughWKWebView forwards scroll events up so the outer SwiftUI
                     // ScrollView handles all scrolling — no nested scroll problem.
+                    // Small and invisible until the first measurement, so the body appears
+                    // once at its real height instead of growing out of a fixed 300 pt box.
                     EmailHTMLView(html: message.body, height: heightBinding, darkMode: darkMode)
-                        .frame(height: webViewHeights[msgId] ?? 300)
+                        .frame(height: webViewHeights[msgId] ?? 60)
+                        .opacity(webViewHeights[msgId] == nil ? 0 : 1)
                         .background {
                             if !darkMode {
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1865,7 +1868,9 @@ struct EmailHTMLView: NSViewRepresentable {
         context.coordinator.onHeightUpdate = { newHeight in
             guard newHeight > 0 else { return }
             DispatchQueue.main.async {
-                self.height = newHeight
+                // Re-measures after image loads usually repeat the same value; skip those
+                // so the thread doesn't re-layout for nothing.
+                if abs(self.height - newHeight) > 1 { self.height = newHeight }
             }
         }
 
@@ -1969,8 +1974,36 @@ struct EmailHTMLView: NSViewRepresentable {
             }
         }
 
+        /// Set once a real height was reported, so a failed or cancelled reload never
+        /// replaces it with the fallback.
+        var didMeasure = false
+
+        // A failed load still needs a visible box; the view stays hidden until a height.
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            reportFallbackHeight(error)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            reportFallbackHeight(error)
+        }
+
+        private func reportFallbackHeight(_ error: Error) {
+            guard !didMeasure, (error as NSError).code != NSURLErrorCancelled else { return }
+            onHeightUpdate?(300)
+        }
+
         private func measureHeight(_ webView: WKWebView) {
-            webView.evaluateJavaScript("document.documentElement.scrollHeight") { result, _ in
+            // Measure the body itself: documentElement.scrollHeight never drops below the
+            // frame. scrollHeight still covers templates that pin body to 100% height.
+            webView.evaluateJavaScript(
+                // Bottom edge plus margin, so sender CSS that adds body margins isn't clipped.
+                "Math.max(Math.ceil(document.body.getBoundingClientRect().bottom + parseFloat(getComputedStyle(document.body).marginBottom || '0')), document.body.scrollHeight)"
+            ) { result, _ in
+                if result != nil { self.didMeasure = true }
                 if let h = result as? CGFloat { self.onHeightUpdate?(h) }
                 else if let h = result as? Int { self.onHeightUpdate?(CGFloat(h)) }
                 else if let h = result as? Double { self.onHeightUpdate?(CGFloat(h)) }

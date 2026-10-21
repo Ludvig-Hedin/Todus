@@ -173,6 +173,7 @@ final class EmailService {
 
     /// Clears all cached email state on sign-out so the next session starts fresh.
     func resetForSignOut() {
+        knownInboxDatesForAlerts = nil
         loadGeneration &+= 1
         displayedQuery = nil
         recentLocalRemovals = [:]
@@ -491,12 +492,31 @@ final class EmailService {
                 try await api.trpcQuery("mail.listThreads", input: input)
             }
 
-            // Step 2: Fetch full details for each thread in parallel (20 s ceiling).
-            let threadIds = response.threads.map(\.id)
-            let enrichment = try await Self.withTimeout(seconds: 20) { [weak self] in
-                guard let self else { return EnrichmentResult(threads: [], failedIds: []) }
-                return await self.fetchThreadDetails(ids: threadIds)
+            // Step 2: Reuse rows whose latest message is unchanged and fetch full details
+            // only for new or changed threads (20 s ceiling). Re-downloading all 50 bodies
+            // on every poll and focus was the main source of list lag.
+            let knownRows = Self.rowsById(threads + (cachedThreadsByFolder[folder] ?? []))
+            var reusedThreads: [EmailThread] = []
+            var threadIds: [String] = []
+            for raw in response.threads {
+                if let row = knownRows[raw.id], let received = raw.receivedDate,
+                   abs(row.date.timeIntervalSince(received)) < 1 {
+                    reusedThreads.append(Self.applySummary(raw, to: row))
+                } else {
+                    threadIds.append(raw.id)
+                }
             }
+            var fetched = EnrichmentResult(threads: [], failedIds: [])
+            if !threadIds.isEmpty {
+                fetched = try await Self.withTimeout(seconds: 20) { [weak self, threadIds] in
+                    guard let self else { return EnrichmentResult(threads: [], failedIds: []) }
+                    return await self.fetchThreadDetails(ids: threadIds)
+                }
+            }
+            let enrichment = EnrichmentResult(
+                threads: (fetched.threads + reusedThreads).sorted { $0.date > $1.date },
+                failedIds: fetched.failedIds
+            )
             let enrichedThreads = enrichment.threads
 
             var mergedThreads: [EmailThread]
@@ -623,6 +643,14 @@ final class EmailService {
             if query == nil {
                 await loadAssistantNudges(folder: folder)
             }
+        } catch APIError.serverMessage(let message) where message == TodosAPIClient.mailConnectionExpiredMessage {
+            // Gmail access expired (the app session is fine). The server cleared the
+            // tokens, so show the existing Connect Gmail state instead of "sign in again".
+            if loadGeneration == myGen {
+                hasConnection = false
+                hasResolvedConnection = true
+            }
+            AppLogger.shared.log("[EmailService] loadThreads: Gmail connection expired")
         } catch APIError.unauthorized {
             // Session expired (the API client already attempted one silent refresh and
             // set `authService.isSessionExpired`). Do NOT clobber `hasConnection` — that
@@ -731,6 +759,80 @@ final class EmailService {
                 self?.invalidateThreadDetail(id: id)
             }
         }
+    }
+
+    /// A thread that arrived since the last new-mail check.
+    struct NewMailAlert {
+        let threadId: String
+        let from: String
+        let subject: String
+    }
+
+    /// Called with unread inbox threads first seen by `checkForNewMail`.
+    var onNewMail: (([NewMailAlert]) -> Void)?
+    /// Latest message time per inbox thread seen by the new-mail check; nil until the
+    /// first check sets a baseline, so launch never alerts for mail already there. A
+    /// later time on a known thread is a new reply and alerts too.
+    private var knownInboxDatesForAlerts: [String: String]?
+
+    /// Background new-mail check. Lists the newest stored inbox summaries without
+    /// touching the visible list (optionally after a provider sync), then reports
+    /// unread threads that are new or have a newer message than last seen.
+    func checkForNewMail(notify: Bool, syncFirst: Bool) async {
+        guard hasConnection else { return }
+        if syncFirst { _ = await triggerServerSync(folder: "inbox") }
+        do {
+            let input = ListThreadsInput(folder: "inbox", q: nil, maxResults: 20, cursor: nil)
+            let response: ListThreadsResponse = try await Self.withTimeout(seconds: 15) { [api] in
+                try await api.trpcQuery("mail.listThreads", input: input)
+            }
+            let latest = Dictionary(
+                response.threads.map { ($0.id, $0.latestReceivedOn ?? "") },
+                uniquingKeysWith: { first, _ in first }
+            )
+            defer { knownInboxDatesForAlerts = (knownInboxDatesForAlerts ?? [:]).merging(latest) { _, new in new } }
+            guard notify, let known = knownInboxDatesForAlerts else { return }
+            let alerts = response.threads
+                .filter { raw in
+                    guard raw.hasUnread ?? false else { return false }
+                    guard let seen = known[raw.id] else { return true }
+                    // ISO-8601 UTC strings from the server compare in time order.
+                    return (raw.latestReceivedOn ?? "") > seen
+                }
+                .map { raw in
+                    NewMailAlert(
+                        threadId: raw.id,
+                        from: raw.latestSender.map { $0.name.isEmpty ? $0.email : $0.name } ?? "New mail",
+                        subject: raw.latestSubject ?? ""
+                    )
+                }
+            if !alerts.isEmpty { onNewMail?(alerts) }
+        } catch {
+            AppLogger.shared.log("[EmailService] checkForNewMail error: \(error)")
+        }
+    }
+
+    private static func rowsById(_ rows: [EmailThread]) -> [String: EmailThread] {
+        var byId: [String: EmailThread] = [:]
+        for row in rows where byId[row.id] == nil { byId[row.id] = row }
+        return byId
+    }
+
+    /// Refreshes a reused row's read and system-label state from the list summary.
+    private static func applySummary(_ raw: RawThread, to row: EmailThread) -> EmailThread {
+        var labels = row.labels
+        if let ids = raw.labelIds {
+            for system in ["STARRED", "IMPORTANT", "INBOX", "UNREAD"] {
+                labels.removeAll { $0 == system }
+                if ids.contains(system) { labels.append(system) }
+            }
+        }
+        return EmailThread(
+            id: row.id, subject: row.subject,
+            snippet: row.snippet, from: row.from,
+            date: row.date, unread: raw.hasUnread ?? row.unread,
+            messageCount: row.messageCount, labels: labels
+        )
     }
 
     private static func mergeSurvivors(
@@ -1342,7 +1444,7 @@ final class EmailService {
 
     // MARK: - Actions
 
-    func sendEmail(_ draft: EmailDraft) async -> Bool {
+    func sendEmail(_ draft: EmailDraft, clientSendId: String? = nil) async -> Bool {
         isSending = true
         errorMessage = nil
         defer { isSending = false }
@@ -1366,7 +1468,8 @@ final class EmailService {
                 isForward: draft.isForward ? true : nil,
                 connectionId: (normalizedConnectionId?.isEmpty ?? true) ? nil : normalizedConnectionId,
                 fromEmail: (normalizedFromEmail?.isEmpty ?? true) ? nil : normalizedFromEmail,
-                headers: draft.replyHeaders.isEmpty ? nil : draft.replyHeaders
+                headers: draft.replyHeaders.isEmpty ? nil : draft.replyHeaders,
+                clientSendId: clientSendId
             )
             let response: SendResponse = try await api.trpcMutation("mail.send", input: input)
             // The backend returns HTTP 200 for recoverable failures (undo-send /
@@ -1740,6 +1843,8 @@ private struct SendEmailInput: Encodable {
     /// is what actually routes a multi-account send.
     let fromEmail: String?
     let headers: [String: String]?
+    /// Stable per compose session, so a retry after a timeout cannot send twice.
+    var clientSendId: String? = nil
 }
 
 private struct AssistantThreadInput: Encodable {
@@ -1799,10 +1904,29 @@ struct ListThreadsResponse: Decodable {
     let nextPageToken: String?
 }
 
-/// Minimal thread from listThreads — only has id and historyId.
+/// Thread summary from listThreads. The summary fields let a refresh reuse rows that
+/// have not changed instead of re-downloading every thread body.
 struct RawThread: Decodable {
     let id: String
     let historyId: String?
+    let latestReceivedOn: String?
+    let hasUnread: Bool?
+    let labelIds: [String]?
+    let latestSender: EmailSender?
+    let latestSubject: String?
+
+    // ISO8601DateFormatter is thread-safe for parsing; shared to avoid one per row.
+    nonisolated(unsafe) private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let iso = ISO8601DateFormatter()
+
+    var receivedDate: Date? {
+        guard let latestReceivedOn else { return nil }
+        return Self.isoFractional.date(from: latestReceivedOn) ?? Self.iso.date(from: latestReceivedOn)
+    }
 }
 
 // GetThreadResponse / FailableDecodable / EmailThreadDetail live in

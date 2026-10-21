@@ -47,6 +47,16 @@ struct MacEmailComposeView: View {
     @State private var hasUserClearedBcc = false
     /// Preserved with the snapshot so attachment send retries keep their identity.
     @State private var composeIdempotencyKey: String = UUID().uuidString
+
+    /// Send key for the plain path: a retry of the same content after a timeout reuses
+    /// it so the server cannot deliver twice, while an edited resend gets a new key.
+    private func plainSendID() -> String {
+        let content = (draft.to + ["|"] + draft.cc + ["|"] + draft.bcc + ["|", draft.subject, draft.body])
+            .joined(separator: "\u{1F}")
+        let digest = SHA256.hash(data: Data(content.utf8))
+        let short = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "\(composeIdempotencyKey)-\(short)"
+    }
     /// Set to true when `restoreAutosavedDraft()` actually restored non-empty
     /// content. Drives the dismissible "Restored from your last draft" banner
     /// at the top of the compose. Auto-clears on the first user edit so the
@@ -601,7 +611,7 @@ struct MacEmailComposeView: View {
         if attachments.isEmpty {
             // Legacy path: `EmailService.sendEmail` already refreshes inbox
             // cache and isSending state internally.
-            success = await services.emailService.sendEmail(draft)
+            success = await services.emailService.sendEmail(draft, clientSendId: plainSendID())
         } else {
             // Attachment path: route through MacDraftService so `mail.send`
             // is called exactly once with the attachment payload inline.

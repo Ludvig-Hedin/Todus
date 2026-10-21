@@ -299,11 +299,37 @@ final class EmailService {
             // Step 2: Fetch full details for each thread in parallel (20 s ceiling — batched
             // mail.get for 30 threads is normally well under 5 s but we leave headroom for
             // the per-thread fallback path).
+            // Rows whose latest message is unchanged are reused; only new or changed
+            // threads download their full bodies. Re-fetching all 50 on every return to
+            // the inbox was the main source of list lag.
             let threadIds = response.threads.map(\.id)
-            let enrichedThreads = try await withTimeout(seconds: 20) { [weak self] in
-                guard let self else { return [] as [EmailThread] }
-                return await self.fetchThreadDetails(ids: threadIds)
+            var knownRows: [String: EmailThread] = [:]
+            for row in threads where knownRows[row.id] == nil { knownRows[row.id] = row }
+            var reusedThreads: [EmailThread] = []
+            var idsToFetch: [String] = []
+            for raw in response.threads {
+                if let row = knownRows[raw.id], let received = raw.receivedDate,
+                   abs(row.date.timeIntervalSince(received)) < 1 {
+                    reusedThreads.append(raw.refreshing(row))
+                } else {
+                    idsToFetch.append(raw.id)
+                }
             }
+            var fetchedThreads: [EmailThread] = []
+            if !idsToFetch.isEmpty {
+                fetchedThreads = try await withTimeout(seconds: 20) { [weak self, idsToFetch] in
+                    guard let self else { return [] as [EmailThread] }
+                    return await self.fetchThreadDetails(ids: idsToFetch)
+                }
+            }
+            // A changed thread whose fetch failed keeps its previous row instead of
+            // disappearing from the list (and from the on-device cache).
+            let fetchedIds = Set(fetchedThreads.map(\.id))
+            let rawById = Dictionary(response.threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let keptRows = idsToFetch.filter { !fetchedIds.contains($0) }.compactMap { id in
+                knownRows[id].map { row in rawById[id]?.refreshing(row) ?? row }
+            }
+            let enrichedThreads = (fetchedThreads + reusedThreads + keptRows).sorted { $0.date > $1.date }
 
             // A newer load (higher generation) has superseded us — don't apply
             // stale results (threads / errorMessage / nextPageToken) over the
@@ -2162,6 +2188,39 @@ struct ListThreadsResponse: Decodable {
 struct RawThread: Decodable {
     let id: String
     let historyId: String?
+    let latestReceivedOn: String?
+    let hasUnread: Bool?
+    let labelIds: [String]?
+
+    // ISO8601DateFormatter is thread-safe for parsing; shared to avoid one per row.
+    nonisolated(unsafe) private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let iso = ISO8601DateFormatter()
+
+    var receivedDate: Date? {
+        guard let latestReceivedOn else { return nil }
+        return Self.isoFractional.date(from: latestReceivedOn) ?? Self.iso.date(from: latestReceivedOn)
+    }
+
+    /// The known row with its read and system-label state refreshed from this summary.
+    func refreshing(_ row: EmailThread) -> EmailThread {
+        var labels = row.labels
+        if let labelIds {
+            for system in ["STARRED", "IMPORTANT", "INBOX", "UNREAD"] {
+                labels.removeAll { $0 == system }
+                if labelIds.contains(system) { labels.append(system) }
+            }
+        }
+        return EmailThread(
+            id: row.id, subject: row.subject,
+            snippet: row.snippet, from: row.from,
+            date: row.date, unread: hasUnread ?? row.unread,
+            messageCount: row.messageCount, labels: labels
+        )
+    }
 }
 
 /// Full thread detail with messages, returned by mail.get.

@@ -2184,13 +2184,16 @@ private struct MessageRow: View {
 private struct ExpandingEmailHTMLView: View {
     let html: String
     let darkMode: Bool
-    @State private var height: CGFloat = 200
+    /// 0 until the first measurement; the body stays hidden until then so it appears
+    /// once at its real height instead of growing out of a fixed 200 pt box.
+    @State private var height: CGFloat = 0
 
     var body: some View {
         EmailHTMLView(html: html, height: $height, darkMode: darkMode)
             // Clamp the rendered frame as a defense-in-depth — even if measureHeight
             // somehow writes a huge value, the SwiftUI layout stays sane.
-            .frame(height: max(min(height, 20_000), 1))
+            .frame(height: height > 0 ? min(height, 20_000) : 60)
+            .opacity(height > 0 ? 1 : 0)
             // Clip rounded corners — the email CSS sets its own background color.
             .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous))
             .animation(.easeInOut(duration: 0.2), value: darkMode)
@@ -2346,10 +2349,42 @@ struct EmailHTMLView: UIViewRepresentable {
             }
             deferredMeasure = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
+            // Remote images on cellular often land later; one more pass catches them.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak webView, weak self] in
+                guard let webView, let self, self.deferredMeasure === work, !work.isCancelled else { return }
+                self.measureHeight(in: webView)
+            }
+        }
+
+        // A failed load still needs a visible box; the body stays hidden until a height.
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            reportFallbackHeight(error)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            reportFallbackHeight(error)
+        }
+
+        private func reportFallbackHeight(_ error: Error) {
+            guard (error as NSError).code != NSURLErrorCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.parent.height == 0 else { return }
+                self.parent.height = 200
+            }
         }
 
         private func measureHeight(in webView: WKWebView) {
-            webView.evaluateJavaScript("document.documentElement.scrollHeight") { [weak self, weak webView] result, error in
+            // Measure the body itself: documentElement.scrollHeight never drops below the
+            // frame, so short mail stayed in an oversized box. scrollHeight still covers
+            // templates that pin body to 100% height.
+            webView.evaluateJavaScript(
+                // Bottom edge plus margin, so sender CSS that adds body margins isn't clipped.
+                "Math.max(Math.ceil(document.body.getBoundingClientRect().bottom + parseFloat(getComputedStyle(document.body).marginBottom || '0')), document.body.scrollHeight)"
+            ) { [weak self, weak webView] result, error in
                 guard let self, webView != nil, error == nil else { return }
                 let h: CGFloat
                 if let v = result as? CGFloat { h = v }

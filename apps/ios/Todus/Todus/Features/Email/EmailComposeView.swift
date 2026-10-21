@@ -228,133 +228,146 @@ struct EmailComposeView: View {
         }
     }
 
+    @ToolbarContentBuilder
+    private var composeToolbar: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            Button("Cancel") {
+                dismiss()
+            }
+            .font(.system(size: 16, weight: .medium))
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                isShowingAttachmentOptions = true
+            } label: {
+                Image(systemName: "paperclip")
+                    .font(.system(size: 15, weight: .medium))
+            }
+            .accessibilityLabel("Add attachment")
+        }
+        ToolbarItem(placement: .confirmationAction) {
+            Button {
+                Task { await performSend() }
+            } label: {
+                if emailService.isSending {
+                    // Show "Sending…" alongside the spinner so the user has an
+                    // unambiguous text cue instead of just a tiny spinner that
+                    // can read as "stuck on Send tap".
+                    HStack(spacing: 6) {
+                        ButtonInlineProgressView(tint: .primary, side: AppTheme.Metrics.toolbarInlineSpinner)
+                        Text("Sending…")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                } else {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                }
+            }
+            // Disable Send while offline — the global offline banner is hidden
+            // behind this sheet, so we have to surface the state inline too.
+            .disabled(!canSend || emailService.isSending || !services.networkMonitor.isConnected)
+        }
+    }
+
+    /// Send button action, split out of `body` with the toolbar so the type checker
+    /// can finish.
+    private func performSend() async {
+        // Flush any not-yet-tokenized raw recipient text (e.g. the
+        // user tapped Send without leaving the field) so a typed
+        // recipient is never dropped on send.
+        draft.to = Self.tokenizeRecipients(toRaw)
+        draft.cc = Self.tokenizeRecipients(ccRaw)
+        draft.bcc = Self.tokenizeRecipients(bccRaw)
+        // Resolve the picked From connection to its email address
+        // so the backend routes the send through the correct
+        // mailbox (default behaviour when no picker selection).
+        let fromEmail: String?
+        if let id = draft.fromConnectionId {
+            if let resolved = connectionsService.connections.first(where: { $0.id == id })?.email {
+                fromEmail = resolved
+            } else {
+                // The chosen From account no longer exists (removed
+                // while composing). Don't silently fall back to the
+                // backend default — reset the From picker to the first
+                // connection, surface a visible notice, and BLOCK this
+                // send so the user can confirm the new sending account
+                // (now shown in the From row) before sending. This keeps
+                // them on the sheet rather than dismissing past an
+                // unseen alert.
+                let fallback = connectionsService.connections.first
+                draft.fromConnectionId = fallback?.id
+                if let fallbackEmail = fallback?.email {
+                    fromResetNotice = "The account you picked is no longer connected. Review the From field — your message will now send from \(fallbackEmail). Tap Send again to confirm."
+                } else {
+                    fromResetNotice = "The account you picked is no longer connected. Reconnect an account and try again."
+                }
+                return
+            }
+        } else {
+            fromEmail = nil
+        }
+        let success = await emailService.sendEmail(
+            draft,
+            fromEmail: fromEmail,
+            attachmentNames: seededAttachmentNames
+        )
+        if success {
+            autosaveFinished = true
+            autosaveTask?.cancel()
+            // Clear the autosaved draft once it's safely on the wire
+            clearAutosavedDraft()
+            // Bump a counter so the .sensoryFeedback modifier below
+            // fires its success haptic before we dismiss the sheet.
+            sendSuccessTick &+= 1
+            dismiss()
+        } else {
+            showSendError = true
+        }
+    }
+
+    /// Composer screen with its toolbar and alerts. Split from `body`, whose modifier
+    /// chain was too long for the type checker.
+    private var composeStack: some View {
+        ZStack(alignment: .bottomTrailing) {
+            AppTheme.sheetBackground.ignoresSafeArea()
+
+            ScrollView {
+                composeFields
+            }
+
+            // Floating AI assistant — bottom-right, glass capsule, matches the
+            // global AI FAB style elsewhere in the app. Was previously a tiny
+            // gradient sparkle in the nav bar title slot, which was easy to miss
+            // and easy to misread as a logo.
+            aiFAB
+                .padding(.trailing, 18)
+                .padding(.bottom, 24)
+        }
+        .toolbar { composeToolbar }
+        // Alert shown when email send fails — gives the user feedback instead of silently failing
+        .alert("Failed to send", isPresented: $showSendError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(emailService.errorMessage ?? "Please check your connection and try again.")
+        }
+        // Heads-up when the picked From account was removed mid-compose. We reset
+        // the From picker to the default account and block the send so the user
+        // can confirm the new sending account instead of it silently changing.
+        .alert("Sending account changed", isPresented: Binding(
+            get: { fromResetNotice != nil },
+            set: { if !$0 { fromResetNotice = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(fromResetNotice ?? "")
+        }
+        .navigationTitle(draft.isForward ? "Forward" : (draft.replyToThreadId != nil ? "Reply" : "New Email"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
     var body: some View {
         NavigationStack {
-            ZStack(alignment: .bottomTrailing) {
-                AppTheme.sheetBackground.ignoresSafeArea()
-
-                ScrollView {
-                    composeFields
-                }
-
-                // Floating AI assistant — bottom-right, glass capsule, matches the
-                // global AI FAB style elsewhere in the app. Was previously a tiny
-                // gradient sparkle in the nav bar title slot, which was easy to miss
-                // and easy to misread as a logo.
-                aiFAB
-                    .padding(.trailing, 18)
-                    .padding(.bottom, 24)
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
-                    .font(.system(size: 16, weight: .medium))
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        isShowingAttachmentOptions = true
-                    } label: {
-                        Image(systemName: "paperclip")
-                            .font(.system(size: 15, weight: .medium))
-                    }
-                    .accessibilityLabel("Add attachment")
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        Task {
-                            // Flush any not-yet-tokenized raw recipient text (e.g. the
-                            // user tapped Send without leaving the field) so a typed
-                            // recipient is never dropped on send.
-                            draft.to = Self.tokenizeRecipients(toRaw)
-                            draft.cc = Self.tokenizeRecipients(ccRaw)
-                            draft.bcc = Self.tokenizeRecipients(bccRaw)
-                            // Resolve the picked From connection to its email address
-                            // so the backend routes the send through the correct
-                            // mailbox (default behaviour when no picker selection).
-                            let fromEmail: String?
-                            if let id = draft.fromConnectionId {
-                                if let resolved = connectionsService.connections.first(where: { $0.id == id })?.email {
-                                    fromEmail = resolved
-                                } else {
-                                    // The chosen From account no longer exists (removed
-                                    // while composing). Don't silently fall back to the
-                                    // backend default — reset the From picker to the first
-                                    // connection, surface a visible notice, and BLOCK this
-                                    // send so the user can confirm the new sending account
-                                    // (now shown in the From row) before sending. This keeps
-                                    // them on the sheet rather than dismissing past an
-                                    // unseen alert.
-                                    let fallback = connectionsService.connections.first
-                                    draft.fromConnectionId = fallback?.id
-                                    if let fallbackEmail = fallback?.email {
-                                        fromResetNotice = "The account you picked is no longer connected. Review the From field — your message will now send from \(fallbackEmail). Tap Send again to confirm."
-                                    } else {
-                                        fromResetNotice = "The account you picked is no longer connected. Reconnect an account and try again."
-                                    }
-                                    return
-                                }
-                            } else {
-                                fromEmail = nil
-                            }
-                            let success = await emailService.sendEmail(
-                                draft,
-                                fromEmail: fromEmail,
-                                attachmentNames: seededAttachmentNames
-                            )
-                            if success {
-                                autosaveFinished = true
-                                autosaveTask?.cancel()
-                                // Clear the autosaved draft once it's safely on the wire
-                                clearAutosavedDraft()
-                                // Bump a counter so the .sensoryFeedback modifier below
-                                // fires its success haptic before we dismiss the sheet.
-                                sendSuccessTick &+= 1
-                                dismiss()
-                            } else {
-                                showSendError = true
-                            }
-                        }
-                    } label: {
-                        if emailService.isSending {
-                            // Show "Sending…" alongside the spinner so the user has an
-                            // unambiguous text cue instead of just a tiny spinner that
-                            // can read as "stuck on Send tap".
-                            HStack(spacing: 6) {
-                                ButtonInlineProgressView(tint: .primary, side: AppTheme.Metrics.toolbarInlineSpinner)
-                                Text("Sending…")
-                                    .font(.system(size: 14, weight: .semibold))
-                            }
-                        } else {
-                            Image(systemName: "paperplane.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                        }
-                    }
-                    // Disable Send while offline — the global offline banner is hidden
-                    // behind this sheet, so we have to surface the state inline too.
-                    .disabled(!canSend || emailService.isSending || !services.networkMonitor.isConnected)
-                }
-            }
-            // Alert shown when email send fails — gives the user feedback instead of silently failing
-            .alert("Failed to send", isPresented: $showSendError) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(emailService.errorMessage ?? "Please check your connection and try again.")
-            }
-            // Heads-up when the picked From account was removed mid-compose. We reset
-            // the From picker to the default account and block the send so the user
-            // can confirm the new sending account instead of it silently changing.
-            .alert("Sending account changed", isPresented: Binding(
-                get: { fromResetNotice != nil },
-                set: { if !$0 { fromResetNotice = nil } }
-            )) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(fromResetNotice ?? "")
-            }
-            .navigationTitle(draft.isForward ? "Forward" : (draft.replyToThreadId != nil ? "Reply" : "New Email"))
-            .navigationBarTitleDisplayMode(.inline)
+            composeStack
             // In-composer attachment picker — same three-way chooser as
             // TaskDetailSheet/CreateSheet, appending into the chip row + upload.
             // Extracted into a ViewModifier: inlining five more modifiers here

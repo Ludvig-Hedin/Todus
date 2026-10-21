@@ -418,6 +418,10 @@ final class TodosAPIClient {
                 authService.captureRotatedToken(from: http)
 
                 if http.statusCode == 401 {
+                    // An expired Gmail connection also answers 401 ("Connection expired").
+                    // The app session is fine then; the banner's Sign in again would sign
+                    // the whole app out and drop unsynced tasks, so only the mail call fails.
+                    if Self.isMailConnectionExpired(data) { throw APIError.unauthorized }
                     // Captured before the refresh attempt (which hard-signs-out on
                     // confirmed expiry). Guests fire unauthenticated calls that 401
                     // by design — they have no session to expire, so the banner
@@ -497,6 +501,13 @@ final class TodosAPIClient {
         }
         let jitter = UInt64.random(in: 0...80)
         try await Task.sleep(nanoseconds: (baseMillis + jitter) * 1_000_000)
+    }
+
+    /// True when a 401 body is the server's expired-Gmail-connection error rather than
+    /// an expired app session.
+    nonisolated static func isMailConnectionExpired(_ data: Data) -> Bool {
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        return text.contains("Connection expired. Please reconnect.")
     }
 }
 
