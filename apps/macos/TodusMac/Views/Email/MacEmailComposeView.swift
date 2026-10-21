@@ -612,9 +612,10 @@ struct MacEmailComposeView: View {
             success = await sendViaDraftServiceWithAttachments()
             if success {
                 if let threadId = draft.replyToThreadId {
+                    services.emailService.invalidateThreadDetailAfterSend(id: threadId)
                     _ = await services.emailService.loadThread(id: threadId)
                 }
-                await services.emailService.loadThreads(folder: "inbox", refresh: true)
+                await services.emailService.refreshVisible()
             }
             isSendingAttachments = false
         }

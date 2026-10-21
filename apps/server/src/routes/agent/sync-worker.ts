@@ -38,4 +38,33 @@ export class ThreadSyncWorker extends DurableObject<ZeroEnv> {
 
     return thread.latest;
   }
+
+  /**
+   * Same fetch as `syncThread`, but also returns the thread-wide label set (union of
+   * every message's labels). Callers use it to replace stored labels, so read, archive
+   * and trash changes made in Gmail reach the app instead of only ever adding labels.
+   */
+  public async syncThreadSnapshot(
+    connection: typeof connectionSchema.$inferSelect,
+    threadId: string,
+  ): Promise<{ latest: ParsedMessage | undefined; labelIds: string[] }> {
+    const driver = connectionToDriver(connection);
+    if (!driver) throw new Error('No driver available');
+
+    const thread = await Effect.runPromise(
+      withRetry(Effect.tryPromise(() => driver.get(threadId))),
+    );
+
+    await this.env.THREADS_BUCKET.put(
+      this.getThreadKey(connection.id, threadId),
+      JSON.stringify(thread),
+      {
+        customMetadata: {
+          threadId,
+        },
+      },
+    );
+
+    return { latest: thread.latest, labelIds: thread.labels.map((label) => label.id) };
+  }
 }

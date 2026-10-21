@@ -122,7 +122,18 @@ final class EmailService {
     /// which is much cheaper and never produces an empty window. Only pull-to-refresh /
     /// refresh button / first-time inbox population pass `triggerSync: true`.
     private var lastForceSyncAt: Date?
-    private static let forceSyncCooldown: TimeInterval = 120
+    /// Routine provider syncs use the non-destructive `mail.softSync`, so they can run on
+    /// launch, focus and polling. The cooldown keeps Gmail quota use bounded.
+    private static let forceSyncCooldown: TimeInterval = 90
+    /// Threads the user just removed from a folder (archive, delete, move). A refresh that
+    /// started before the server applied the change must not put them back on screen.
+    private var recentLocalRemovals: [String: (folder: String, at: Date)] = [:]
+    /// Read/unread changes the user just made, re-applied over refreshes that raced them.
+    private var recentReadChanges: [String: (unread: Bool, at: Date)] = [:]
+    private static let localMutationWindow: TimeInterval = 60
+    /// Folders `mail.softSync` can list from Gmail. Others (archive, snoozed, …) have no
+    /// valid provider query and only re-read stored mail.
+    private static let syncableFolders: Set<String> = ["inbox", "sent"]
     /// Detached, non-cancellable in-flight forceSync task. Detached so a loadThreads task
     /// that's been cancelled (e.g. user re-pulled while one was running) doesn't also kill
     /// the in-flight Gmail re-sync mutation.
@@ -164,6 +175,8 @@ final class EmailService {
     func resetForSignOut() {
         loadGeneration &+= 1
         displayedQuery = nil
+        recentLocalRemovals = [:]
+        recentReadChanges = [:]
         resyncReconciliationTask?.cancel()
         resyncReconciliationTask = nil
         reconciliationWatchdog?.cancel()
@@ -365,7 +378,7 @@ final class EmailService {
     /// `lastForceSyncAt` is only stamped on success — a cancelled / timed-out / failed sync
     /// must not lock the cooldown against the next attempt.
     @discardableResult
-    private func triggerServerSync(bypassCooldown: Bool = false) async -> Bool {
+    private func triggerServerSync(folder: String, bypassCooldown: Bool = false) async -> Bool {
         if !bypassCooldown,
            let last = lastForceSyncAt,
            Date().timeIntervalSince(last) < Self.forceSyncCooldown {
@@ -381,11 +394,17 @@ final class EmailService {
         // locked the cooldown against a sync that never actually ran.
         // Inherits MainActor isolation from the enclosing context so capturing `api`
         // (a class) doesn't require Sendable conformance under Swift 6 strict concurrency.
+        // `mail.softSync` upserts the newest provider threads without dropping the
+        // mailbox tables. The previous `mail.forceSync` call wiped every folder on each
+        // launch and focus, which emptied the inbox and lost Sent/Archive until rebuilt.
         let task: Task<Bool, Never> = Task { [api] in
             do {
-                return try await Self.withTimeout(seconds: 8) {
-                    let _: EmailEmptyResponse = try await api.trpcMutation("mail.forceSync")
-                    return true
+                return try await Self.withTimeout(seconds: 15) {
+                    let result: SoftSyncResponse = try await api.trpcMutation(
+                        "mail.softSync",
+                        input: SoftSyncInput(folder: folder, maxResults: 20)
+                    )
+                    return result.ok ?? true
                 }
             } catch {
                 AppLogger.shared.log("[EmailService] triggerServerSync error: \(error)")
@@ -433,6 +452,11 @@ final class EmailService {
         // Pagination keeps the accepted folder and search cursor together.
         let isPaginate = !refresh && nextPageToken != nil
         let priorSearchThreads = displayedQuery == requestedQuery ? threads : []
+        // Cursor for the rows already loaded below the first page; kept when a refresh
+        // merges the fresh first page on top of them.
+        // Read from the folder cache, which is only written on success; the live token
+        // is cleared at refresh start, so an overlapping refresh would see nil.
+        let priorCursor = cachedNextPageTokenByFolder[folder]
         resyncReconciliationTask?.cancel()
         reconciliationWatchdog?.cancel()
         isReconciling = false
@@ -447,13 +471,9 @@ final class EmailService {
         errorMessage = nil
         paginationFailed = false
 
-        // Only enter the post-forceSync reconciliation path when we actually ran a forceSync
-        // this call — coalesced calls under cooldown should fall straight through to a normal
-        // listThreads response so the spinner doesn't kick on for routine polling.
-        var didRunForceSync = false
-        if triggerSync && query == nil {
-            didRunForceSync = await triggerServerSync(bypassCooldown: bypassSyncCooldown)
-        }
+        // Stored mail is listed first; the provider sync runs afterwards in the background
+        // and reloads the list when it lands, so launch never waits on Gmail.
+        let shouldSync = triggerSync && query == nil && Self.syncableFolders.contains(folder)
 
         do {
             let input = ListThreadsInput(
@@ -467,30 +487,8 @@ final class EmailService {
             // Step 1: Get thread IDs from backend (15 s budget — fits the API client's three
             // internal retries with backoff comfortably and keeps the inbox spinner from
             // outlasting that ceiling on a hung backend).
-            var response: ListThreadsResponse = try await Self.withTimeout(seconds: 15) { [api] in
+            let response: ListThreadsResponse = try await Self.withTimeout(seconds: 15) { [api] in
                 try await api.trpcQuery("mail.listThreads", input: input)
-            }
-
-            // After a forceSync the workflow is still populating tables. Try a couple of
-            // quick re-reads in foreground for fast-resync cases, then hand off to a
-            // background reconciliation task and stop the spinner so the prior inbox stays
-            // visible without a multi-second wait.
-            if didRunForceSync && response.threads.isEmpty {
-                for _ in 0..<2 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                    response = try await Self.withTimeout(seconds: 10) { [api] in
-                        try await api.trpcQuery("mail.listThreads", input: input)
-                    }
-                    if !response.threads.isEmpty { break }
-                }
-                if response.threads.isEmpty {
-                    try Task.checkCancellation()
-                    guard loadGeneration == myGen else { return }
-                    scheduleResyncReconciliation(folder: folder, query: query, input: input, generation: myGen)
-                    // Only the latest load owns the spinner.
-                    if loadGeneration == myGen { isLoadingThreads = false }
-                    return
-                }
             }
 
             // Step 2: Fetch full details for each thread in parallel (20 s ceiling).
@@ -501,7 +499,8 @@ final class EmailService {
             }
             let enrichedThreads = enrichment.threads
 
-            let mergedThreads: [EmailThread]
+            var mergedThreads: [EmailThread]
+            var resultCursor = response.nextPageToken
             if query != nil {
                 // Searches may legitimately match old mail or nothing at all.
                 // Inbox recovery heuristics must not replace these results.
@@ -518,34 +517,18 @@ final class EmailService {
                     }
                 }
             } else if refresh {
-                // Three cases on a refresh:
-                //   1. Server empty + we had cached threads — keep cache, the resync
-                //      window emptied the table briefly.
-                //   2. Server returned threads strictly older than what we're displaying —
-                //      drop them; this is the destructive-workflow regression where
-                //      forceSync rebuilds the table from a stale Gmail history offset.
-                //   3. Otherwise — use the fresh slice.
+                // The server list is the truth for the first page. Rows the user already
+                // paged in below it are kept, so a background refresh never snaps the
+                // list back to 50 rows. The old "keep cache when empty" and "drop older
+                // results" guards only existed for the destructive forceSync window; they
+                // froze the inbox when mail was archived elsewhere.
                 let cachedThreads = cachedThreadsByFolder[folder] ?? []
-                let displayed = currentFolder == folder ? threads : cachedThreads
+                let displayed = isLoadingActiveFolder ? threads : cachedThreads
                 let currentNewest = displayed.map(\.date).max()
-                // Only consider dated rows for staleness — if *every* incoming row failed
-                // date parsing (all `.distantPast`) we have no signal to compare and would
-                // otherwise wrongly classify a perfectly fresh page as stale.
                 let incomingDated = enrichedThreads.filter { $0.date > .distantPast }
                 let incomingNewest = incomingDated.map(\.date).max()
-                let isStaleRefresh: Bool = {
-                    guard let cur = currentNewest, let inc = incomingNewest else { return false }
-                    return inc < cur
-                }()
 
-                if enrichedThreads.isEmpty, !cachedThreads.isEmpty {
-                    mergedThreads = cachedThreads
-                } else if isStaleRefresh {
-                    AppLogger.shared.log(
-                        "[EmailService] dropped stale refresh: incomingNewest=\(incomingNewest!) currentNewest=\(currentNewest!)"
-                    )
-                    mergedThreads = displayed
-                } else if enrichment.hasFailures {
+                if enrichment.hasFailures {
                     // Partial enrichment: at least one `mail.get` failed transiently this
                     // refresh. Writing `enrichedThreads` would drop the failed ids until a
                     // clean refresh ("threads vanish" bug). Merge the survivors over the
@@ -560,6 +543,17 @@ final class EmailService {
                     )
                 } else {
                     mergedThreads = enrichedThreads
+                }
+
+                // An explicit refresh (pull / Refresh button) shows the server's truth.
+                if !bypassSyncCooldown, response.nextPageToken != nil,
+                   let oldestFresh = incomingDated.map(\.date).min() {
+                    let freshIds = Set(mergedThreads.map(\.id))
+                    let olderLoaded = displayed.filter { !freshIds.contains($0.id) && $0.date < oldestFresh }
+                    if !olderLoaded.isEmpty {
+                        mergedThreads += olderLoaded
+                        resultCursor = priorCursor
+                    }
                 }
 
                 // Proactive Gmail watch recovery on the client when the refresh sees mail
@@ -592,9 +586,11 @@ final class EmailService {
             try Task.checkCancellation()
             guard loadGeneration == myGen else { return }
 
+            mergedThreads = applyRecentLocalMutations(to: mergedThreads, folder: folder)
+
             if query == nil {
                 cachedThreadsByFolder[folder] = mergedThreads
-                if let nextPageToken = response.nextPageToken {
+                if let nextPageToken = resultCursor {
                     cachedNextPageTokenByFolder[folder] = nextPageToken
                 } else {
                     cachedNextPageTokenByFolder.removeValue(forKey: folder)
@@ -604,7 +600,7 @@ final class EmailService {
             if currentFolder == folder {
                 threads = mergedThreads
                 displayedQuery = requestedQuery
-                nextPageToken = response.nextPageToken
+                nextPageToken = resultCursor
             }
             // Pre-warm avatar URL cache for the threads we just received so the
             // rows render with the real avatar on first paint instead of
@@ -615,6 +611,15 @@ final class EmailService {
             // prefetch is only useful for the per-thread concurrent fallback
             // path. Still cheap — dedupe filters out anything already cached.
             prefetchThreadDetails(ids: enrichedThreads.map(\.id))
+            if shouldSync {
+                Task { [weak self] in
+                    guard let self,
+                          await self.triggerServerSync(folder: folder, bypassCooldown: bypassSyncCooldown),
+                          self.currentFolder == folder, self.displayedQuery?.query == nil
+                    else { return }
+                    await self.loadThreads(folder: folder, refresh: true, bypassSyncCooldown: bypassSyncCooldown)
+                }
+            }
             if query == nil {
                 await loadAssistantNudges(folder: folder)
             }
@@ -677,6 +682,57 @@ final class EmailService {
     /// win on id collisions so updated rows reflect the latest fetch. Result is sorted
     /// newest-first to preserve the inbox's display ordering. Prevents a transient per-item
     /// failure from dropping that thread out of the cached/displayed set.
+    /// Re-applies removals and read changes the user made within the last minute. A
+    /// refresh that was already in flight would otherwise bring an archived thread back
+    /// or restore its unread dot a moment after the action.
+    private func applyRecentLocalMutations(to list: [EmailThread], folder: String) -> [EmailThread] {
+        let cutoff = Date().addingTimeInterval(-Self.localMutationWindow)
+        recentLocalRemovals = recentLocalRemovals.filter { $0.value.at > cutoff }
+        recentReadChanges = recentReadChanges.filter { $0.value.at > cutoff }
+        guard !recentLocalRemovals.isEmpty || !recentReadChanges.isEmpty else { return list }
+        return list.compactMap { t in
+            if let removal = recentLocalRemovals[t.id], removal.folder == folder { return nil }
+            guard let change = recentReadChanges[t.id], change.unread != t.unread else { return t }
+            return EmailThread(
+                id: t.id, subject: t.subject,
+                snippet: t.snippet, from: t.from,
+                date: t.date, unread: change.unread,
+                messageCount: t.messageCount, labels: t.labels
+            )
+        }
+    }
+
+    /// Refreshes whatever mailbox is on screen (folder and search), instead of always
+    /// reloading the inbox.
+    func refreshVisible(triggerSync: Bool = false) async {
+        let visible = displayedQuery ?? MailboxQuery(folder: currentFolder, query: nil)
+        await loadThreads(
+            folder: visible.folder,
+            query: visible.query,
+            refresh: true,
+            triggerSync: triggerSync && visible.query == nil
+        )
+    }
+
+    /// Drops a cached thread so the next open shows the server copy, e.g. with a reply
+    /// that was just sent.
+    func invalidateThreadDetail(id: String) {
+        threadDetailCache.removeValue(forKey: id)
+    }
+
+    /// The server stores a sent reply in the background (and up to 15 s later with undo
+    /// send), so a copy fetched right away can miss it. Drop the cached copy again after
+    /// those windows so the next open shows the reply.
+    func invalidateThreadDetailAfterSend(id: String) {
+        invalidateThreadDetail(id: id)
+        Task { [weak self] in
+            for delay in [3, 18] {
+                try? await Task.sleep(for: .seconds(delay))
+                self?.invalidateThreadDetail(id: id)
+            }
+        }
+    }
+
     private static func mergeSurvivors(
         into prior: [EmailThread],
         survivors: [EmailThread],
@@ -1324,6 +1380,7 @@ final class EmailService {
                 errorMessage = response.error ?? "Failed to send email."
                 return false
             }
+            if let threadId = draft.replyToThreadId { invalidateThreadDetailAfterSend(id: threadId) }
             return true
         } catch {
             errorMessage = "Failed to send email."
@@ -1334,6 +1391,8 @@ final class EmailService {
     /// Apply read state to both the visible list and the folder cache so a
     /// folder switch doesn't re-hydrate the unread dot from the stale cache.
     private func applyReadState(ids: [String], unread: Bool) {
+        let now = Date()
+        for id in ids { recentReadChanges[id] = (unread, now) }
         let mutate: (EmailThread) -> EmailThread = { t in
             EmailThread(
                 id: t.id, subject: t.subject,
@@ -1362,7 +1421,7 @@ final class EmailService {
             let patched = EmailThreadDetail(
                 messages: d.messages,
                 latest: d.latest,
-                hasUnread: !unread,
+                hasUnread: unread,
                 totalReplies: d.totalReplies,
                 labels: d.labels
             )
@@ -1433,6 +1492,7 @@ final class EmailService {
                     cachedThreadsByFolder[currentFolder] = cache
                 }
             }
+            for id in ids { recentReadChanges.removeValue(forKey: id) }
             // Search-opened threads only live in the detail cache — revert there too.
             revertDetailCacheReadState(ids: ids, unread: true)
             errorMessage = "Could not mark as read. Please try again."
@@ -1456,6 +1516,7 @@ final class EmailService {
                     cachedThreadsByFolder[currentFolder] = cache
                 }
             }
+            for id in ids { recentReadChanges.removeValue(forKey: id) }
             // Search-opened threads only live in the detail cache — revert there too.
             revertDetailCacheReadState(ids: ids, unread: false)
             errorMessage = "Could not mark as unread. Please try again."
@@ -1466,6 +1527,8 @@ final class EmailService {
     /// Remove ids from both the visible list and the folder cache so the
     /// removed threads don't reappear after a folder switch.
     private func removeThreads(ids: [String]) -> [EmailThread] {
+        let now = Date()
+        for id in ids { recentLocalRemovals[id] = (currentFolder, now) }
         let snapshot = threads.filter { ids.contains($0.id) }
         threads.removeAll { ids.contains($0.id) }
         var cache = cachedThreadsByFolder[currentFolder] ?? []
@@ -1477,6 +1540,7 @@ final class EmailService {
     /// Restore previously removed threads on optimistic-action rollback,
     /// preserving original date order.
     private func restoreThreadSnapshot(_ snapshot: [EmailThread]) {
+        for thread in snapshot { recentLocalRemovals.removeValue(forKey: thread.id) }
         guard !snapshot.isEmpty else { return }
         threads.append(contentsOf: snapshot)
         threads.sort { $0.date > $1.date }
@@ -1789,6 +1853,15 @@ private struct MailAssistantEventCreateResponse: Decodable {
 
 private struct SuccessResponse: Decodable {
     let success: Bool?
+}
+
+private struct SoftSyncInput: Encodable {
+    let folder: String
+    let maxResults: Int
+}
+
+private struct SoftSyncResponse: Decodable {
+    let ok: Bool?
 }
 
 /// Accepts any JSON response without requiring specific fields

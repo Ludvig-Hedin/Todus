@@ -957,17 +957,20 @@ struct MacEmailThreadView: View {
             recomputeFallbackChips(from: d)
         }
 
+        // Mark read as soon as the thread is on screen, not after the assistant call,
+        // and skip the server call for mail that is already read. A failed/cancelled
+        // open shouldn't flip the inbox row to read for mail the user never saw.
+        if let d = detail {
+            let rowUnread = services.emailService.threads.first(where: { $0.id == threadId })?.unread
+            if (d.hasUnread ?? false) || (rowUnread ?? false) {
+                Task { await services.emailService.markAsRead(ids: [threadId]) }
+            }
+        }
+
         let resolvedAssistant = await assistant
         assistantThread = resolvedAssistant
         autoCopyVerificationCodeIfNeeded(resolvedAssistant)
         isLoadingAssistant = false
-
-        // Only mark read once the thread actually loaded. A failed/cancelled open
-        // shouldn't optimistically flip the inbox row to read for mail the user
-        // never saw.
-        if detail != nil {
-            Task { await services.emailService.markAsRead(ids: [threadId]) }
-        }
     }
 
     /// Run the regex-based verification + tracking extractors over the

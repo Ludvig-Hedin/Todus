@@ -430,31 +430,32 @@ export const mailRouter = router({
               }
             }
 
-            getZeroAgent(activeConnection.id, executionCtx)
+            // Soft-sync: list the newest IDs from Gmail and upsert each. An empty inbox
+            // is often real (inbox zero), so it only triggers the destructive
+            // forceReSync when no thread is stored at all; before, it dropped every
+            // folder each 30 s. waitUntil keeps the sync alive after the response.
+            const resync = getZeroAgent(activeConnection.id, executionCtx)
               .then(async (_agent) => {
                 try {
-                  if (isEmpty) {
-                    // No DB rows — only path is the destructive workflow that
-                    // refills tables from scratch.
+                  // A shard with no stored threads at all (new or reset account) still
+                  // needs the full backfill; that rebuild has nothing to lose.
+                  if (isEmpty && (await _agent.stub.getThreadCount()) === 0) {
                     await _agent.stub.forceReSync();
-                  } else {
-                    // DB has rows but they're stale. Soft-sync: list newest IDs
-                    // from Gmail and upsert each via syncThread. Keeps the
-                    // existing inbox visible while fresh threads land.
-                    const list = (await _agent.stub.rawListThreads({
-                      folder: 'inbox',
-                      maxResults: 30,
-                    })) as { threads: { id: string }[] };
-                    const ids = list.threads.map((t) => t.id).filter(Boolean);
-                    await Promise.allSettled(
-                      ids.map((id) =>
-                        _agent.stub.syncThread({ threadId: id }).catch((err) => {
-                          console.error(`[listThreads] async syncThread ${id} failed:`, err);
-                        }),
-                      ),
-                    );
-                    await _agent.stub.reloadFolder('inbox').catch(() => {});
+                    return;
                   }
+                  const list = (await _agent.stub.rawListThreads({
+                    folder: 'inbox',
+                    maxResults: 30,
+                  })) as { threads: { id: string }[] };
+                  const ids = list.threads.map((t) => t.id).filter(Boolean);
+                  await Promise.allSettled(
+                    ids.map((id) =>
+                      _agent.stub.syncThread({ threadId: id }).catch((err) => {
+                        console.error(`[listThreads] async syncThread ${id} failed:`, err);
+                      }),
+                    ),
+                  );
+                  await _agent.stub.reloadFolder('inbox').catch(() => {});
                 } catch (error) {
                   console.error('[listThreads] Async resync failed:', error);
                 }
@@ -462,6 +463,7 @@ export const mailRouter = router({
               .catch((error) => {
                 console.error('[listThreads] Failed to get agent for async resync:', error);
               });
+            executionCtx.waitUntil(resync);
           }
         }
       }
@@ -737,9 +739,9 @@ export const mailRouter = router({
       for (const result of threadResults) {
         if (result.status === 'fulfilled' && result.value && result.value.messages.length > 0) {
           processedThreads++;
-          const isThreadStarred = result.value.messages.some((message) =>
-            message.tags?.some((tag) => tag.name.toLowerCase().startsWith('starred')),
-          );
+          // Decide from the stored thread labels. Message tags come from the R2 copy,
+          // which star actions never rewrite, so unstarring used to star again.
+          const isThreadStarred = result.value.labels.some((label) => label.id === 'STARRED');
           if (isThreadStarred) {
             anyStarred = true;
             break;
@@ -791,8 +793,8 @@ export const mailRouter = router({
       for (const result of threadResults) {
         if (result.status === 'fulfilled' && result.value && result.value.messages.length > 0) {
           processedThreads++;
-          const isThreadImportant = result.value.messages.some((message) =>
-            message.tags?.some((tag) => tag.name.toLowerCase().startsWith('important')),
+          const isThreadImportant = result.value.labels.some(
+            (label) => label.id === 'IMPORTANT',
           );
           if (isThreadImportant) {
             anyImportant = true;
@@ -1078,7 +1080,7 @@ export const mailRouter = router({
       const { activeConnection } = ctx;
       return Promise.all(
         input.ids.map((threadId) =>
-          modifyThreadLabelsInDB(activeConnection.id, threadId, ['TRASH'], []),
+          modifyThreadLabelsInDB(activeConnection.id, threadId, ['TRASH'], ['INBOX']),
         ),
       );
     }),

@@ -144,9 +144,6 @@ struct EmailInboxView: View {
     /// True after the connection check has been spinning for too long with no resolution —
     /// switches the loading state to a softer "Still checking…" message and offers recovery.
     @State private var connectionCheckTimedOut = false
-    /// Last visible thread ID, captured so we can restore scroll position after switching
-    /// between People view and Threads view (or returning from a thread detail).
-    @State private var lastVisibleId: String?
     @Environment(\.modelContext) private var modelContext
     @State private var threadAwaitingFolderPick: EmailThread?
     /// Tracks the search field focus so we can show a blur button when active.
@@ -248,7 +245,10 @@ struct EmailInboxView: View {
         .toast($archiveToast, duration: 4, bottomInset: MainTabView.fabClearance)
         .task {
             // Initial load — use ensureInitialInboxLoaded for inbox (avoids double-fetch
-            // if threads are already cached), load fresh for other folders
+            // if threads are already cached), load fresh for other folders. This also
+            // re-runs when returning from a thread; it passes no `query:`, so skip it while
+            // a search is active (same hazard as the 60s poll below).
+            guard searchText.isEmpty else { return }
             if selectedFolder == .inbox {
                 await emailService.ensureInitialInboxLoaded()
             } else {
@@ -603,7 +603,7 @@ struct EmailInboxView: View {
     // MARK: - Thread List Content (extracted from threadList)
 
     private var threadListContent: some View {
-        ScrollViewReader { proxy in
+        ScrollViewReader { _ in
             List {
                 // AI nudges section at the top
                 if services.assistantAutomationPolicy.assistantThreadActionsVisible &&
@@ -681,12 +681,6 @@ struct EmailInboxView: View {
             } message: { thread in
                 Text("\"\(thread.subject)\" will be moved to Trash.")
             }
-            .onAppear {
-                // Restore scroll anchor when returning from a thread or switching view modes
-                if let id = lastVisibleId, filteredThreads.contains(where: { $0.id == id }) {
-                    proxy.scrollTo(id, anchor: .top)
-                }
-            }
         }
     }
 
@@ -736,6 +730,9 @@ struct EmailInboxView: View {
         // Re-entry guard — multiple onAppear/retry-tap firings could otherwise
         // spawn concurrent loadThreads calls that race on the cursor.
         guard !isLoadingNextPage else { return }
+        // A refresh keeps the cursor while it runs; `loadThreads` skips paging then, which
+        // would otherwise read as "no advance" and wrongly stop pagination.
+        guard !emailService.isLoadingThreads else { return }
         isLoadingNextPage = true
         defer { isLoadingNextPage = false }
         let priorError = emailService.errorMessage
@@ -772,7 +769,6 @@ struct EmailInboxView: View {
             .listRowSeparator(.visible)
             .listRowSeparatorTint(AppTheme.divider)
             .onTapGesture {
-                lastVisibleId = thread.id
                 selectedThreadId = thread.id
             }
             // The row opens via a bare tap gesture — expose it to VoiceOver as a

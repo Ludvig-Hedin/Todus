@@ -171,64 +171,70 @@ struct EmailComposeView: View {
     /// (Only one new-compose draft is preserved at a time; replies use their own thread key.)
     private static let newComposeStorageKey = "new"
 
+    /// Header rows and body of the composer. Split out of `body` so the Swift type
+    /// checker can finish; the combined expression timed out and broke the iOS build.
+    private var composeFields: some View {
+        VStack(spacing: 0) {
+            // From field — shows the active sending account; picker when multiple accounts exist.
+            // Wrapped with the offline notice so we don't bust the ViewBuilder child limit.
+            Group {
+                // Inline offline notice — the system-level offline banner is hidden
+                // behind sheets, so without this the user sees no signal that Send is disabled.
+                if !services.networkMonitor.isConnected {
+                    offlineNotice
+                }
+                // Hide the From row entirely when there's a single connected
+                // account. With one inbox the row is pure noise: the user has
+                // no choice to make and the address is implicit. The divider
+                // below also collapses so the form starts with the To row.
+                if connectionsService.connections.count > 1 {
+                    fromRow
+                    Divider().foregroundStyle(AppTheme.divider)
+                }
+            }
+
+            // To field with CC/BCC disclosure chevron
+            toRow
+
+            // CC and BCC rows — revealed by the chevron disclosure
+            if showCcBcc {
+                Divider().foregroundStyle(AppTheme.divider)
+                ccRow
+                Divider().foregroundStyle(AppTheme.divider)
+                bccRow
+            }
+
+            Divider().foregroundStyle(AppTheme.divider)
+
+            // Subject field
+            subjectRow
+
+            Divider().foregroundStyle(AppTheme.divider)
+
+            // Formatting toolbar — sticky row of format actions above the body area
+            formattingToolbar
+
+            Divider().foregroundStyle(AppTheme.divider)
+
+            // Seeded attachments from CreateSheet — chip row so files
+            // captured in the universal create modal stay visible.
+            if !seededAttachmentNames.isEmpty {
+                attachmentChipsRow
+                Divider().foregroundStyle(AppTheme.divider)
+            }
+
+            // Body — tappable across the full minHeight area, text anchored to top-left
+            bodyArea
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottomTrailing) {
                 AppTheme.sheetBackground.ignoresSafeArea()
 
                 ScrollView {
-                    VStack(spacing: 0) {
-                        // From field — shows the active sending account; picker when multiple accounts exist.
-                        // Wrapped with the offline notice so we don't bust the ViewBuilder child limit.
-                        Group {
-                            // Inline offline notice — the system-level offline banner is hidden
-                            // behind sheets, so without this the user sees no signal that Send is disabled.
-                            if !services.networkMonitor.isConnected {
-                                offlineNotice
-                            }
-                            // Hide the From row entirely when there's a single connected
-                            // account. With one inbox the row is pure noise: the user has
-                            // no choice to make and the address is implicit. The divider
-                            // below also collapses so the form starts with the To row.
-                            if connectionsService.connections.count > 1 {
-                                fromRow
-                                Divider().foregroundStyle(AppTheme.divider)
-                            }
-                        }
-
-                        // To field with CC/BCC disclosure chevron
-                        toRow
-
-                        // CC and BCC rows — revealed by the chevron disclosure
-                        if showCcBcc {
-                            Divider().foregroundStyle(AppTheme.divider)
-                            ccRow
-                            Divider().foregroundStyle(AppTheme.divider)
-                            bccRow
-                        }
-
-                        Divider().foregroundStyle(AppTheme.divider)
-
-                        // Subject field
-                        subjectRow
-
-                        Divider().foregroundStyle(AppTheme.divider)
-
-                        // Formatting toolbar — sticky row of format actions above the body area
-                        formattingToolbar
-
-                        Divider().foregroundStyle(AppTheme.divider)
-
-                        // Seeded attachments from CreateSheet — chip row so files
-                        // captured in the universal create modal stay visible.
-                        if !seededAttachmentNames.isEmpty {
-                            attachmentChipsRow
-                            Divider().foregroundStyle(AppTheme.divider)
-                        }
-
-                        // Body — tappable across the full minHeight area, text anchored to top-left
-                        bodyArea
-                    }
+                    composeFields
                 }
 
                 // Floating AI assistant — bottom-right, glass capsule, matches the

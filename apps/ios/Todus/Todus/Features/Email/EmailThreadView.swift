@@ -278,6 +278,24 @@ struct EmailThreadView: View {
             // Drop the per-message target so the next bottom-bar Reply/Forward
             // falls back to the newest message instead of a stale selection.
             selectedComposeMessage = nil
+            // A sent reply drops this thread from the detail cache; refetch so the new
+            // message shows here without leaving the thread.
+            // The server stores the reply in the background (later with undo send), so
+            // retry briefly until it appears.
+            if emailService.cachedThreadDetail(id: threadId) == nil {
+                let knownCount = detail?.messages.count ?? 0
+                Task {
+                    for delay in [0, 2, 5, 12] {
+                        if delay > 0 {
+                            try? await Task.sleep(for: .seconds(delay))
+                            emailService.invalidateThreadDetail(id: threadId)
+                        }
+                        guard let fresh = await emailService.loadThread(id: threadId) else { continue }
+                        detail = fresh
+                        if fresh.messages.count > knownCount { break }
+                    }
+                }
+            }
         }) { composeSheet }
         .sheet(isPresented: $showLabelEditor) {
             EditLabelsSheet(

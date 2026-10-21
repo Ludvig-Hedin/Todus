@@ -1104,12 +1104,12 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
 
         this.syncThreadsInProgress.set(threadId, true);
 
-        const latest = yield* Effect.tryPromise(() =>
-          this.env.THREAD_SYNC_WORKER.get(this.env.THREAD_SYNC_WORKER.newUniqueId()).syncThread(
-            this.connection!,
-            threadId,
-          ),
+        const snapshot = yield* Effect.tryPromise(() =>
+          this.env.THREAD_SYNC_WORKER.get(
+            this.env.THREAD_SYNC_WORKER.newUniqueId(),
+          ).syncThreadSnapshot(this.connection!, threadId),
         );
+        const latest = snapshot.latest;
 
         if (!latest) {
           this.syncThreadsInProgress.delete(threadId);
@@ -1136,9 +1136,11 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
 
         result.normalizedReceivedOn = normalizedReceivedOn;
 
-        // Update database
+        // Update database. Replace provider labels with the thread-wide snapshot: the
+        // old additive insert never removed INBOX/UNREAD, so mail archived or read in
+        // Gmail stayed in the app's inbox as unread.
         yield* Effect.tryPromise(() =>
-          create(
+          applyProviderSnapshot(
             this.db,
             {
               id: threadId,
@@ -1148,7 +1150,8 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
               latestReceivedOn: normalizedReceivedOn,
               latestSubject: latest.subject,
             },
-            latest.tags.map((tag) => tag.id),
+            snapshot.labelIds,
+            false,
           ),
         ).pipe(
           Effect.tap(() =>
@@ -1573,9 +1576,14 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
 
   async getThreadFromDB(id: string, includeDrafts: boolean = false): Promise<IGetThreadResponse> {
     try {
-      const result = await get(this.db, { id });
+      let result = await get(this.db, { id });
       if (!result) {
+        // Not stored yet (e.g. a search hit): fetch it now and serve the stored copy,
+        // so the first open shows the thread instead of failing.
         await this.syncThread({ threadId: id });
+        result = await get(this.db, { id });
+      }
+      if (!result) {
         return {
           messages: [],
           latest: undefined,

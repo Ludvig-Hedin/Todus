@@ -278,7 +278,11 @@ class GoogleSubscriptionFactory extends BaseSubscriptionFactory {
         );
         await this.setupGmailWatch(connectionData, pubSubName).catch(async (error) => {
           console.error('[SUBSCRIPTION] Error setting up Gmail watch:', { error });
-          await resetConnection(connectionData.id);
+          // Only a revoked grant means the tokens are dead. Temporary 429/5xx watch
+          // failures used to wipe the tokens and disconnect a working account.
+          if (String((error as Error)?.message ?? error).includes('invalid_grant')) {
+            await resetConnection(connectionData.id);
+          }
           throw error;
         });
 

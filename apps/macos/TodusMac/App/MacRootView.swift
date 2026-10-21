@@ -876,7 +876,7 @@ struct MacRootView: View {
                         Divider()
                         Button("New Email  ⌘⇧E") { isComposePresented = true }
                         Button("Refresh  ⌘R") {
-                            Task { await services.emailService.loadThreads(refresh: true) }
+                            Task { await services.emailService.refreshVisible(triggerSync: true) }
                         }
                         Divider()
                         Button("Toggle Sidebar  ⌘B") {
@@ -988,7 +988,7 @@ struct MacRootView: View {
                 // ⌘R — Refresh (email threads when in email view)
                 Button("") {
                     if selection.category == "email" {
-                        Task { await services.emailService.loadThreads(refresh: true) }
+                        Task { await services.emailService.refreshVisible(triggerSync: true) }
                     }
                 }
                 .keyboardShortcut("r", modifiers: .command)
