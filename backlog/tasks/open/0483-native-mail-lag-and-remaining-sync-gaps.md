@@ -25,8 +25,8 @@ Follow-ups from the 2026-10-21 hunt that 0344 did not fix.
       the subject), prefetch detail only for visible rows, decode off-main.
 - [x] Mac mail body height jumps on open (fixed in 0345).
 - [x] iOS mail body height jumps on open (fixed 200 pt box, `documentElement` measure).
-- [ ] Mac AI card skeleton above the messages pushes the body down when it resolves;
-      needs an owner call (move below, or show only when loaded).
+- [x] Mac AI card skeleton pushed the body down; owner chose no layout jumps, moved
+      below the messages on Mac and iOS (0346).
 - [x] Mac: detail pane `.transition(.opacity)` inside an HStack squeezes the reader
       pane on thread switch; hover state on the whole inbox re-renders every row.
 - [ ] iOS: Undo archive can flicker if a poll lands before the server re-adds INBOX;
@@ -44,3 +44,4 @@ Follow-ups from the 2026-10-21 hunt that 0344 did not fix.
 
 2026-10-21: items marked [x] fixed in changelog 0345 (row reuse instead of summary
 rows; a real server preview snippet is still open).
+- [ ] Push queue `thread-queue-prod` has no `max_retries`/dead-letter queue.

@@ -42,6 +42,25 @@ export const findHtmlBody = (parts: any[]): string => {
   return '';
 };
 
+/**
+ * True when an error (or the error it wraps) carries HTTP `status` as `code`, `status`
+ * or `response.status`. gaxios leaves `.code` undefined on HTTP errors, and
+ * StandardizedError replaces it with UNKNOWN_ERROR, so checking `.code` alone misses 404s.
+ */
+export function hasHttpStatus(error: unknown, status: number, depth = 0): boolean {
+  if (!error || typeof error !== 'object' || depth > 3) return false;
+  const e = error as {
+    code?: unknown;
+    status?: unknown;
+    response?: { status?: unknown };
+    originalError?: unknown;
+  };
+  const wanted = String(status);
+  if (String(e.code) === wanted || String(e.status) === wanted) return true;
+  if (String(e.response?.status) === wanted) return true;
+  return hasHttpStatus(e.originalError, status, depth + 1);
+}
+
 export class StandardizedError extends Error {
   code: string;
   operation: string;

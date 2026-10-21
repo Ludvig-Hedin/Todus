@@ -464,6 +464,7 @@
         "THREAD_SYNC_MAX_COUNT": "60",
         "THREAD_SYNC_LOOP": "true",
         "DISABLE_WORKFLOWS": "false",
+        "THREAD_AI_AUTOMATION": "true",
         "OTEL_EXPORTER_OTLP_ENDPOINT": "https://api.axiom.co/v1/traces",
         "OTEL_SERVICE_NAME": "todus-email-server-staging",
         "DD_API_KEY": "",

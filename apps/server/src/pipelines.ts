@@ -293,6 +293,11 @@ export class WorkflowRunner extends DurableObject<ZeroEnv> {
         }),
     });
     // Automation remains best effort for new arrivals. Full recovery only refreshes mail data.
+    // AI workflows (auto-drafts written to Gmail, summaries, labels) are opt-in per
+    // environment, so turning on push delivery doesn't also start paid AI work.
+    if (this.env.THREAD_AI_AUTOMATION !== 'true') {
+      return result.recovering ? 'Gmail recovery continued' : 'Gmail history synced';
+    }
     await Effect.runPromise(
       Effect.allSuccesses(
         result.newThreads.map((threadId) =>

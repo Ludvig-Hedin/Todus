@@ -765,20 +765,35 @@ export const connectionToDriver = (activeConnection: typeof connection.$inferSel
   });
 };
 
-export const verifyToken = async (token: string) => {
-  const response = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${token}`, {
-    method: 'GET',
-    headers: {
-      'Content-Type': 'application/json',
+/**
+ * Verifies a Google-signed ID token. With `expectedEmail`, the token must also belong
+ * to that verified account (the Pub/Sub push service account), so any other Google
+ * token cannot trigger mailbox sync work.
+ */
+export const verifyToken = async (token: string, expectedEmail?: string) => {
+  const response = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`,
+    {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+      },
     },
-  });
+  );
 
   if (!response.ok) {
+    // A rejected token is a 4xx; anything else is Google being unavailable, so throw
+    // and let the caller answer with an error that Pub/Sub retries.
+    if (expectedEmail && response.status >= 400 && response.status < 500 && response.status !== 429) {
+      return false;
+    }
     throw new Error(`Failed to verify token: ${await response.text()}`);
   }
 
-  const data = (await response.json()) as unknown;
-  return !!data;
+  const data = (await response.json()) as { email?: string; email_verified?: string | boolean };
+  if (!data) return false;
+  if (!expectedEmail) return true;
+  return data.email === expectedEmail && String(data.email_verified) === 'true';
 };
 
 export const resetConnection = async (connectionId: string) => {

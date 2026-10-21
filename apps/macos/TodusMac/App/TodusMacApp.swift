@@ -765,6 +765,10 @@ extension Notification.Name {
     /// `object` is the `String` thread id.
     static let todusOpenEmailThread = Notification.Name("TodusOpenEmailThread")
 
+    /// Posted by the inbox's Gmail-style keys to reply to the open thread. `object` is
+    /// the `String` thread id; `userInfo["all"]` is `true` for reply all.
+    static let todusReplyToOpenThread = Notification.Name("TodusReplyToOpenThread")
+
     /// Posted when a notification should switch the main view to email (no specific thread).
     static let todusNavigateToEmail = Notification.Name("TodusNavigateToEmail")
 

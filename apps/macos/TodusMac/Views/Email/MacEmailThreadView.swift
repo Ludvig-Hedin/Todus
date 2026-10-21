@@ -11,6 +11,9 @@ struct MacEmailThreadView: View {
     /// Called when the user taps the back button in inline (split-panel) mode.
     /// When nil, falls back to the SwiftUI environment dismiss action (sheet mode).
     var onClose: (() -> Void)? = nil
+    /// Called instead of `onClose` after Archive/Delete, so the inbox can move on to
+    /// the next thread like Gmail rather than closing the reading pane.
+    var onRemoved: (() -> Void)? = nil
 
     @State private var detail: GetThreadResponse? = nil
     @State private var isLoading = true
@@ -182,6 +185,17 @@ struct MacEmailThreadView: View {
                             .padding(.top, MacTheme.spacing12)
                             .padding(.bottom, MacTheme.spacing4)
 
+                        // Messages rendered flat with dividers — no per-message card boxing
+                        ForEach(Array(detail.messages.enumerated()), id: \.element.id) { index, message in
+                            messageView(message, isLast: index == detail.messages.count - 1)
+                            if index < detail.messages.count - 1 {
+                                Divider()
+                                    .opacity(0.2)
+                                    .padding(.leading, 56)
+                            }
+                        }
+                        // AI chips and the assistant card sit below the messages: they load
+                        // after the thread, and above it they pushed the text down mid-read.
                         // Smart-action chip for verification / receipt threads.
                         // Replaces the (otherwise hidden) AI card with the one
                         // affordance that's actually useful on these emails:
@@ -260,15 +274,6 @@ struct MacEmailThreadView: View {
                             .padding(.bottom, MacTheme.spacing12)
                         }
 
-                        // Messages rendered flat with dividers — no per-message card boxing
-                        ForEach(Array(detail.messages.enumerated()), id: \.element.id) { index, message in
-                            messageView(message, isLast: index == detail.messages.count - 1)
-                            if index < detail.messages.count - 1 {
-                                Divider()
-                                    .opacity(0.2)
-                                    .padding(.leading, 56)
-                            }
-                        }
                     }
                     .padding(.bottom, MacTheme.spacing32)
                 }
@@ -277,6 +282,12 @@ struct MacEmailThreadView: View {
             }
         }
         .task { await loadThread() }
+        .onReceive(NotificationCenter.default.publisher(for: .todusReplyToOpenThread)) { note in
+            guard (note.object as? String) == threadId, detail != nil, !showCompose else { return }
+            selectedComposeMessage = nil
+            composeMode = (note.userInfo?["all"] as? Bool) == true ? .replyAll : .reply
+            showCompose = true
+        }
         .task { await services.emailService.loadUserLabels() }
         .sheet(isPresented: $showCompose, onDismiss: {
             assistantDraftSeed = ""
@@ -379,7 +390,7 @@ struct MacEmailThreadView: View {
             HStack(spacing: MacTheme.spacing4) {
                 Button {
                     Task { await services.emailService.archiveThreads(ids: [threadId]) }
-                    if let onClose { onClose() } else { dismiss() }
+                    if let onRemoved { onRemoved() } else if let onClose { onClose() } else { dismiss() }
                 } label: {
                     Image(systemName: "archivebox")
                         .font(.system(size: 12, weight: .medium))
@@ -405,7 +416,7 @@ struct MacEmailThreadView: View {
                 ) {
                     Button("Delete", role: .destructive) {
                         Task { await services.emailService.deleteThreads(ids: [threadId]) }
-                        if let onClose { onClose() } else { dismiss() }
+                        if let onRemoved { onRemoved() } else if let onClose { onClose() } else { dismiss() }
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {

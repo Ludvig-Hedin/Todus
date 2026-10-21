@@ -512,6 +512,11 @@ struct EmailThreadView: View {
                 // Subject row — full width, star button to the right
                 subjectRow(detail)
 
+                // Flat message list
+                messagesSection(detail)
+                    .padding(.top, 16)
+                // AI chips, the summary card and its actions sit below the messages:
+                // they load after the thread, and above it they pushed the text down.
                 // Smart-action chip for verification / receipt threads.
                 // Renders the single most useful thing for that kind:
                 //   - Verification → giant "Copy 178 691" button
@@ -545,7 +550,7 @@ struct EmailThreadView: View {
 
                 // AI Summary card — only on conversational threads with real
                 // content. The non-conversational kinds (verification, receipt,
-                // marketing, notification) render the smart-action chip above
+                // marketing, notification) render the smart-action chip before it
                 // instead of this card.
                 if services.assistantAutomationPolicy.assistantThreadActionsVisible &&
                    shouldShowSummaryCard {
@@ -563,9 +568,6 @@ struct EmailThreadView: View {
                         .padding(.top, 8)
                 }
 
-                // Flat message list
-                messagesSection(detail)
-                    .padding(.top, 16)
 
                 // Extra bottom padding so content isn't hidden behind the reply bar
                 Color.clear.frame(height: 80)

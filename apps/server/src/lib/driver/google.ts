@@ -5,6 +5,7 @@ import {
   fromBase64Url,
   fromBinary,
   getSimpleLoginSender,
+  hasHttpStatus,
   sanitizeContext,
   StandardizedError,
 } from './utils';
@@ -582,13 +583,7 @@ export class GoogleMailManager implements MailManager {
           });
         } catch (error) {
           // A repeat request can finish local cleanup after Gmail already deleted the thread.
-          if (
-            typeof error === 'object' &&
-            error !== null &&
-            'code' in error &&
-            String(error.code) === '404'
-          )
-            return;
+          if (hasHttpStatus(error, 404)) return;
           throw error;
         }
       },

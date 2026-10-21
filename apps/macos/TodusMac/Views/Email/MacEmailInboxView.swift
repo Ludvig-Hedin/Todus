@@ -21,6 +21,32 @@ private struct MacSenderGroup: Identifiable {
 
 /// Email inbox view — split layout: thread list on the left, thread detail on the right.
 /// Clicking a thread shows it inline rather than in a modal sheet, matching the web app's side-panel pattern.
+/// Holds the window that hosts the inbox, so the mail keys ignore other windows.
+@MainActor
+private final class MacHostWindowReference {
+    weak var window: NSWindow?
+}
+
+private struct MacHostWindowReader: NSViewRepresentable {
+    let reference: MacHostWindowReference
+
+    final class WindowView: NSView {
+        var onWindow: (@MainActor (NSWindow?) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindow?(window)
+        }
+    }
+
+    func makeNSView(context: Context) -> WindowView {
+        let view = WindowView()
+        view.onWindow = { [reference] window in reference.window = window }
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowView, context: Context) {}
+}
+
 private struct MacThreadRowBackground: ViewModifier {
     let isSelected: Bool
     @State private var isHovering = false
@@ -45,6 +71,9 @@ struct MacEmailInboxView: View {
     @State private var filteredThreads: [EmailThread] = []
     @State private var searchDebounceTask: Task<Void, Never>?
     @State private var hoveredThreadId: String? = nil
+    @State private var mailKeyMonitor: Any?
+    @State private var keyboardScrollTarget: String?
+    @State private var hostWindow = MacHostWindowReference()
     @State private var viewMode: MacInboxViewMode = .threads
     /// When in People mode, the currently selected sender email to show their threads
     @State private var selectedSenderEmail: String? = nil
@@ -144,6 +173,8 @@ struct MacEmailInboxView: View {
                         withAnimation(MacTheme.Motion.fast) {
                             selectedThreadId = nil
                         }
+                    }, onRemoved: {
+                        selectedThreadId = neighborThreadId(of: threadId)
                     })
                     // Use id() so the view fully resets when switching threads
                     .id(threadId)
@@ -214,6 +245,9 @@ struct MacEmailInboxView: View {
             recomputeFiltered()
             debounceServerSearch()
         }
+        .background(MacHostWindowReader(reference: hostWindow))
+        .onAppear { installMailKeys() }
+        .onDisappear { removeMailKeys() }
         .onAppear {
             syncViewModeFromPreference()
             recomputeFiltered()
@@ -485,10 +519,12 @@ struct MacEmailInboxView: View {
     // MARK: - Thread List
 
     private var threadList: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(filteredThreads) { thread in
                     threadRow(thread)
+                        .id(thread.id)
                     Divider().opacity(0.25).padding(.leading, 52)
                 }
 
@@ -524,6 +560,74 @@ struct MacEmailInboxView: View {
                 }
             }
         }
+        // Keyboard navigation keeps the selected row on screen; a click never scrolls.
+        .onChange(of: keyboardScrollTarget) { _, id in
+            guard let id else { return }
+            proxy.scrollTo(id)
+            keyboardScrollTarget = nil
+        }
+        }
+    }
+
+    /// Next thread after `id` in the visible list, or the previous one at the end.
+    private func neighborThreadId(of id: String) -> String? {
+        guard let index = filteredThreads.firstIndex(where: { $0.id == id }) else { return nil }
+        if index + 1 < filteredThreads.count { return filteredThreads[index + 1].id }
+        return index > 0 ? filteredThreads[index - 1].id : nil
+    }
+
+    // MARK: - Gmail-style keys
+
+    /// j/k move through the list, e archives, r replies and a replies to all. Keys only
+    /// act in this window while no text field has focus and no sheet is open.
+    private func installMailKeys() {
+        guard mailKeyMonitor == nil else { return }
+        mailKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated { handleMailKey(event) } ? nil : event
+        }
+    }
+
+    private func removeMailKeys() {
+        if let mailKeyMonitor { NSEvent.removeMonitor(mailKeyMonitor) }
+        mailKeyMonitor = nil
+    }
+
+    private func handleMailKey(_ event: NSEvent) -> Bool {
+        guard viewMode == .threads,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              let window = event.window, window === hostWindow.window,
+              window.attachedSheet == nil,
+              !(window.firstResponder is NSText)
+        else { return false }
+        switch event.charactersIgnoringModifiers {
+        case "j": return moveSelection(by: 1)
+        case "k": return moveSelection(by: -1)
+        case "e":
+            // Key repeat would archive a whole run of threads.
+            guard !event.isARepeat, let id = selectedThreadId, folder != "archive" else { return false }
+            selectedThreadId = neighborThreadId(of: id)
+            Task { await services.emailService.archiveThreads(ids: [id]) }
+            return true
+        case "r", "a":
+            guard !event.isARepeat, let id = selectedThreadId else { return false }
+            NotificationCenter.default.post(
+                name: .todusReplyToOpenThread,
+                object: id,
+                userInfo: ["all": event.charactersIgnoringModifiers == "a"]
+            )
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func moveSelection(by offset: Int) -> Bool {
+        guard !filteredThreads.isEmpty else { return false }
+        let current = selectedThreadId.flatMap { id in filteredThreads.firstIndex { $0.id == id } }
+        let target = current.map { min(max($0 + offset, 0), filteredThreads.count - 1) } ?? 0
+        selectedThreadId = filteredThreads[target].id
+        keyboardScrollTarget = filteredThreads[target].id
+        return true
     }
 
     private func threadRow(_ thread: EmailThread) -> some View {
@@ -648,7 +752,7 @@ struct MacEmailInboxView: View {
                 // otherwise it keeps rendering a thread that's no longer in the list,
                 // and reply/archive/delete from that stale pane act on a gone thread.
                 if selectedThreadId == thread.id {
-                    withAnimation(MacTheme.Motion.fast) { selectedThreadId = nil }
+                    selectedThreadId = neighborThreadId(of: thread.id)
                 }
                 Task { await services.emailService.archiveThreads(ids: [thread.id]) }
             } label: {
@@ -658,7 +762,7 @@ struct MacEmailInboxView: View {
 
             Button(role: .destructive) {
                 if selectedThreadId == thread.id {
-                    withAnimation(MacTheme.Motion.fast) { selectedThreadId = nil }
+                    selectedThreadId = neighborThreadId(of: thread.id)
                 }
                 Task { await services.emailService.deleteThreads(ids: [thread.id]) }
             } label: {

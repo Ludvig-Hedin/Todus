@@ -10,6 +10,7 @@ import { GoogleMailManager } from './driver/google';
 import type { gmail_v1 } from '@googleapis/gmail';
 import type { MailManager } from './driver/types';
 import { FOLDER_NAMES } from './utils';
+import { hasHttpStatus } from './driver/utils';
 import type { ZeroEnv } from '../env';
 import { Effect } from 'effect';
 
@@ -24,6 +25,9 @@ const RECOVERY_KEY = 'gmail-recovery';
 const CURSOR_KEY = 'gmail-cursor';
 
 function hasCode(error: unknown, code: string) {
+  // HTTP statuses: gaxios leaves `.code` unset and StandardizedError wraps the original,
+  // so an expired cursor or a deleted thread (404) was never recognised.
+  if (/^\d{3}$/.test(code)) return hasHttpStatus(error, Number(code));
   return !!error && typeof error === 'object' && 'code' in error && String(error.code) === code;
 }
 

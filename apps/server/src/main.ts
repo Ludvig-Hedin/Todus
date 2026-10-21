@@ -22,6 +22,7 @@ import { WorkerEntrypoint, DurableObject, RpcTarget } from 'cloudflare:workers';
 import { deliveryFingerprint, getDeliveryClient } from './lib/mail-delivery';
 // import { instrument, type ResolveConfigFn } from '@microlabs/otel-cf-workers';
 import { getZeroAgent, getZeroDB, verifyToken } from './lib/server-utils';
+import { getServiceAccount } from './lib/factories/google-subscription.factory';
 import { SyncThreadsWorkflow } from './workflows/sync-threads-workflow';
 import { ShardRegistry, ZeroAgent, ZeroDriver } from './routes/agent';
 import { eq, and, desc, asc, inArray, gt, sql } from 'drizzle-orm';
@@ -1930,7 +1931,10 @@ const app = new Hono<HonoContext>()
           span.setAttributes({ 'error.type': 'missing_subscription_header' });
           return c.json({}, { status: 200 });
         }
-        const isValid = await verifyToken(c.req.header('Authorization')!.split(' ')[1]);
+        const isValid = await verifyToken(
+          c.req.header('Authorization')!.split(' ')[1],
+          getServiceAccount().client_email,
+        );
         if (!isValid) {
           console.log('[GOOGLE] invalid request', body);
           span.setAttributes({ 'auth.status': 'invalid' });

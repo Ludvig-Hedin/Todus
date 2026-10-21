@@ -39,6 +39,8 @@ export type ZeroEnv = {
   THREAD_SYNC_MAX_COUNT: string;
   THREAD_SYNC_LOOP: 'false' | 'true';
   DISABLE_WORKFLOWS: 'true' | 'false';
+  /** 'true' runs AI thread workflows (auto-drafts, summaries, labels) on pushed new mail. */
+  THREAD_AI_AUTOMATION?: 'true' | 'false';
   AUTORAG_ID: string;
   USE_OPENAI: 'true' | 'false';
   CLOUDFLARE_ACCOUNT_ID: string;
