@@ -780,6 +780,8 @@ Meeting search remains available when results are empty, with a clear-search act
 | Auth root | [Features/Auth/AuthView.swift](apps/ios/Todus/Todus/Features/Auth/AuthView.swift) |
 | Onboarding auth | [Features/Auth/OnboardingAuthSheet.swift](apps/ios/Todus/Todus/Features/Auth/OnboardingAuthSheet.swift) |
 
+iOS startup keeps the branded loading view visible while checking the saved session. Valid sessions open the app; rejected sessions return quietly to login without a session-expired error. Startup requests share an eight-second budget; temporary network failures retain the saved session for offline use. The login email field contains a trailing arrow to send the code, with the same action available from the keyboard.
+
 ### 3.11 Settings
 
 [Features/Settings/](apps/ios/Todus/Todus/Features/Settings/)

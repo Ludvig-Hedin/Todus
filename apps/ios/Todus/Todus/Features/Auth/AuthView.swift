@@ -173,19 +173,23 @@ struct AuthView: View {
                 .submitLabel(.continue)
                 .focused($isEmailFocused)
                 .font(.system(size: 16, weight: .medium))
-                .padding(.horizontal, 20)
+                .padding(.leading, 20)
+                .padding(.trailing, 56)
                 .padding(.vertical, 14)
                 .background(Color(UIColor.systemBackground), in: Capsule())
                 .overlay(
                     Capsule()
                         .stroke(Color(UIColor.separator), lineWidth: 1)
                 )
+                .overlay(alignment: .trailing) {
+                    sendCodeButton
+                        .padding(.trailing, 4)
+                }
+                .accessibilityIdentifier("auth.email")
                 .accessibilityLabel("Email address")
                 .accessibilityHint("Enter your email to sign in or create an account")
                 .onSubmit {
-                    guard isValidEmail else { return }
-                    isEmailFocused = false
-                    Task { await authService.sendEmailOTP(email: email) }
+                    sendEmailCode()
                 }
                 .onChange(of: isEmailFocused) { _, isFocused in
                     // Only start showing the validation hint once the user has
@@ -214,35 +218,37 @@ struct AuthView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20)
             }
+        }
+    }
 
-            // Send code button — always rendered so the primary action is
-            // discoverable; disabled + dimmed until the email looks valid.
-            Button {
-                isEmailFocused = false
-                activeAction = .otp
-                Task {
-                    await authService.sendEmailOTP(email: email)
-                    startResendCooldown()
-                    activeAction = nil
-                }
-            } label: {
-                Text("Send code")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(accentBlue, in: Capsule())
-                    .foregroundStyle(.white)
-                    .opacity((isValidEmail && !authService.isLoading) ? 1 : 0.5)
+    private var sendCodeButton: some View {
+        Button(action: sendEmailCode) {
+            Label("Send code", systemImage: "arrow.right")
+                .labelStyle(.iconOnly)
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .background(accentBlue, in: Circle())
+                .foregroundStyle(.white)
+                .opacity((isValidEmail && !authService.isLoading) ? 1 : 0.5)
+        }
+        .buttonStyle(.plain)
+        .disabled(!isValidEmail || authService.isLoading)
+        .accessibilityIdentifier("auth.sendCode")
+        .overlay {
+            if authService.isLoading && activeAction == .otp {
+                ButtonInlineProgressView()
             }
-            .buttonStyle(.plain)
-            .disabled(!isValidEmail || authService.isLoading)
-            .overlay {
-                // Spinner only when *this* button started the request — a Send tap
-                // no longer lights the social buttons' spinners too, and vice versa.
-                if authService.isLoading && activeAction == .otp {
-                    ButtonInlineProgressView()
-                }
-            }
+        }
+    }
+
+    private func sendEmailCode() {
+        guard isValidEmail, !authService.isLoading, activeAction == nil else { return }
+        isEmailFocused = false
+        activeAction = .otp
+        Task {
+            await authService.sendEmailOTP(email: email)
+            startResendCooldown()
+            activeAction = nil
         }
     }
 

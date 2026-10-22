@@ -973,6 +973,16 @@ public final class AuthService: NSObject {
 
     // MARK: - Session Management
 
+    /// iOS returns quietly to login when a saved session is no longer valid.
+    /// Keep the existing macOS message while its auth surface is unchanged.
+    private var sessionExpirationMessage: String? {
+#if os(iOS)
+        nil
+#else
+        "Your session has expired. Please sign in again."
+#endif
+    }
+
     public enum SessionRestoreResult: Sendable {
         case restored
         case invalid
@@ -1010,7 +1020,7 @@ public final class AuthService: NSObject {
             case .invalidSession:
                 authLog.warning("restorePersistedSession: refresh token rejected, signing out")
                 signOut()
-                lastErrorMessage = "Your session has expired. Please sign in again."
+                lastErrorMessage = sessionExpirationMessage
                 return .invalid
             case .transientFailure:
                 // Refresh failed — could be a real 401 OR a network blip on launch
@@ -1060,12 +1070,12 @@ public final class AuthService: NSObject {
                 }
                 authLog.warning("restorePersistedSession: refreshed token still failed validation, signing out")
                 signOut()
-                lastErrorMessage = "Your session has expired. Please sign in again."
+                lastErrorMessage = sessionExpirationMessage
                 return .invalid
             case .invalidSession, .missingRefreshToken:
                 authLog.warning("restorePersistedSession: token rejected after refresh, signing out")
                 signOut()
-                lastErrorMessage = "Your session has expired. Please sign in again."
+                lastErrorMessage = sessionExpirationMessage
                 return .invalid
             case .transientFailure:
                 authLog.warning("restorePersistedSession: retry refresh failed transiently, deferring")
@@ -1214,7 +1224,7 @@ public final class AuthService: NSObject {
         await refreshAccessTokenResult().didRefresh
     }
 
-    private func refreshAccessTokenResult() async -> RefreshResult {
+    private func refreshAccessTokenResult(deadline: Date? = nil) async -> RefreshResult {
         // Coalesce concurrent refresh attempts — only one network request fires at a time.
         // Subsequent callers await the in-flight result instead of firing duplicate requests.
         if let existing = activeRefreshTask {
@@ -1231,6 +1241,11 @@ public final class AuthService: NSObject {
 
             let url = self.backendURL.appendingPathComponent("api/auth/refresh-native-token")
             var request = URLRequest(url: url)
+            if let deadline {
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0 else { return .transientFailure }
+                request.timeoutInterval = remaining
+            }
             self.applyNativeClientHeaders(to: &request)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1379,7 +1394,8 @@ public final class AuthService: NSObject {
     /// If the JWT is rejected, this attempts one silent refresh before deciding
     /// whether the session is truly gone. Confirmed-invalid sessions are cleared;
     /// transient refresh failures are left intact so the next request can retry.
-    public func fetchUserProfile() async {
+    public func fetchUserProfile(timeout: TimeInterval? = nil) async {
+        let deadline = timeout.map { Date().addingTimeInterval($0) }
         // No-op for a seeded UI-testing session — see `isUITestingSession`.
         // The fake bearer would 401 against the real backend and sign the test out.
         if isUITestingSession { return }
@@ -1389,13 +1405,13 @@ public final class AuthService: NSObject {
         // gets 401, and tears down the session before the concurrent refresh path
         // can produce a fresh JWT.
         if isJWTExpiredOrExpiring(bearerToken), refreshToken != nil {
-            switch await refreshAccessTokenResult() {
+            switch await refreshAccessTokenResult(deadline: deadline) {
             case .refreshed, .transientFailure, .missingRefreshToken:
                 break
             case .invalidSession:
                 authLog.warning("fetchUserProfile: refresh token rejected before profile fetch, signing out")
                 signOut()
-                lastErrorMessage = "Your session has expired. Please sign in again."
+                lastErrorMessage = sessionExpirationMessage
                 return
             }
         }
@@ -1408,7 +1424,8 @@ public final class AuthService: NSObject {
         switch await validateUserProfile(
             token: token,
             fallbackEmail: userEmail,
-            attempts: Self.refreshValidationAttempts
+            attempts: Self.refreshValidationAttempts,
+            deadline: deadline
         ) {
         case .verified(let profile):
             applyVerifiedProfile(profile, fallbackEmail: userEmail)
@@ -1418,13 +1435,14 @@ public final class AuthService: NSObject {
             // JWT was rejected — try refreshing once before giving up. The refresh
             // token has a 90-day sliding window, so a 401 here usually means the
             // short-lived JWT expired, not that the session is actually gone.
-            switch await refreshAccessTokenResult() {
+            switch await refreshAccessTokenResult(deadline: deadline) {
             case .refreshed:
                 guard let freshToken = bearerToken else { return }
                 switch await validateUserProfile(
                     token: freshToken,
                     fallbackEmail: userEmail,
-                    attempts: 1
+                    attempts: 1,
+                    deadline: deadline
                 ) {
                 case .verified(let profile):
                     applyVerifiedProfile(profile, fallbackEmail: userEmail)
@@ -1434,7 +1452,7 @@ public final class AuthService: NSObject {
                 case .invalidSession:
                     authLog.warning("fetchUserProfile: rejected after refresh, signing out")
                     signOut()
-                    lastErrorMessage = "Your session has expired. Please sign in again."
+                    lastErrorMessage = sessionExpirationMessage
                     return
                 case .transientFailure(let reason):
                     authLog.warning("fetchUserProfile deferred after refresh: \(reason)")
@@ -1443,7 +1461,7 @@ public final class AuthService: NSObject {
             case .invalidSession, .missingRefreshToken:
                 authLog.warning("fetchUserProfile: rejected and refresh unavailable, signing out")
                 signOut()
-                lastErrorMessage = "Your session has expired. Please sign in again."
+                lastErrorMessage = sessionExpirationMessage
             case .transientFailure:
                 authLog.warning("fetchUserProfile: rejected but refresh failed transiently")
             }
@@ -1631,12 +1649,13 @@ public final class AuthService: NSObject {
     private func validateUserProfile(
         token: String,
         fallbackEmail: String?,
-        attempts: Int
+        attempts: Int,
+        deadline: Date? = nil
     ) async -> ProfileValidationResult {
         let maxAttempts = max(1, attempts)
 
         for attempt in 1...maxAttempts {
-            let result = await requestUserProfile(token: token)
+            let result = await requestUserProfile(token: token, deadline: deadline)
             switch result {
             case .verified(let profile):
                 return .verified(profile)
@@ -1657,17 +1676,22 @@ public final class AuthService: NSObject {
         return .invalidSession
     }
 
-    private func requestUserProfile(token: String) async -> ProfileValidationResult {
+    private func requestUserProfile(token: String, deadline: Date?) async -> ProfileValidationResult {
         let url = backendURL.appendingPathComponent("api/auth/me")
         debugAuthLog("fetchUserProfile: GET \(url.absoluteString) with \(tokenPreview(token))")
         var request = URLRequest(url: url)
+        if let deadline {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return .transientFailure("startup_timeout") }
+            request.timeoutInterval = remaining
+        }
         applyNativeClientHeaders(to: &request)
         request.httpMethod = "GET"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("https://todus.app", forHTTPHeaderField: "Origin")
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await transport.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return .transientFailure("invalid_response")
             }

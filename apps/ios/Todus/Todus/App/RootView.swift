@@ -179,7 +179,6 @@ struct RootView: View {
         // body — a measured cold-start hang. Doing it here as part of deferred startup
         // keeps it off the splash → first-tab transition.
         await AvatarCache.shared.bootstrap()
-        await services.authService.fetchUserProfile()
         // Note: loadSharedAIProfile() is intentionally NOT called here on a
         // signed-in launch — the `.task(id: services.authService.isAuthenticated)`
         // handler above already triggers it once authentication state is known,

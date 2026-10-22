@@ -1,13 +1,7 @@
 import XCTest
 @testable import Todus
 
-/// AuthService is `@MainActor` and `@Observable`. The networking surface is
-/// hard-coded to `URLSession.shared`, so any test that crosses the wire (e.g.
-/// the silent-refresh path's 401 → sign-out branch, Apple Sign In delegate
-/// flow) requires either a `URLProtocol` stub injected through a custom
-/// `URLSessionConfiguration` or a wholesale refactor to inject an
-/// `AuthenticationTransport` protocol. The tests below cover what's reachable
-/// without that refactor; the rest are explicitly skipped with TODOs.
+/// Focused auth tests use preloaded tokens and an injected URLProtocol transport.
 @MainActor
 final class AuthServiceTests: XCTestCase {
 
@@ -31,6 +25,93 @@ final class AuthServiceTests: XCTestCase {
             currentSessionId: sessionId
         )
         return AuthService(backendURL: url, preloaded: preload)
+    }
+
+    private func makeProfileService(
+        status: Int,
+        bearer: String = "saved-session",
+        refresh: String? = nil
+    ) -> AuthService {
+        UserDefaults.standard.set(true, forKey: "Todus.hasLaunchedBefore")
+        URLProtocolStub.responder = { request in
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil
+            )!
+            let data = Data(#"{"user":{"id":"saved-user","email":"saved@example.com"}}"#.utf8)
+            return (response, data)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [URLProtocolStub.self]
+        return AuthService(
+            backendURL: URL(string: "http://127.0.0.1:1")!,
+            preloaded: AuthBootstrapTokens(bearerToken: bearer, refreshToken: refresh, currentSessionId: nil),
+            transport: URLSession(configuration: config)
+        )
+    }
+
+    func testStartupProfileRejectionReturnsQuietlyToLogin() async {
+        let service = makeProfileService(status: 401)
+        defer { URLProtocolStub.responder = nil }
+        var cleanupCount = 0
+        service.onSignOut = { cleanupCount += 1 }
+
+        await service.fetchUserProfile()
+
+        XCTAssertTrue(service.showsOnboarding)
+        XCTAssertFalse(service.isAuthenticated)
+        XCTAssertNil(service.bearerToken)
+        XCTAssertNil(service.lastErrorMessage)
+        XCTAssertFalse(service.isSessionExpired)
+        XCTAssertEqual(cleanupCount, 1)
+    }
+
+    func testStartupRefreshRejectionReturnsQuietlyToLogin() async {
+        let service = makeProfileService(status: 401, bearer: "expired.jwt.token", refresh: "expired-refresh")
+        defer { URLProtocolStub.responder = nil }
+
+        await service.fetchUserProfile()
+
+        XCTAssertTrue(service.showsOnboarding)
+        XCTAssertNil(service.refreshToken)
+        XCTAssertNil(service.lastErrorMessage)
+    }
+
+    func testStartupValidSessionStaysSignedIn() async {
+        let service = makeProfileService(status: 200)
+        defer { URLProtocolStub.responder = nil }
+
+        await service.fetchUserProfile()
+
+        XCTAssertTrue(service.isAuthenticated)
+        XCTAssertFalse(service.showsOnboarding)
+        XCTAssertEqual(service.userID, "saved-user")
+        XCTAssertNil(service.lastErrorMessage)
+    }
+
+    func testStartupExpiredBudgetKeepsSavedSessionWithoutNetwork() async {
+        let service = makeProfileService(status: 401)
+        defer { URLProtocolStub.responder = nil }
+        URLProtocolStub.responder = { request in
+            XCTFail("An exhausted startup budget must not send another request")
+            return (HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        await service.fetchUserProfile(timeout: 0)
+
+        XCTAssertTrue(service.isAuthenticated)
+        XCTAssertEqual(service.bearerToken, "saved-session")
+        XCTAssertNil(service.lastErrorMessage)
+    }
+
+    func testStartupTemporaryFailureKeepsSavedSession() async {
+        let service = makeProfileService(status: 503)
+        defer { URLProtocolStub.responder = nil }
+
+        await service.fetchUserProfile()
+
+        XCTAssertTrue(service.isAuthenticated)
+        XCTAssertEqual(service.bearerToken, "saved-session")
+        XCTAssertNil(service.lastErrorMessage)
     }
 
     // MARK: - C1 fix: handleAuthCallback rejects orphan deep links

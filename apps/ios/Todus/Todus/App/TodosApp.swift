@@ -171,6 +171,12 @@ struct TodosApp: App {
         svc.modelContainer = container
         svc.setupNetworkSync()
 
+        // Keep the splash visible until the saved session has been checked.
+        // A rejected session goes straight to login without rendering the app first.
+        if !svc.isUITestingMode {
+            await svc.authService.fetchUserProfile(timeout: 8)
+        }
+
         self.modelContainer = container
         self.services = svc
         appDelegate.didFinishInitialization()
