@@ -21,3 +21,6 @@ Connect with Xcode cloud signing ("Upload succeeded"). The iOS platform componen
 downloaded into Xcode 26.4 first. The macOS app was only exported with development signing and
 installed in /Applications on the owner's Mac; it is not uploaded. The server was not deployed
 (task 0013, R2 still off), so the build runs against the 2026-07-24 production server.
+
+2026-10-23: iOS 1.1 (build 5) uploaded from commit f48c27c1 ("Upload succeeded"), the newest
+commit before the unfinished AI/voice migration (d7eee58d), so it matches the deployed server.
