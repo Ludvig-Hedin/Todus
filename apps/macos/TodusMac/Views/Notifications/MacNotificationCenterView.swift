@@ -94,7 +94,7 @@ private final class MacNotificationDigestService {
         self.backendURL = backendURL
         // Use the same model preference (and default) as the AI chat panel so a
         // user who never changed it doesn't get a stale/invalid model id here.
-        self.model = UserDefaults.standard.string(forKey: "mac_ai_selected_model") ?? "openai/gpt-5.4-mini"
+        self.model = UserDefaults.standard.string(forKey: "mac_ai_selected_model") ?? MacAIChatService.defaultCloudModel
         self.authService = authService
     }
 

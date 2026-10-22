@@ -760,10 +760,9 @@ export const meetRouter = router({
 
         // Call AI for summary + action items
         const { generateText } = await import('ai');
-        const { resolveModel } = await import('../../lib/ai-model-resolver');
+        const { resolveTaskModel, taskGenerationOptions } = await import('../../lib/ai-model-policy');
 
-        // Use centralized model resolver — 'auto' preserves existing env-var cascade
-        const model = resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env });
+        const model = resolveTaskModel('meeting', ctx.sessionUser.id);
         const systemPrompt = `You are a meeting analyst. Given a meeting transcript, produce:
 1. A concise summary (3-6 sentences) covering the key discussion points and decisions.
 2. A JSON array of action items, each with: { "description": string, "owner": string (speaker name or "Unassigned"), "dueDate": string | null }.
@@ -783,6 +782,7 @@ ${transcriptText.slice(0, 30000)}`; // Cap at ~30k chars to stay within context
 
         const result = await generateText({
           model,
+          ...taskGenerationOptions('meeting'),
           system: systemPrompt,
           prompt: userPrompt,
         });
@@ -861,13 +861,13 @@ ${transcriptText.slice(0, 30000)}`; // Cap at ~30k chars to stay within context
           .join('\n');
 
         const { generateText } = await import('ai');
-        const { resolveModel } = await import('../../lib/ai-model-resolver');
+        const { resolveTaskModel, taskGenerationOptions } = await import('../../lib/ai-model-policy');
 
-        // Use centralized model resolver — 'auto' preserves existing env-var cascade
-        const model = resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env });
+        const model = resolveTaskModel('meeting', ctx.sessionUser.id);
 
         const result = await generateText({
           model,
+          ...taskGenerationOptions('meeting'),
           system: `You are an assistant that answers questions about a specific meeting based on its transcript and summary. Be precise and cite the relevant parts of the transcript when possible. If the answer is not in the transcript, say so.`,
           prompt: `${context}\n\nQuestion: ${input.question}`,
         });

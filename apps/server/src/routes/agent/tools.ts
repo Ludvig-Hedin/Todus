@@ -1,3 +1,4 @@
+import { createAiEmbedding } from '../../lib/ai-embeddings';
 import { getCurrentDateContext, GmailSearchAssistantSystemPrompt } from '../../lib/prompts';
 import { buildAIProfilePrompt } from '../../lib/ai-profile';
 import { getThread, getZeroAgent, getZeroDB } from '../../lib/server-utils';
@@ -13,41 +14,21 @@ import {
   assistantWorkstreamMemory,
   assistantOpenLoop,
 } from '../../db/schema';
-import { perplexity } from '@ai-sdk/perplexity';
+import { tavilySearch } from '../../lib/tavily-search';
+import { shortAiSummary } from '../../lib/ai-summary';
+import { getAiConnectionOwner } from '../../lib/ai-call-owner';
 import { eq, desc, and, like, ilike, or, inArray } from 'drizzle-orm';
 import { colors } from '../../lib/prompts';
-import { resolveModel } from '../../lib/ai-model-resolver';
+import { resolveTaskModel, taskGenerationOptions } from '../../lib/ai-model-policy';
 import { generateText, tool } from 'ai';
 import { Tools } from '../../types';
 import { env } from '../../env';
 import { z } from 'zod';
 import { createDb } from '../../db';
 
-type ModelTypes = 'summarize' | 'general' | 'chat' | 'vectorize';
-
-const models: Record<ModelTypes, any> = {
-  summarize: '@cf/facebook/bart-large-cnn',
-  general: 'llama-3.3-70b-instruct-fp8-fast',
-  chat: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
-  vectorize: '@cf/baai/bge-large-en-v1.5',
-};
-
-export const getEmbeddingVector = async (
-  text: string,
-  gatewayId: 'vectorize-save' | 'vectorize-load',
-) => {
+export const getEmbeddingVector = async (text: string, userId: string) => {
   try {
-    const embeddingResponse = await env.AI.run(
-      models.vectorize,
-      { text },
-      {
-        gateway: {
-          id: gatewayId,
-        },
-      },
-    );
-    const embeddingVector = embeddingResponse.data[0];
-    return embeddingVector ?? null;
+    return await createAiEmbedding(text, userId);
   } catch (error) {
     console.log('[getEmbeddingVector] failed', error);
     return null;
@@ -62,7 +43,7 @@ export const getEmbeddingVector = async (
 //       topK: z.number().describe('The number of results to return').max(9).min(1).default(3),
 //     }),
 //     execute: async ({ question, topK = 3 }) => {
-//       const embedding = await getEmbeddingVector(question, 'vectorize-load');
+//       const embedding = await getEmbeddingVector(question, userId);
 //       if (!embedding) {
 //         return { error: 'Failed to get embedding' };
 //       }
@@ -97,7 +78,7 @@ export const getEmbeddingVector = async (
 //     execute: async ({ threadId, question }) => {
 //       const response = await env.VECTORIZE.getByIds([threadId]);
 //       if (!response.length) return { response: "I don't know, no threads found", success: false };
-//       const embedding = await getEmbeddingVector(question, 'vectorize-load');
+//       const embedding = await getEmbeddingVector(question, userId);
 //       if (!embedding) {
 //         return { error: 'Failed to get embedding' };
 //       }
@@ -138,7 +119,7 @@ const getEmail = () =>
     },
   });
 
-const getThreadSummary = (connectionId: string) =>
+const getThreadSummary = (connectionId: string, userId?: string) =>
   tool({
     description: 'Get the summary of a specific email thread',
     parameters: z.object({
@@ -159,11 +140,9 @@ const getThreadSummary = (connectionId: string) =>
         if (result.connection !== connectionId) {
           return null;
         }
-        const shortResponse = await env.AI.run('@cf/facebook/bart-large-cnn', {
-          input_text: result.summary,
-        });
+        const short = await shortAiSummary(result.summary, userId ?? await getAiConnectionOwner(connectionId));
         return {
-          short: shortResponse.summary,
+          short,
           subject: thread.latest?.subject,
           sender: thread.latest?.sender,
           date: thread.latest?.receivedOn,
@@ -422,7 +401,7 @@ const deleteLabel = (connectionId: string) =>
     },
   });
 
-const buildGmailSearchQuery = (connectionId: string) =>
+const buildGmailSearchQuery = (connectionId: string, userId?: string) =>
   tool({
     description: 'Build a Gmail search query',
     parameters: z.object({
@@ -447,7 +426,8 @@ const buildGmailSearchQuery = (connectionId: string) =>
       }
 
       const result = await generateText({
-        model: resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env }),
+        model: resolveTaskModel('search', userId ?? await getAiConnectionOwner(connectionId)),
+        ...taskGenerationOptions('search'),
         system: sharedAIProfilePrompt
           ? `${sharedAIProfilePrompt}\n\n${GmailSearchAssistantSystemPrompt()}`
           : GmailSearchAssistantSystemPrompt(),
@@ -615,31 +595,13 @@ const searchMeetingTranscriptTool = (userId: string) =>
     },
   });
 
-export const webSearch = () =>
+export const webSearch = (userId?: string) =>
   tool({
-    description: 'Search the web for information using Perplexity AI',
+    description: 'Search the web for current information. Returns source URLs and excerpts; cite the relevant sources in the answer.',
     parameters: z.object({
-      query: z.string().describe('The query to search the web for'),
+      query: z.string().trim().min(1).max(2000).describe('The query to search the web for'),
     }),
-    execute: async ({ query }) => {
-      try {
-        const response = await generateText({
-          model: perplexity('sonar'),
-          messages: [
-            { role: 'system', content: 'Be precise and concise.' },
-            { role: 'system', content: 'Do not include sources in your response.' },
-            { role: 'system', content: 'Do not use markdown formatting in your response.' },
-            { role: 'user', content: query },
-          ],
-          maxTokens: 1024,
-        });
-
-        return response.text;
-      } catch (error) {
-        console.error('Error searching the web:', error);
-        throw new Error('Failed to search the web');
-      }
-    },
+    execute: async ({ query }) => tavilySearch(query, userId),
   });
 
 // ── Task tools — let the assistant manage the user's tasks (mirrors tasks.create) ──
@@ -1049,7 +1011,7 @@ export const tools = async (connectionId: string, ragEffect: boolean = false) =>
 
   const _tools = {
     [Tools.GetThread]: getEmail(),
-    [Tools.GetThreadSummary]: getThreadSummary(connectionId),
+    [Tools.GetThreadSummary]: getThreadSummary(connectionId, userId ?? undefined),
     [Tools.ComposeEmail]: composeEmailTool(connectionId),
     [Tools.MarkThreadsRead]: markAsRead(connectionId),
     [Tools.MarkThreadsUnread]: markAsUnread(connectionId),
@@ -1060,9 +1022,9 @@ export const tools = async (connectionId: string, ragEffect: boolean = false) =>
     [Tools.BulkDelete]: bulkDelete(connectionId),
     [Tools.BulkArchive]: bulkArchive(connectionId),
     [Tools.DeleteLabel]: deleteLabel(connectionId),
-    [Tools.BuildGmailSearchQuery]: buildGmailSearchQuery(connectionId),
+    [Tools.BuildGmailSearchQuery]: buildGmailSearchQuery(connectionId, userId ?? undefined),
     [Tools.GetCurrentDate]: getCurrentDate(),
-    [Tools.WebSearch]: webSearch(),
+    [Tools.WebSearch]: webSearch(userId ?? undefined),
     ...meetingTools,
     [Tools.InboxRag]: tool({
       description:

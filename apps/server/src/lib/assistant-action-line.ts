@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { generateObject } from 'ai';
-import { resolveModel } from './ai-model-resolver';
+import { resolveTaskModel, taskGenerationOptions } from './ai-model-policy';
 import { env } from '../env';
 
 /**
@@ -21,6 +21,7 @@ export type ActionLineCandidate = {
 };
 
 export type GenerateActionLinesInput = {
+  userId: string;
   senderName: string;
   senderEmail: string;
   subject: string;
@@ -70,19 +71,14 @@ export async function generateActionLines(
   const userPrompt = buildUserPrompt(input);
 
   try {
-    const result = await Promise.race([
-      generateObject({
-        model: resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env }),
-        schema: responseSchema,
-        system: SYSTEM_PROMPT,
-        prompt: userPrompt,
-        maxTokens: 400,
-        temperature: 0.3,
-      }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('action-line timeout')), TIMEOUT_MS),
-      ),
-    ]);
+    const result = await generateObject({
+      model: resolveTaskModel('title', input.userId),
+      ...taskGenerationOptions('title'),
+      schema: responseSchema,
+      system: SYSTEM_PROMPT,
+      prompt: userPrompt,
+      abortSignal: AbortSignal.timeout(TIMEOUT_MS),
+    });
 
     const out: Record<string, string> = {};
     const knownKeys = new Set(input.candidates.map((c) => c.uniqueKey));

@@ -299,8 +299,8 @@ All routers live under [apps/server/src/trpc/routes/](apps/server/src/trpc/route
 | `compose` | [ai/compose.ts](apps/server/src/trpc/routes/ai/compose.ts) | Generate email drafts from prompt |
 | `generateEmailSubject` | [ai/compose.ts](apps/server/src/trpc/routes/ai/compose.ts) | Suggest a subject line |
 | `generateSearchQuery` | [ai/search.ts](apps/server/src/trpc/routes/ai/search.ts) | NL → Gmail/Outlook query |
-| `webSearch` | [ai/webSearch.ts](apps/server/src/trpc/routes/ai/webSearch.ts) | Perplexity web search |
-| `transcribeAudio` | [ai/transcribeAudio.ts](apps/server/src/trpc/routes/ai/transcribeAudio.ts) | Audio → text (OpenAI Whisper) |
+| `webSearch` | [ai/webSearch.ts](apps/server/src/trpc/routes/ai/webSearch.ts) | Tavily basic web search |
+| `transcribeAudio` | [ai/transcribeAudio.ts](apps/server/src/trpc/routes/ai/transcribeAudio.ts) | Bounded PCM16 mono WAV → text (OpenAI mini-transcribe, local migration) |
 | `listConversations` | [ai/conversations.ts](apps/server/src/trpc/routes/ai/conversations.ts) | List saved chats |
 | `getConversation` | [ai/conversations.ts](apps/server/src/trpc/routes/ai/conversations.ts) | Load conversation |
 | `saveConversation` | [ai/conversations.ts](apps/server/src/trpc/routes/ai/conversations.ts) | Save / upsert conversation |
@@ -627,14 +627,16 @@ PostgreSQL via Hyperdrive. All tables prefixed `mail0_` (set by `pgTableCreator`
 
 ### 2.9 External Integrations
 
+Local AI modernization: [approved decisions and acceptance status](docs/plans/doing/2026-10-22-ai-modernization.md). Cloud choices are GPT-6 Luna (low interactive, high background), Claude Haiku 5.5 (medium) and GPT-6.1 Sol (low), shared by web/iOS/macOS. Paid inference/search reserves cost before provider admission against user credits and app ceilings of USD 20/UTC day and USD 50/UTC month. Separate embedding indexes and target-device/provider verification remain release prerequisites. Self-hosted Mem0 is plan-only under the owner’s later instruction; the existing external memory integration is unchanged and its costs are not yet covered by the new provider guard. These source changes are not a live rollout.
+
 | Service | Where | Purpose |
 | --- | --- | --- |
 | Resend | [main.ts](apps/server/src/main.ts), [contact.ts](apps/server/src/trpc/routes/contact.ts), `marketingEmailDelivery` | Transactional + marketing email |
 | Recall.ai | [meet.ts](apps/server/src/trpc/routes/meet.ts), [recall-webhook.ts](apps/server/src/routes/recall-webhook.ts) | Meeting bot + transcripts |
 | Autumn | [autumn.ts](apps/server/src/routes/autumn.ts), [autumn-webhook.ts](apps/server/src/routes/autumn-webhook.ts), [subscription.ts](apps/server/src/trpc/routes/subscription.ts) | Subscription billing |
-| OpenAI | [ai/transcribeAudio.ts](apps/server/src/trpc/routes/ai/transcribeAudio.ts), AI SDK throughout | Whisper transcription, GPT models |
+| OpenAI | [ai/transcribeAudio.ts](apps/server/src/trpc/routes/ai/transcribeAudio.ts), AI SDK throughout | Mini-transcribe, GPT text models and realtime voice (local migration) |
 | Anthropic | AI SDK throughout | Claude models (thinking) |
-| Perplexity | [ai/webSearch.ts](apps/server/src/trpc/routes/ai/webSearch.ts) | Web search |
+| Tavily | [ai/webSearch.ts](apps/server/src/trpc/routes/ai/webSearch.ts) | Basic web search through the AI spend guard |
 | Google APIs | Gmail / Calendar | Mail + calendar OAuth |
 | Microsoft Graph | Outlook (connection.providerId=`microsoft`) | Outlook mail |
 | Twilio | [routes/ai.ts](apps/server/src/routes/ai.ts) | Phone / SMS |

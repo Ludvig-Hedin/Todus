@@ -44,6 +44,7 @@ import { AI_PROMPTS, type AIPrompt } from '@/components/ui/ai-prompts';
 import { useQueryClient, useQuery } from '@tanstack/react-query';
 import { GroupChatView } from '@/components/ui/group-chat-view';
 import { ModelSelector } from '@/components/ui/model-selector';
+import { normalizeAISelection } from '@/lib/ai-models';
 import { useActiveConnection } from '@/hooks/use-connections';
 import { useSearchValue } from '@/hooks/use-search-value';
 import { useNavigate, useParams } from 'react-router';
@@ -744,6 +745,10 @@ function AISidebarContent({ className, agent }: AISidebarProps & {
 
   // User's AI provider/model preferences — passed to backend so it uses the right model
   const { data: userSettings } = useSettings();
+  const aiSelection = normalizeAISelection(
+    userSettings?.settings?.aiProvider,
+    userSettings?.settings?.aiModel,
+  );
 
   const chatState = useAgentChat({
     getInitialMessages: async () => {
@@ -757,8 +762,8 @@ function AISidebarContent({ className, agent }: AISidebarProps & {
       currentFilter: searchValue.value ?? undefined,
       mentions: pendingMentions,
       // Send user's AI preferences so the backend can route to the right model
-      aiProvider: userSettings?.settings?.aiProvider ?? 'auto',
-      aiModel: userSettings?.settings?.aiModel ?? '',
+      aiProvider: aiSelection.provider,
+      aiModel: aiSelection.modelId,
       ollamaBaseUrl: userSettings?.settings?.ollamaBaseUrl ?? 'http://localhost:11434',
     },
     onError(error) {

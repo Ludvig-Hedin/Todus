@@ -47,7 +47,7 @@ export async function processLabelPreview(
       const latest = thread.latest ?? thread.messages.at(-1);
       if (!latest) throw new Error('This thread has no message to preview.');
       await store({ ...scope, type: 'check' });
-      const labels = await classifyAutoLabels(job.rules, thread);
+      const labels = await classifyAutoLabels(job.rules, thread, undefined, action.ownerId);
       result = {
         subject: latest.subject.slice(0, 300),
         sender: latest.sender.email.slice(0, 300),

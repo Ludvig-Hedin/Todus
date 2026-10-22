@@ -75,6 +75,8 @@ routing rules were applied and are worth knowing before you trust a `done`:
 | 0082 | P1 | macos, qa, code-review-backlog | [2026-05-28 — macOS QA deferred features (found, not yet fixed)](tasks/open/0082-2026-05-28-macos-qa-deferred-features-found-not-yet-fixed.md) |
 | 0095 | P1 | code-review, code-review-backlog | [apps/server/src/main.ts:1010 — send-email-queue catch deletes statusKV + payloadKV after a send failure withou](tasks/open/0095-apps-server-src-main-ts-1010-send-email-queue-catch-deletes.md) |
 | 0461 | P1 | web, todo-sweep, downloads | [Mac DMG download link still points at a placeholder R2 hash](tasks/open/0461-mac-dmg-download-link-still-points-at-a-placeholder-r2-hash.md) |
+| 0486 | P1 | ai, web, ios, macos, server, audit | [AI audit: permission, confirmation and context blockers before daily production use](tasks/open/0486-ai-audit-daily-use-blockers.md) |
+| 0487 | P1 | ai, server, ios, macos, integration | [Save crew AI migration deltas after the existing feature's ownership is resolved](tasks/open/0487-save-crew-ai-migration-after-feature-ownership.md) |
 | 0002 | P2 | code-review, code-review-backlog | [P2 — notification semantics: the iOS notification bell opens a mixed AI digest while its badge count](tasks/open/0002-p2-notification-semantics-the-ios-notification-bell-opens-a.md) |
 | 0003 | P2 | code-review, code-review-backlog | [P2 — compound capture retry: if a later intent fails after earlier intents have persisted, retrying](tasks/open/0003-p2-compound-capture-retry-if-a-later-intent-fails-after-earl.md) |
 | 0004 | P2 | ios, performance, code-review-backlog | [iOS performance pass — deferred findings, 2026-07-11](tasks/open/0004-ios-performance-pass-deferred-findings-2026-07-11.md) |

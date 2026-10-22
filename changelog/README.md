@@ -63,6 +63,7 @@ project has never tagged a version, so nothing qualified as `released`.
 
 | id | category | date | title |
 | --- | --- | --- | --- |
+| 0354 | Changed | — | [Unify AI model policy and add prepaid spending limits](entries/unreleased/0354-modernize-ai-policy-and-prepaid-limits.md) |
 | 0329 | Fixed | — | [Web search covers events/docs/people, calendar gains an agenda view, launch settings finally apply, and three real bugs are fixed](entries/unreleased/0329-web-parity-round-two-search-agenda-launch-settings-and-three-bugs.md) |
 | 0328 | Added | — | [Parallel research crew in the native AI chat](entries/unreleased/0328-added-parallel-research-crew-in-native-ai-chat.md) |
 | 0327 | Fixed | — | [Organize keeps partial progress, and removing a saved item updates the folder count](entries/unreleased/0327-fixed-organize-partial-failure-and-stale-folder-count.md) |

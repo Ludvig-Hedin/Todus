@@ -5,6 +5,11 @@ import { env as _env } from 'cloudflare:workers';
 import type { QueryableHandler } from 'dormroom';
 
 export type ZeroEnv = {
+  AI_SPEND_GUARD: DurableObjectNamespace<import('./lib/ai-budget-guard').AISpendGuard>;
+  AI_DAILY_BUDGET_USD?: string;
+  AI_MONTHLY_BUDGET_USD?: string;
+  JEV_LABEL_PILOT_ENABLED?: 'true' | 'false';
+  TYPESAFE_API_KEY?: string;
   ZERO_DRIVER: DurableObjectNamespace<ZeroDriver & QueryableHandler>;
   SHARD_REGISTRY: DurableObjectNamespace<ShardRegistry & QueryableHandler>;
   ZERO_DB: DurableObjectNamespace<ZeroDB>;

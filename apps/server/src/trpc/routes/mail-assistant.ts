@@ -1,3 +1,5 @@
+import { shortAiSummary } from '../../lib/ai-summary';
+import { getAiConnectionOwner } from '../../lib/ai-call-owner';
 import { activeDriverProcedure, router } from '../trpc';
 import { composeEmail } from './ai/compose';
 import { getThread, getThreadsFromDB, getZeroAgent } from '../../lib/server-utils';
@@ -156,10 +158,7 @@ async function getThreadSummary(threadId: string, connectionId: string, thread: 
     if (response.length && response[0]?.metadata?.['summary']) {
       const metadata = response[0].metadata as { summary?: string; connection?: string };
       if (metadata.connection === connectionId && metadata.summary) {
-        const shortResponse = await env.AI.run('@cf/facebook/bart-large-cnn', {
-          input_text: metadata.summary,
-        });
-        const short = typeof shortResponse?.summary === 'string' ? shortResponse.summary : null;
+        const short = await shortAiSummary(metadata.summary, await getAiConnectionOwner(connectionId));
         if (short?.trim()) return short.trim();
       }
     }

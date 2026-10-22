@@ -4,14 +4,13 @@ import {
 } from '../../../lib/prompts';
 import { buildAIProfilePrompt } from '../../../lib/ai-profile';
 import { activeDriverProcedure } from '../../trpc';
-import { resolveModelFromSettings } from '../../../lib/ai-model-resolver';
+import { resolveTaskModel, taskGenerationOptions } from '../../../lib/ai-model-policy';
 import { generateObject } from 'ai';
-import { env } from '../../../env';
 import { z } from 'zod';
 import { getZeroDB } from '../../../lib/server-utils';
 
 export const generateSearchQuery = activeDriverProcedure
-  .input(z.object({ query: z.string() }))
+  .input(z.object({ query: z.string().trim().min(1).max(4000) }))
   .mutation(async ({ input, ctx }) => {
     const {
       activeConnection: { providerId },
@@ -31,8 +30,8 @@ export const generateSearchQuery = activeDriverProcedure
       : systemPrompt;
 
     const result = await generateObject({
-      // Use centralized resolver with user settings — respects provider preference
-      model: resolveModelFromSettings(settings?.settings, env),
+      model: resolveTaskModel('search', ctx.sessionUser.id, settings?.settings),
+      ...taskGenerationOptions('search'),
       system: systemPromptWithProfile,
       prompt: input.query,
       schema: z.object({

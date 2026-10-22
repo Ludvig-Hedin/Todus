@@ -1,480 +1,407 @@
 import Foundation
 
-// MARK: - GeminiLiveProvider
-
-/// Implements the `VoiceProvider` protocol using Gemini Live's bidirectional
-/// WebSocket API (`BidiGenerateContent`).
-///
-/// Wire protocol:
-/// 1. Client sends a `setup` message (model, system instruction, tools).
-/// 2. Server responds with `setupComplete`.
-/// 3. Client sends `realtimeInput.audio` with base64 PCM16 @ 16kHz.
-/// 4. Client may also send `realtimeInput.text` for mid-session text input.
-/// 5. Server sends `serverContent` with modelTurn parts (text / audio) and transcriptions.
-/// 5. Tool calls arrive as `toolCall`, client responds with `toolResponse`.
-/// 6. `turnComplete` signals the model finished its current response.
-final class GeminiLiveProvider: VoiceProvider, @unchecked Sendable {
-
-    // MARK: - VoiceProvider conformance
-
-    var events: AsyncStream<VoiceSessionEvent> {
-        eventStream
-    }
-
-    // MARK: - Private state
-
-    private var webSocketTask: URLSessionWebSocketTask?
-    /// Stored so we can invalidate it in disconnect() to avoid URLSession leaks.
-    private var webSocketSession: URLSession?
-    private var receiveTask: Task<Void, Never>?
-    /// Fires if Gemini doesn't reply with `setupComplete` within the timeout, so the UI
-    /// doesn't sit on a spinner forever when the upstream silently drops the setup.
-    private var setupTimeoutTask: Task<Void, Never>?
-    private var eventContinuation: AsyncStream<VoiceSessionEvent>.Continuation?
-    /// Mutable: recreated on each connect() so the provider isn't single-use.
-    private var eventStream: AsyncStream<VoiceSessionEvent>
-    /// Last server-sent error message (from the proxy's error JSON, or a Gemini error
-    /// envelope). Used so that when the WebSocket then closes, the surfaced reason is
-    /// descriptive instead of a generic NSURLError -1011.
-    private var lastServerError: String?
-    /// Marked true once we've emitted .connected. Lets us suppress the setup timeout.
-    private var didReachSetupComplete = false
-
-    /// Serial queue for WebSocket sends to avoid interleaved writes.
-    private let sendQueue = DispatchQueue(label: "com.todus.geminiLive.send", qos: .userInitiated)
-
-    init() {
+/// OpenAI GA Realtime over Todus' authenticated, budget-capped WebSocket relay.
+/// The existing source filename remains in both Xcode projects to avoid a project-file migration.
+final class OpenAIRealtimeProvider: VoiceProvider, @unchecked Sendable {
+    private struct State {
+        var socket: URLSessionWebSocketTask?
+        var session: URLSession?
+        var receiver: Task<Void, Never>?
+        var timeout: Task<Void, Never>?
+        var generation = UUID()
+        var lastError: String?
+        var ready = false
+        var readyContinuation: CheckedContinuation<Void, Error>?
+        var manuallyCommitAudio = false
+        var inputBytes = 0
+        var pendingCalls = Set<String>()
+        var answeredCalls = Set<String>()
+        var outputItemID: String?
+        var outputStartedAt: Date?
+        var outputBytes = 0
+        var responseActive = false
+        var pendingTranscripts = Set<String>()
+        var awaitingTranscriptAtTurnEnd = false
+        var transcriptTimeout: Task<Void, Never>?
         var continuation: AsyncStream<VoiceSessionEvent>.Continuation?
-        self.eventStream = AsyncStream { continuation = $0 }
-        self.eventContinuation = continuation
+        var stream: AsyncStream<VoiceSessionEvent> = AsyncStream { $0.finish() }
     }
 
-    // MARK: - Connect
+    private let lock = NSLock()
+    private var state = State()
+    private let sender = RealtimeMessageSender()
+
+    var events: AsyncStream<VoiceSessionEvent> { lock.withLock { state.stream } }
 
     func connect(endpoint: URL, authToken: String, config: VoiceSessionConfig) async throws {
-        // Recreate event stream so provider is reusable after disconnect
+        cleanup()
+        let generation = UUID()
         var continuation: AsyncStream<VoiceSessionEvent>.Continuation?
-        self.eventStream = AsyncStream { continuation = $0 }
-        self.eventContinuation = continuation
-        didReachSetupComplete = false
-        lastServerError = nil
-
-        yield(.connectionStateChanged(.connecting))
-
-        // Connect to the backend WebSocket proxy (NOT directly to Gemini).
-        // The proxy handles the Gemini API key server-side — it never reaches the client.
+        let stream = AsyncStream<VoiceSessionEvent>(bufferingPolicy: .bufferingNewest(256)) {
+            continuation = $0
+        }
         var request = URLRequest(url: endpoint)
         request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
-
-        let session = URLSession(configuration: .default)
-        self.webSocketSession = session
-        let task = session.webSocketTask(with: request)
-        self.webSocketTask = task
-        task.resume()
-
-        // Start receive loop before sending setup (server may send setupComplete quickly)
-        startReceiveLoop()
-
-        // Send the setup message; clean up if it fails
-        let setupJSON = buildSetupMessage(config: config)
+        let session = URLSession(configuration: .ephemeral)
+        let socket = session.webSocketTask(with: request)
+        lock.withLock {
+            state = State()
+            state.generation = generation
+            state.session = session
+            state.socket = socket
+            state.stream = stream
+            state.continuation = continuation
+            state.manuallyCommitAudio = config.manuallyCommitAudio
+        }
+        emit(.connectionStateChanged(.connecting))
+        socket.resume()
+        let receiver = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let message = try await socket.receive()
+                    let data: Data
+                    switch message {
+                    case .string(let text): data = Data(text.utf8)
+                    case .data(let value): data = value
+                    @unknown default: continue
+                    }
+                    await self?.handle(data, generation: generation)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self?.fail("Voice connection lost. \(error.localizedDescription)", generation: generation)
+                    return
+                }
+            }
+        }
+        lock.withLock { state.receiver = receiver }
         do {
-            try await sendJSON(setupJSON)
+            try await sendJSON(Self.setupMessage(config), generation: generation)
         } catch {
-            cleanupConnection()
+            fail(error.localizedDescription, generation: generation)
             throw error
         }
-
-        // If Gemini doesn't reply with setupComplete within 15s, the session is hung —
-        // surface a real error so the UI doesn't sit on a spinner forever. Most causes:
-        // bad model name, malformed setup payload, or a silent upstream drop.
-        scheduleSetupTimeout()
-    }
-
-    private func scheduleSetupTimeout() {
-        setupTimeoutTask?.cancel()
-        setupTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 15 * 1_000_000_000)
-            guard let self, !Task.isCancelled, !self.didReachSetupComplete else { return }
-            let reason = self.lastServerError
-                ?? "Voice session did not start (no response from voice provider after 15s)."
-            self.yield(.error(reason))
-            self.yield(.connectionStateChanged(.failed(reason)))
-            self.cleanupConnection()
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let waiting = self.lock.withLock {
+                self.state.generation == generation && !self.state.ready
+            }
+            if waiting { self.fail("Voice session did not start. Please try again.", generation: generation) }
+        }
+        lock.withLock { state.timeout = timeout }
+        // Do not capture the mic or show a ready session until the upstream has
+        // acknowledged our configuration. Setup errors propagate to connect().
+        try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
+            let outcome = lock.withLock { () -> Int in
+                guard state.generation == generation, state.socket != nil else { return -1 }
+                if state.ready { return 1 }
+                state.readyContinuation = ready
+                return 0
+            }
+            if outcome == 1 { ready.resume() }
+            if outcome == -1 {
+                let message = lock.withLock { state.lastError ?? "Voice session ended before connecting." }
+                ready.resume(throwing: VoiceProviderError.serviceFailure(message))
+            }
         }
     }
 
-    // MARK: - Disconnect
+    deinit { cleanup() }
 
     func disconnect() async {
-        cleanupConnection()
-        yield(.connectionStateChanged(.disconnected))
-        eventContinuation?.finish()
-        eventContinuation = nil
+        emit(.connectionStateChanged(.disconnected))
+        cleanup()
     }
-
-    /// Shared cleanup: cancels receive loop, closes WebSocket, invalidates URLSession.
-    /// Does NOT finish the event continuation (disconnect does that separately).
-    private func cleanupConnection() {
-        setupTimeoutTask?.cancel()
-        setupTimeoutTask = nil
-        receiveTask?.cancel()
-        receiveTask = nil
-        webSocketTask?.cancel(with: .normalClosure, reason: nil)
-        webSocketTask = nil
-        webSocketSession?.invalidateAndCancel()
-        webSocketSession = nil
-    }
-
-    // MARK: - Send Audio
 
     func sendAudioPCM(_ data: Data) async throws {
-        guard webSocketTask != nil else { throw VoiceProviderError.notConnected }
-        let base64 = data.base64EncodedString()
-        let message: [String: Any] = [
-            "realtimeInput": [
-                "audio": [
-                    "data": base64,
-                    "mimeType": "audio/pcm;rate=16000"
-                ]
-            ]
-        ]
-        try await sendJSON(message)
+        let current = lock.withLock { (state.generation, state.ready) }
+        guard current.1, !data.isEmpty else { return }
+        // Existing native capture and wake-word paths use PCM16 at 16kHz. Resample
+        // the actual samples, never just relabel the MIME/sample rate as 24kHz.
+        let converted = Self.resample16To24k(data)
+        try await sendJSON(["type": "input_audio_buffer.append", "audio": converted.base64EncodedString()], generation: current.0)
+        lock.withLock {
+            if state.generation == current.0 { state.inputBytes += converted.count }
+        }
     }
-
-    // MARK: - Send Text
 
     func sendText(_ text: String) async throws {
-        guard webSocketTask != nil else { throw VoiceProviderError.notConnected }
-        let message: [String: Any] = [
-            "realtimeInput": [
-                "text": text
-            ]
-        ]
-        try await sendJSON(message)
+        let current = lock.withLock { (state.generation, state.responseActive) }
+        let generation = current.0
+        if current.1 {
+            try await sendJSON(["type": "response.cancel"], generation: generation)
+            emit(.playbackInterrupted)
+        }
+        try await sendJSON([
+            "type": "conversation.item.create",
+            "item": ["type": "message", "role": "user", "content": [["type": "input_text", "text": text]]]
+        ], generation: generation)
+        try await sendJSON(["type": "response.create"], generation: generation)
     }
-
-    // MARK: - Send Image
 
     func sendImage(_ data: Data, mime: String) async throws {
-        guard webSocketTask != nil else { throw VoiceProviderError.notConnected }
-        let base64 = data.base64EncodedString()
-        let message: [String: Any] = [
-            "realtimeInput": [
-                "media": [
-                    "data": base64,
-                    "mimeType": mime
-                ]
-            ]
-        ]
-        try await sendJSON(message)
+        try await sendJSON([
+            "type": "conversation.item.create",
+            "item": ["type": "message", "role": "user", "content": [["type": "input_image", "image_url": "data:\(mime);base64,\(data.base64EncodedString())"]]]
+        ])
     }
 
-    // MARK: - Activity End (push-to-talk)
-
-    /// Signal that the user has stopped speaking for this turn so Gemini Live can
-    /// respond without waiting for VAD silence. Used by the push-to-talk hotkey
-    /// release callback; equivalent to a manual end-of-turn frame.
     func sendActivityEnd() async throws {
-        guard webSocketTask != nil else { throw VoiceProviderError.notConnected }
-        let message: [String: Any] = [
-            "clientContent": [
-                "turnComplete": true
-            ]
-        ]
-        try await sendJSON(message)
+        let current = lock.withLock { (state.generation, state.manuallyCommitAudio, state.inputBytes) }
+        // Server VAD commits continuous speech itself. Manual commit is reserved
+        // for push-to-talk and needs at least 100 ms of PCM to be valid.
+        guard current.1, current.2 >= 4_800 else { return }
+        try await sendJSON(["type": "input_audio_buffer.commit"], generation: current.0)
+        lock.withLock { if state.generation == current.0 { state.inputBytes = 0 } }
+        try await sendJSON(["type": "response.create"], generation: current.0)
     }
-
-    // MARK: - Send Tool Response
 
     func sendToolResponse(id: String, name: String, result: String) async throws {
-        guard webSocketTask != nil else { throw VoiceProviderError.notConnected }
-        let message: [String: Any] = [
-            "toolResponse": [
-                "functionResponses": [
-                    [
-                        "id": id,
-                        "name": name,
-                        "response": ["result": result]
-                    ]
-                ]
-            ]
-        ]
-        try await sendJSON(message)
-    }
-
-    // MARK: - Setup Message
-
-    private func buildSetupMessage(config: VoiceSessionConfig) -> [String: Any] {
-        // Per the BidiGenerateContent proto: GenerationConfig holds responseModalities and
-        // speechConfig; inputAudioTranscription / outputAudioTranscription are SIBLINGS of
-        // generationConfig inside setup (not nested under it).
-        let generationConfig: [String: Any] = [
-            "responseModalities": config.responseModalities,
-            "speechConfig": [
-                "voiceConfig": [
-                    "prebuiltVoiceConfig": [
-                        "voiceName": config.voiceName
-                    ]
-                ]
-            ]
-        ]
-
-        var setupBody: [String: Any] = [
-            "model": config.model,
-            "generationConfig": generationConfig,
-            "systemInstruction": [
-                "parts": [["text": config.systemInstruction]]
-            ],
-            // Empty objects = "enabled with defaults" per the spec.
-            "inputAudioTranscription": [String: Any](),
-            "outputAudioTranscription": [String: Any](),
-        ]
-
-        // Add tool declarations if provided
-        if let tools = config.tools, !tools.isEmpty {
-            setupBody["tools"] = [["functionDeclarations": tools]]
+        let generation: UUID? = lock.withLock {
+            guard state.pendingCalls.contains(id), !state.answeredCalls.contains(id) else { return nil }
+            state.answeredCalls.insert(id)
+            return state.generation
         }
-
-        // CRITICAL: the wire-level wrapper is `setup`, not `config`. The previous version
-        // sent `{"config": {...}}` — Gemini's oneof discriminator silently treated the
-        // message as empty, the session held open waiting for a real setup, and the client
-        // sat on a spinner forever with no error to surface.
-        return ["setup": setupBody]
+        guard let generation else { return }
+        try await sendJSON([
+            "type": "conversation.item.create",
+            "item": ["type": "function_call_output", "call_id": id, "output": result]
+        ], generation: generation)
+        let complete = lock.withLock {
+            guard state.generation == generation else { return false }
+            state.pendingCalls.remove(id)
+            return state.pendingCalls.isEmpty
+        }
+        // A response may contain several tool calls. Resume only after every
+        // result has reached the socket, avoiding duplicate paid model turns.
+        if complete { try await sendJSON(["type": "response.create"], generation: generation) }
     }
 
-    // MARK: - Receive Loop
+    private static func setupMessage(_ config: VoiceSessionConfig) -> [String: Any] {
+        var tools = config.tools ?? []
+        for index in tools.indices { tools[index]["type"] = "function" }
+        let turnDetection: Any = config.manuallyCommitAudio ? NSNull() : [
+            "type": "server_vad", "create_response": true, "interrupt_response": true,
+            "silence_duration_ms": 500
+        ] as [String: Any]
+        return ["type": "session.update", "session": [
+            "type": "realtime", "model": config.model,
+            "instructions": config.systemInstruction, "output_modalities": ["audio"],
+            "tools": tools, "tool_choice": "auto", "max_output_tokens": 1024,
+            "audio": [
+                "input": ["format": ["type": "audio/pcm", "rate": 24000],
+                          "transcription": ["model": "gpt-4o-mini-transcribe"],
+                          "turn_detection": turnDetection],
+                "output": ["format": ["type": "audio/pcm", "rate": 24000], "voice": config.voiceName]
+            ]
+        ]]
+    }
 
-    private func startReceiveLoop() {
-        receiveTask = Task { [weak self] in
-            guard let self else { return }
-            while !Task.isCancelled {
-                guard let task = self.webSocketTask else { break }
-                do {
-                    let message = try await task.receive()
-                    switch message {
-                    case .string(let text):
-                        self.handleServerMessage(text)
-                    case .data(let data):
-                        // Gemini sends JSON as string, but handle data just in case
-                        if let text = String(data: data, encoding: .utf8) {
-                            self.handleServerMessage(text)
+    private func handle(_ data: Data, generation: UUID) async {
+        guard lock.withLock({ state.generation == generation && state.socket != nil }),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        if let error = json["error"] as? String {
+            fail(json["message"] as? String ?? error, generation: generation)
+            return
+        }
+        guard let type = json["type"] as? String else { return }
+        switch type {
+        case "session.updated":
+            let ready = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                state.ready = true; state.timeout?.cancel(); state.timeout = nil
+                let continuation = state.readyContinuation
+                state.readyContinuation = nil
+                return continuation
+            }
+            ready?.resume()
+            emit(.connectionStateChanged(.connected))
+        case "error":
+            let error = json["error"] as? [String: Any]
+            fail(error?["message"] as? String ?? "Voice provider error.", generation: generation)
+        case "response.created":
+            lock.withLock {
+                state.responseActive = true
+                state.outputItemID = nil; state.outputStartedAt = nil; state.outputBytes = 0
+            }
+        case "response.output_audio.delta":
+            guard let encoded = json["delta"] as? String, let audio = Data(base64Encoded: encoded) else { return }
+            lock.withLock {
+                state.outputItemID = json["item_id"] as? String
+                if state.outputStartedAt == nil { state.outputStartedAt = Date() }
+                state.outputBytes += audio.count
+            }
+            emit(.audioReceived(audio))
+        case "response.output_audio_transcript.delta":
+            if let delta = json["delta"] as? String { emit(.transcriptUpdate(role: .assistant, text: delta, isFinal: false)) }
+        case "conversation.item.input_audio_transcription.completed":
+            guard let id = json["item_id"] as? String else { return }
+            let transcript = lock.withLock { state.pendingTranscripts.remove(id) != nil }
+            // Transcription may arrive after the model has finished responding.
+            // Never attach an expired old utterance to the following exchange.
+            if transcript, let text = json["transcript"] as? String {
+                emit(.transcriptUpdate(role: .user, text: text, isFinal: true))
+            }
+            completeTurnAfterTranscription(generation: generation)
+        case "conversation.item.input_audio_transcription.failed":
+            if let id = json["item_id"] as? String {
+                _ = lock.withLock { state.pendingTranscripts.remove(id) }
+            }
+            completeTurnAfterTranscription(generation: generation)
+        case "input_audio_buffer.speech_started":
+            let playback = lock.withLock { () -> (String?, Int) in
+                let elapsed = state.outputStartedAt.map { max(0, Int(Date().timeIntervalSince($0) * 1000)) } ?? 0
+                let value = (state.outputItemID, min(elapsed, state.outputBytes / 48))
+                state.outputItemID = nil; state.outputStartedAt = nil; state.outputBytes = 0
+                return value
+            }
+            emit(.playbackInterrupted)
+            if let itemID = playback.0 {
+                try? await sendJSON(["type": "conversation.item.truncate", "item_id": itemID,
+                                     "content_index": 0, "audio_end_ms": playback.1], generation: generation)
+            }
+        case "input_audio_buffer.committed":
+            lock.withLock {
+                state.inputBytes = 0
+                if let id = json["item_id"] as? String { state.pendingTranscripts.insert(id) }
+            }
+        case "response.done":
+            lock.withLock { state.responseActive = false }
+            guard let response = json["response"] as? [String: Any] else { return }
+            if response["status"] as? String == "failed" {
+                let details = response["status_details"] as? [String: Any]
+                let error = details?["error"] as? [String: Any]
+                fail(error?["message"] as? String ?? "Voice response failed.", generation: generation)
+                return
+            }
+            let calls = (response["output"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "function_call" }
+            let ids = calls.compactMap { $0["call_id"] as? String }
+            lock.withLock { state.pendingCalls.formUnion(ids) }
+            for call in calls {
+                guard let id = call["call_id"] as? String, let name = call["name"] as? String else { continue }
+                emit(.toolCallReceived(id: id, name: name, arguments: call["arguments"] as? String ?? "{}"))
+            }
+            if calls.isEmpty {
+                lock.withLock { state.awaitingTranscriptAtTurnEnd = true }
+                completeTurnAfterTranscription(generation: generation)
+                let waiting = lock.withLock { state.awaitingTranscriptAtTurnEnd }
+                if waiting {
+                    let timeout = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        guard !Task.isCancelled, let self else { return }
+                        let expired = self.lock.withLock { () -> Bool in
+                            guard self.state.generation == generation, self.state.awaitingTranscriptAtTurnEnd else { return false }
+                            self.state.pendingTranscripts.removeAll()
+                            return true
                         }
-                    @unknown default:
-                        break
+                        if expired { self.completeTurnAfterTranscription(generation: generation) }
                     }
-                } catch {
-                    if !Task.isCancelled {
-                        // Prefer a server-sent error message (from the proxy's error JSON) over
-                        // the generic URLError. The backend sends `{ "error": "...", "message": "..." }`
-                        // immediately before closing the socket on auth/credit/upstream failures,
-                        // which gives the user a real reason instead of "bad server response".
-                        let task = self.webSocketTask
-                        // Capture close info from URLSession before nilling out the task.
-                        let closeCode = task?.closeCode ?? .invalid
-                        let closeReason = task?.closeReason
-                            .flatMap { String(data: $0, encoding: .utf8) }
-                            .flatMap { $0.isEmpty ? nil : $0 }
-
-                        self.webSocketTask?.cancel(with: .abnormalClosure, reason: nil)
-                        self.webSocketTask = nil
-                        self.webSocketSession?.invalidateAndCancel()
-                        self.webSocketSession = nil
-                        // If we tear down before setupComplete, kill the timeout task too — otherwise
-                        // it can fire later and emit a duplicate error after we've already surfaced one.
-                        self.setupTimeoutTask?.cancel()
-                        self.setupTimeoutTask = nil
-
-                        let surfaced = self.lastServerError
-                            ?? closeReason
-                            ?? Self.describeCloseCode(closeCode)
-                            ?? error.localizedDescription
-                        self.lastServerError = nil
-                        self.yield(.error(surfaced))
-                        self.yield(.connectionStateChanged(.failed(surfaced)))
-                    }
-                    break
+                    lock.withLock { state.transcriptTimeout?.cancel(); state.transcriptTimeout = timeout }
                 }
             }
+        default: break
         }
     }
 
-    /// Maps URLSessionWebSocketTask.CloseCode to a human-readable hint for cases where
-    /// the server didn't supply a reason. .invalid is returned when the handshake never
-    /// produced a close frame at all (the typical "bad server response" path).
-    private static func describeCloseCode(_ code: URLSessionWebSocketTask.CloseCode) -> String? {
-        switch code {
-        case .invalid:
-            return "Could not reach the voice server. Check your connection and try again."
-        case .normalClosure, .goingAway:
-            return nil
-        case .protocolError:
-            return "Voice connection protocol error."
-        case .unsupportedData:
-            return "Voice server sent unsupported data."
-        case .policyViolation:
-            return "Voice connection rejected by server policy."
-        case .messageTooBig:
-            return "Voice message too large."
-        case .internalServerError:
-            return "Voice server error. Please try again."
-        default:
-            return "Voice connection closed (code \(code.rawValue))."
+    private func completeTurnAfterTranscription(generation: UUID) {
+        let complete = lock.withLock { () -> Bool in
+            guard state.generation == generation, state.awaitingTranscriptAtTurnEnd,
+                  state.pendingTranscripts.isEmpty else { return false }
+            state.awaitingTranscriptAtTurnEnd = false
+            state.transcriptTimeout?.cancel(); state.transcriptTimeout = nil
+            return true
         }
+        if complete { emit(.turnComplete) }
     }
 
-    // MARK: - Message Parsing
-
-    private func handleServerMessage(_ text: String) {
-        guard let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return }
-
-        // Proxy error envelope — backend sends `{ "error": "<tag>", "message": "<reason>" }`
-        // immediately before closing on auth/credit/upstream failures. Surface it
-        // immediately instead of waiting for a later close event because some network
-        // failure paths never deliver a useful close reason back to URLSession.
-        if let _ = json["error"] as? String {
-            let message = (json["message"] as? String) ?? "Voice service error"
-            lastServerError = message
-            yield(.error(message))
-            yield(.connectionStateChanged(.failed(message)))
-            cleanupConnection()
-            return
+    private func sendJSON(_ message: [String: Any], generation: UUID? = nil) async throws {
+        let socket = lock.withLock { () -> URLSessionWebSocketTask? in
+            if let generation, generation != state.generation { return nil }
+            return state.socket
         }
-
-        // Gemini-format error envelope: `{ "error": { "code": N, "message": "...", "status": "..." } }`.
-        // Surfaced directly because Gemini may close the socket cleanly afterwards with no extra info.
-        if let errorObj = json["error"] as? [String: Any] {
-            let msg = (errorObj["message"] as? String)
-                ?? (errorObj["status"] as? String)
-                ?? "Voice provider error"
-            let code = errorObj["code"]
-            let composed = code != nil ? "\(msg) (\(code!))" : msg
-            lastServerError = composed
-            yield(.error(composed))
-            yield(.connectionStateChanged(.failed(composed)))
-            cleanupConnection()
-            return
-        }
-
-        // setupComplete — session is ready
-        if json["setupComplete"] != nil {
-            didReachSetupComplete = true
-            setupTimeoutTask?.cancel()
-            setupTimeoutTask = nil
-            yield(.connectionStateChanged(.connected))
-            return
-        }
-
-        // serverContent — model turn with audio/text + transcriptions
-        if let serverContent = json["serverContent"] as? [String: Any] {
-            handleServerContent(serverContent)
-            return
-        }
-
-        // toolCall — model wants to invoke a function
-        if let toolCall = json["toolCall"] as? [String: Any],
-           let functionCalls = toolCall["functionCalls"] as? [[String: Any]] {
-            for call in functionCalls {
-                guard let name = call["name"] as? String else { continue }
-                // Gemini sometimes omits the call id (notably for parallel calls in
-                // older preview models). Synthesize a stable one so we can still
-                // route the tool response back via `toolResponse.functionResponses[].id`.
-                let callId = (call["id"] as? String) ?? "call_\(UUID().uuidString)"
-                let args: String
-                if let argsDict = call["args"] as? [String: Any],
-                   let argsData = try? JSONSerialization.data(withJSONObject: argsDict),
-                   let argsString = String(data: argsData, encoding: .utf8) {
-                    args = argsString
-                } else {
-                    args = "{}"
-                }
-                yield(.toolCallReceived(id: callId, name: name, arguments: args))
-            }
-            return
-        }
-
-        // goAway — server is shutting down. Perform full cleanup (close WebSocket, invalidate
-        // URLSession, nil references) before emitting disconnected. Without this, the dead socket
-        // lingers and send methods don't fail-fast. Consumers (VoiceChatViewModel) are responsible
-        // for reconnecting if desired.
-        if json["goAway"] != nil {
-            cleanupConnection()
-            yield(.connectionStateChanged(.disconnected))
-            return
-        }
+        guard let socket else { throw VoiceProviderError.notConnected }
+        let data = try JSONSerialization.data(withJSONObject: message)
+        guard let text = String(data: data, encoding: .utf8) else { throw VoiceProviderError.encodingFailed }
+        try await sender.send(text, through: socket)
     }
 
-    private func handleServerContent(_ content: [String: Any]) {
-        // Model turn — audio and text parts
-        if let modelTurn = content["modelTurn"] as? [String: Any],
-           let parts = modelTurn["parts"] as? [[String: Any]] {
-            for part in parts {
-                // Text part
-                if let text = part["text"] as? String {
-                    yield(.transcriptUpdate(role: .assistant, text: text, isFinal: false))
-                }
-                // Audio part (inlineData with base64 PCM)
-                if let inlineData = part["inlineData"] as? [String: Any],
-                   let base64 = inlineData["data"] as? String,
-                   let audioData = Data(base64Encoded: base64) {
-                    yield(.audioReceived(audioData))
-                }
-            }
-        }
-
-        // Input transcription — what the user said.
-        // Gemini Live sends these as incremental deltas, NOT final snapshots.
-        // Emit isFinal: false so the coordinator accumulates instead of
-        // overwriting; finalization happens on `turnComplete`.
-        if let inputTranscription = content["inputTranscription"] as? [String: Any],
-           let text = inputTranscription["text"] as? String, !text.isEmpty {
-            yield(.transcriptUpdate(role: .user, text: text, isFinal: false))
-        }
-
-        // Output transcription — text version of what the model said.
-        // Also delta-based; same accumulation semantics as input.
-        if let outputTranscription = content["outputTranscription"] as? [String: Any],
-           let text = outputTranscription["text"] as? String, !text.isEmpty {
-            yield(.transcriptUpdate(role: .assistant, text: text, isFinal: false))
-        }
-
-        // Turn complete
-        if let turnComplete = content["turnComplete"] as? Bool, turnComplete {
-            yield(.turnComplete)
-        }
+    private func fail(_ message: String, generation: UUID) {
+        guard lock.withLock({ state.generation == generation && state.socket != nil }) else { return }
+        lock.withLock { state.lastError = message }
+        emit(.error(message))
+        emit(.connectionStateChanged(.failed(message)))
+        cleanup()
     }
 
-    // MARK: - Helpers
-
-    private func sendJSON(_ dict: [String: Any]) async throws {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict),
-              let string = String(data: data, encoding: .utf8) else {
-            throw VoiceProviderError.encodingFailed
-        }
-        guard let task = webSocketTask else {
-            throw VoiceProviderError.notConnected
-        }
-        try await task.send(.string(string))
+    private func emit(_ event: VoiceSessionEvent) {
+        lock.withLock { state.continuation }?.yield(event)
     }
 
-    private func yield(_ event: VoiceSessionEvent) {
-        eventContinuation?.yield(event)
+    private func cleanup() {
+        let old = lock.withLock { () -> State in
+            let old = state
+            state.socket = nil; state.session = nil; state.receiver = nil; state.timeout = nil
+            state.ready = false; state.continuation = nil; state.readyContinuation = nil
+            state.transcriptTimeout = nil; state.generation = UUID()
+            return old
+        }
+        old.readyContinuation?.resume(throwing: VoiceProviderError.serviceFailure(old.lastError ?? "Voice session ended."))
+        old.timeout?.cancel(); old.receiver?.cancel(); old.transcriptTimeout?.cancel()
+        old.socket?.cancel(with: .normalClosure, reason: nil)
+        old.session?.invalidateAndCancel()
+        old.continuation?.finish()
+    }
+
+    private static func resample16To24k(_ data: Data) -> Data {
+        let samples = [UInt8](data)
+        let count = samples.count / 2
+        guard count > 0 else { return Data() }
+        var output = Data(capacity: count * 3)
+        for index in 0..<(count * 3 / 2) {
+            let position = Double(index) * 2 / 3
+            let lower = min(Int(position), count - 1)
+            let upper = min(lower + 1, count - 1)
+            let first = Int16(bitPattern: UInt16(samples[lower * 2]) | UInt16(samples[lower * 2 + 1]) << 8)
+            let second = Int16(bitPattern: UInt16(samples[upper * 2]) | UInt16(samples[upper * 2 + 1]) << 8)
+            let fraction = position - Double(lower)
+            let value = Int16(Double(first) * (1 - fraction) + Double(second) * fraction)
+            let bits = UInt16(bitPattern: value)
+            output.append(UInt8(bits & 0xff)); output.append(UInt8(bits >> 8))
+        }
+        return output
     }
 }
 
-// MARK: - Errors
+/// Bounded, serialized writes preserve audio/tool ordering under network backpressure.
+private actor RealtimeMessageSender {
+    private var tail: Task<Void, Error>?
+    private var queued = 0
+
+    func send(_ message: String, through socket: URLSessionWebSocketTask) async throws {
+        guard queued < 16 else { throw VoiceProviderError.sendQueueFull }
+        let previous = tail
+        let operation = Task {
+            if let previous { _ = try? await previous.value }
+            try Task.checkCancellation()
+            try await socket.send(.string(message))
+        }
+        tail = operation
+        queued += 1
+        defer { queued -= 1 }
+        try await operation.value
+    }
+}
 
 enum VoiceProviderError: Error, LocalizedError {
-    case invalidURL
-    case encodingFailed
-    case notConnected
+    case invalidURL, encodingFailed, notConnected, sendQueueFull
+    case serviceFailure(String)
 
     var errorDescription: String? {
         switch self {
+        case .serviceFailure(let message): return message
         case .invalidURL: return "Invalid WebSocket URL"
-        case .encodingFailed: return "Failed to encode message"
+        case .encodingFailed: return "Failed to encode voice message"
         case .notConnected: return "Not connected to voice provider"
+        case .sendQueueFull: return "Voice connection is too slow. Please reconnect."
         }
     }
 }

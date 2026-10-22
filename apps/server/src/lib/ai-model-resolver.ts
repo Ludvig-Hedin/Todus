@@ -9,16 +9,15 @@
  * - Ollama uses the OpenAI-compatible endpoint (/v1/) so we reuse @ai-sdk/openai
  *   with a custom baseURL — no new dependency needed.
  * - When provider is 'ollama' and it's unreachable, we throw (no silent fallback).
- * - When provider is 'auto', we preserve the existing env-var cascade.
+ * - Cloud requests use the common approved catalog and the prepaid spend guard.
  */
 
-import { anthropic } from '@ai-sdk/anthropic';
+import { DEFAULT_AI_MODEL, normalizeAITextModel } from '@zero/shared';
+import { createCloudModel } from './ai-model-policy';
 import { createOpenAI } from '@ai-sdk/openai';
 import type { UserSettings } from './schemas';
-import { google } from '@ai-sdk/google';
 import type { LanguageModel } from 'ai';
 import type { ZeroEnv } from '../env';
-import { groq } from '@ai-sdk/groq';
 
 // Re-export the provider enum values for consumers
 export const AI_PROVIDERS = [
@@ -76,6 +75,7 @@ export function isLocalInference(opts: {
 }
 
 interface ResolveModelOpts {
+  userId?: string;
   provider: AIProvider;
   modelId: string;
   ollamaBaseUrl: string;
@@ -107,187 +107,33 @@ export async function isOllamaReachable(baseUrl: string, timeoutMs = 2000): Prom
  * Resolve the "auto" provider using the existing env-var cascade:
  * OpenRouter (if key) → Google (if key) → OpenAI (if USE_OPENAI) → Anthropic
  */
-function resolveAutoModel(env: ZeroEnv): LanguageModel {
-  const { modelId, provider } = resolveAutoModelConfig(env);
-
-  switch (provider) {
-    case 'openrouter': {
-      const openRouterProvider = createOpenAI({
-        baseURL: 'https://openrouter.ai/api/v1',
-        apiKey: env.OPENROUTER_API_SECRET ?? env.OPENROUTER_API_KEY,
-      });
-      return openRouterProvider(modelId);
-    }
-    case 'google':
-      return google(modelId);
-    case 'openai': {
-      const oai = createOpenAI({});
-      return oai(modelId);
-    }
-    default:
-      return anthropic(modelId);
-  }
+export function resolveAutoModelConfig(_env: ZeroEnv): ResolvedModelConfig {
+  return { provider: 'openrouter', modelId: DEFAULT_AI_MODEL };
 }
 
-export function resolveAutoModelConfig(env: ZeroEnv): ResolvedModelConfig {
-  const openRouterApiKey = env.OPENROUTER_API_SECRET ?? env.OPENROUTER_API_KEY;
-
-  if (openRouterApiKey) {
-    return {
-      provider: 'openrouter',
-      modelId: (env.DEFAULT_MODEL || 'openai/gpt-4o-mini').trim(),
-    };
+export function resolveModel(opts: ResolveModelOpts): LanguageModel {
+  if (opts.provider === 'ollama') {
+    if (!opts.modelId) throw new Error('AI_LOCAL_MODEL_REQUIRED');
+    return createOpenAI({ baseURL: `${opts.ollamaBaseUrl}/v1`, apiKey: 'ollama' })(opts.modelId);
   }
-
-  if (env.GOOGLE_GENERATIVE_AI_API_KEY) {
-    return {
-      provider: 'google',
-      modelId: (env.DEFAULT_MODEL || 'gemini-2.5-flash').trim(),
-    };
-  }
-
-  if (env.USE_OPENAI === 'true') {
-    return {
-      provider: 'openai',
-      modelId: (env.OPENAI_MODEL || 'gpt-4o').trim(),
-    };
-  }
-
-  return {
-    provider: 'anthropic',
-    modelId: 'claude-3-5-sonnet-latest',
-  };
+  return createCloudModel(opts.modelId || DEFAULT_AI_MODEL, 'chat', opts.userId);
 }
 
-/**
- * Create an Ollama-backed LanguageModel using the OpenAI-compatible API.
- * Ollama exposes an OpenAI-compatible endpoint at /v1/ which we leverage
- * through @ai-sdk/openai with a custom baseURL. The apiKey is required by
- * the SDK but Ollama ignores it — we pass 'ollama' as a placeholder.
- */
-function createOllamaModel(baseUrl: string, modelId: string): LanguageModel {
-  const ollamaProvider = createOpenAI({
-    baseURL: `${baseUrl}/v1`,
-    apiKey: 'ollama', // Ollama doesn't need a real API key but SDK requires non-empty
-  });
-  return ollamaProvider(modelId);
-}
-
-/**
- * Resolve a Vercel AI SDK LanguageModel from provider + model settings.
- *
- * This is the single source of truth for model selection across the entire backend.
- * All AI call-sites should use this instead of directly importing provider modules.
- */
-export function resolveModel({
-  provider,
-  modelId,
-  ollamaBaseUrl,
-  env,
-}: ResolveModelOpts): LanguageModel {
-  switch (provider) {
-    case 'ollama': {
-      if (!modelId) {
-        throw new Error(
-          '[AIModel] Ollama provider selected but no model specified. Please select a model in Settings > AI.',
-        );
-      }
-      return createOllamaModel(ollamaBaseUrl, modelId);
-    }
-
-    case 'openai': {
-      const id = (modelId || env.OPENAI_MODEL || 'gpt-4o').trim();
-      // Use createOpenAI to allow arbitrary model IDs (the default openai() uses strict types)
-      const oai = createOpenAI({});
-      return oai(id);
-    }
-
-    case 'anthropic': {
-      const id = (modelId || 'claude-3-5-sonnet-latest').trim();
-      return anthropic(id as any);
-    }
-
-    case 'google': {
-      const id = (modelId || 'gemini-2.5-flash').trim();
-      return google(id as any);
-    }
-
-    case 'groq': {
-      const id = (modelId || 'llama-3.3-70b-versatile').trim();
-      return groq(id as any);
-    }
-
-    case 'openrouter': {
-      const apiKey = env.OPENROUTER_API_SECRET ?? env.OPENROUTER_API_KEY;
-      if (!apiKey) {
-        throw new Error(
-          '[AIModel] OpenRouter selected but no API key configured (OPENROUTER_API_KEY).',
-        );
-      }
-      const id = (modelId || env.DEFAULT_MODEL || 'openai/gpt-4o-mini').trim();
-      const openRouterProvider = createOpenAI({
-        baseURL: 'https://openrouter.ai/api/v1',
-        apiKey,
-      });
-      return openRouterProvider(id);
-    }
-
-    case 'auto':
-    default:
-      return resolveAutoModel(env);
+export function resolveModelId(opts: ResolveModelOpts): string {
+  if (opts.provider === 'ollama') {
+    if (!opts.modelId) throw new Error('AI_LOCAL_MODEL_REQUIRED');
+    return opts.modelId;
   }
+  return normalizeAITextModel(opts.modelId);
 }
 
-/**
- * Resolve the concrete model identifier used for a request so downstream code
- * (billing, logging, analytics) stays aligned with the actual model selection.
- */
-export function resolveModelId({
-  provider,
-  modelId,
-  ollamaBaseUrl,
-  env,
-}: ResolveModelOpts): string {
-  switch (provider) {
-    case 'ollama': {
-      if (!modelId) {
-        throw new Error(
-          '[AIModel] Ollama provider selected but no model specified. Please select a model in Settings > AI.',
-        );
-      }
-      return modelId;
-    }
-    case 'openai':
-      return (modelId || env.OPENAI_MODEL || 'gpt-4o').trim();
-    case 'anthropic':
-      return (modelId || 'claude-3-5-sonnet-latest').trim();
-    case 'google':
-      return (modelId || 'gemini-2.5-flash').trim();
-    case 'groq':
-      return (modelId || 'llama-3.3-70b-versatile').trim();
-    case 'openrouter': {
-      if (!(env.OPENROUTER_API_SECRET ?? env.OPENROUTER_API_KEY)) {
-        throw new Error(
-          '[AIModel] OpenRouter selected but no API key configured (OPENROUTER_API_KEY).',
-        );
-      }
-      return (modelId || env.DEFAULT_MODEL || 'openai/gpt-4o-mini').trim();
-    }
-    case 'auto':
-    default:
-      return resolveAutoModelConfig(env).modelId;
-  }
-}
-
-/**
- * Convenience: resolve a model directly from a UserSettings object.
- */
 export function resolveModelFromSettings(
   settings: UserSettings | undefined,
   env: ZeroEnv,
+  userId?: string,
 ): LanguageModel {
   const provider = (settings?.aiProvider ?? 'auto') as AIProvider;
   const modelId = settings?.aiModel ?? '';
   const ollamaBaseUrl = settings?.ollamaBaseUrl ?? 'http://localhost:11434';
-  return resolveModel({ provider, modelId, ollamaBaseUrl, env });
+  return resolveModel({ provider, modelId, ollamaBaseUrl, env, userId });
 }

@@ -4,7 +4,8 @@ import { writingStyleMatrix } from '../db/schema';
 
 
 import { env } from '../env';
-import { google } from '@ai-sdk/google';
+import { resolveTaskModel, taskGenerationOptions } from '../lib/ai-model-policy';
+import { getAiConnectionOwner } from '../lib/ai-call-owner';
 import { jsonrepair } from 'jsonrepair';
 import { generateObject } from 'ai';
 import { eq } from 'drizzle-orm';
@@ -178,7 +179,7 @@ export const getWritingStyleMatrixForConnectionId = async ({
       return null;
     }
 
-    const newMatrix = await extractStyleMatrix(backupContent);
+    const newMatrix = await extractStyleMatrix(backupContent, await getAiConnectionOwner(connectionId));
 
     return {
       connection_id: connectionId,
@@ -192,7 +193,7 @@ export const getWritingStyleMatrixForConnectionId = async ({
 };
 
 export const updateWritingStyleMatrix = async (connectionId: string, emailBody: string) => {
-  const emailStyleMatrix = await extractStyleMatrix(emailBody);
+  const emailStyleMatrix = await extractStyleMatrix(emailBody, await getAiConnectionOwner(connectionId));
 
   await pRetry(
     async () => {
@@ -335,19 +336,17 @@ export type WritingStyleMatrix = Record<(typeof MEAN_METRIC_KEYS)[number], Welfo
   Record<(typeof SUM_METRIC_KEYS)[number], number> &
   Record<(typeof TOP_COUNTS_KEYS)[number], Record<string, number>>;
 
-const extractStyleMatrix = async (emailBody: string) => {
+const extractStyleMatrix = async (emailBody: string, userId: string) => {
   if (!emailBody.trim()) {
     throw new Error('Invalid body provided.');
   }
 
   const { object: result } = await generateObject({
-    model: google('gemini-2.0-flash'),
+    model: resolveTaskModel('profile', userId),
+    ...taskGenerationOptions('profile'),
     schema,
-    temperature: 0,
-    maxTokens: 600,
-    maxRetries: 5,
     system: StyleMatrixExtractorPrompt(),
-    prompt: emailBody.trim(),
+    prompt: emailBody.trim().slice(0, 24000),
     experimental_repairText: async ({ text }) => {
       try {
         JSON.parse(text);

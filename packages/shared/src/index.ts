@@ -1,4 +1,6 @@
 export const mailFolders = ['inbox', 'sent', 'drafts', 'snoozed', 'archive', 'spam', 'bin'] as const;
+export { AI_TEXT_MODELS, DEFAULT_AI_MODEL, normalizeAITextModel } from './ai-models';
+export type { AITextModelId } from './ai-models';
 
 export type MailFolder = (typeof mailFolders)[number];
 

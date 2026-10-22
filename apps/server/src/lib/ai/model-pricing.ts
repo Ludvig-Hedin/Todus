@@ -7,6 +7,10 @@
 type ModelRate = { input: number; output: number };
 
 const RATES: Record<string, ModelRate> = {
+  'openai/gpt-6.1-sol': { input: 2, output: 10 },
+  'openai/gpt-6-luna': { input: 0.1, output: 0.5 },
+  'anthropic/claude-haiku-5-5': { input: 0.1, output: 0.5 },
+  'anthropic/claude-haiku-5.5': { input: 0.1, output: 0.5 },
   // Anthropic
   'anthropic/claude-opus-4-7': { input: 15, output: 75 },
   'anthropic/claude-opus-4.6': { input: 15, output: 75 },
@@ -65,8 +69,10 @@ export const calculateAICostUsd = (
   outputTokens: number,
 ): number => {
   const rate = findRate(model);
-  const input = (Math.max(0, inputTokens) / 1_000_000) * rate.input;
-  const output = (Math.max(0, outputTokens) / 1_000_000) * rate.output;
+  const haikuLong = /claude-haiku-5[.-]5/.test(model) && inputTokens > 100_000;
+  const openaiLong = /gpt-6/.test(model) && inputTokens > 272_000;
+  const input = (Math.max(0, inputTokens) / 1_000_000) * rate.input * (haikuLong ? 5 : openaiLong ? 2 : 1);
+  const output = (Math.max(0, outputTokens) / 1_000_000) * rate.output * (haikuLong ? 5 : openaiLong ? 1.5 : 1);
   return input + output;
 };
 

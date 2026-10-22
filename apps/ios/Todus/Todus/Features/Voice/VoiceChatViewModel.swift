@@ -9,7 +9,7 @@ import SwiftData
 /// transcript state, and tool call routing.
 ///
 /// Owns:
-/// - A `VoiceProvider` (currently `GeminiLiveProvider`)
+/// - A `VoiceProvider` (currently `OpenAIRealtimeProvider`)
 /// - An `AudioPlayerManager` for playing assistant audio
 /// - An `AVAudioEngine` for capturing microphone input
 ///
@@ -88,7 +88,7 @@ final class VoiceChatViewModel {
     ) {
         self.tokenService = tokenService
         self.chatService = chatService
-        self.provider = GeminiLiveProvider()
+        self.provider = OpenAIRealtimeProvider()
         self.audioPlayer = AudioPlayerManager(sampleRate: 24000)
         self.micLock = micLock
     }
@@ -120,9 +120,9 @@ final class VoiceChatViewModel {
             // 2. Build system prompt using same pipeline as text chat
             let systemPrompt = await chatService.buildSystemPromptForVoice(allTasks: allTasks)
 
-            // 3. Configure and connect to backend proxy (which relays to Gemini)
+            // 3. Configure and connect to backend proxy (which relays to OpenAI Realtime)
             let tools = chatService.voiceToolDeclarations()
-            let config = VoiceSessionConfig.geminiDefault(
+            let config = VoiceSessionConfig.realtimeDefault(
                 systemInstruction: systemPrompt,
                 tools: tools
             )
@@ -153,7 +153,7 @@ final class VoiceChatViewModel {
             if let voiceError = error as? VoiceEndpointError {
                 message = voiceError.errorDescription ?? error.localizedDescription
             } else {
-                // Show the raw error so Gemini/server errors are visible.
+                // Show the raw error so provider/server errors are visible.
                 // "bad server response" means the server returned a non-101 HTTP status
                 // instead of upgrading to WebSocket — check server logs for the cause.
                 message = error.localizedDescription
@@ -243,6 +243,10 @@ final class VoiceChatViewModel {
         case .connectionStateChanged(let state):
             connectionState = state
 
+        case .playbackInterrupted:
+            audioPlayer?.stop()
+            isAssistantSpeaking = false
+
         case .audioReceived(let data):
             audioPlayer?.enqueue(data)
             isAssistantSpeaking = true
@@ -275,7 +279,11 @@ final class VoiceChatViewModel {
             finalizeCurrentTurn()
 
         case .error(let message):
+            stopAudioCapture()
+            audioPlayer?.stop()
             connectionState = .failed(message)
+            micLock?.release(owner: Self.micOwner)
+            Task { await provider.disconnect() }
         }
     }
 
@@ -341,7 +349,7 @@ final class VoiceChatViewModel {
                 modelContext: modelContext
             )
 
-            // Send result back to Gemini
+            // Send result back to the realtime model
             do {
                 try await provider.sendToolResponse(id: id, name: name, result: result)
             } catch {

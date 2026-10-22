@@ -75,6 +75,7 @@ const messageSendRateLimiter = createRateLimiterMiddleware({
 async function generateGroupAIResponse(
   groupId: string,
   groupName: string,
+  userId: string,
 ): Promise<void> {
   // Open a fresh DB connection — the caller's connection is closed before this runs
   const { db, conn } = getDb();
@@ -102,10 +103,11 @@ async function generateGroupAIResponse(
 
     // Use Vercel AI SDK with the centralized model resolver
     const { generateText } = await import('ai');
-    const { resolveModel } = await import('../../lib/ai-model-resolver');
+    const { resolveTaskModel, taskGenerationOptions } = await import('../../lib/ai-model-policy');
 
     const { text } = await generateText({
-      model: resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env }),
+      model: resolveTaskModel('chat', userId),
+      ...taskGenerationOptions('chat'),
       system: `You are a helpful AI assistant participating in a group chat named "${groupName}".
 Multiple users are in this conversation. Respond helpfully and concisely.
 Do not address individuals by name unless it adds clarity. Do not repeat yourself.`,
@@ -347,7 +349,7 @@ export const groupsRouter = router({
           // closed in our finally block below doesn't affect it.
           // TODO(realtime, backlog 0465): switch to Durable Object WebSocket broadcast here
           ctx.c.executionCtx.waitUntil(
-            generateGroupAIResponse(input.groupId, g.name),
+            generateGroupAIResponse(input.groupId, g.name, ctx.sessionUser.id),
           );
         }
 

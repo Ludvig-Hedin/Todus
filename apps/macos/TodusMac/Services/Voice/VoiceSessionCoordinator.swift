@@ -112,6 +112,7 @@ final class VoiceSessionCoordinator {
     /// if the provider stalls. Tracked with a simple counter — AsyncStream
     /// has no built-in size.
     private var audioSendQueueDepth = 0
+    private var audioSendGeneration = UUID()
     private static let audioSendMaxQueueDepth = 20
 
     // MARK: - Init
@@ -132,7 +133,7 @@ final class VoiceSessionCoordinator {
         self.inputBroker = inputBroker
         self.hotkey = hotkey
         self.wakeService = wakeService
-        self.provider = GeminiLiveProvider()
+        self.provider = OpenAIRealtimeProvider()
         self.audioPlayer = AudioPlayerManager(sampleRate: 24000)
 
         // Fallback exit from `.speaking`: if the provider's `.turnComplete` is
@@ -218,7 +219,7 @@ final class VoiceSessionCoordinator {
         hotkey.onRelease = { [weak self] in
             guard let self else { return }
             // Hotkey-up (push-to-talk release): stop streaming mic frames so
-            // we don't keep feeding silence into Gemini, then tell the model
+            // we don't keep feeding silence into the voice session, then tell the model
             // the user's turn is over so it actually responds. We keep
             // `activeTrigger == .hotkey` set until the assistant finishes
             // speaking (cleared on `.turnComplete` in `handleEvent`) so a
@@ -232,9 +233,16 @@ final class VoiceSessionCoordinator {
                     if let token, let broker = self?.inputBroker {
                         broker.removeConsumer(token)
                     }
-                    // Best-effort end-of-turn nudge; harmless if the provider
-                    // ignores it. Errors are swallowed because the WS may
-                    // already be tearing down on a fast release.
+                    // Finish queued mic chunks before committing the manual
+                    // turn, otherwise the last syllable lands in the next turn.
+                    let generation = self?.audioSendGeneration
+                    self?.audioSendContinuation?.finish()
+                    self?.audioSendContinuation = nil
+                    let drain = self?.audioSendDrainTask
+                    self?.audioSendDrainTask = nil
+                    await drain?.value
+                    guard let self, self.audioSendGeneration == generation,
+                          self.brokerToken == nil, self.activeTrigger == .hotkey else { return }
                     try? await providerRef.sendActivityEnd()
                 }
             }
@@ -274,9 +282,10 @@ final class VoiceSessionCoordinator {
             let prompt = await systemPromptClient.fetch()
 
             let (wsURL, authToken) = try await tokenService.getEndpoint()
-            let config = VoiceSessionConfig.geminiDefault(
+            let config = VoiceSessionConfig.realtimeDefault(
                 systemInstruction: prompt.systemInstruction,
-                tools: VoiceToolRegistry.declarations
+                tools: VoiceToolRegistry.declarations,
+                manuallyCommitAudio: trigger == .hotkey
             )
 
             try await provider.connect(endpoint: wsURL, authToken: authToken, config: config)
@@ -347,6 +356,7 @@ final class VoiceSessionCoordinator {
     }
 
     private func stopAudioSendQueue() {
+        audioSendGeneration = UUID()
         audioSendContinuation?.finish()
         audioSendContinuation = nil
         audioSendDrainTask?.cancel()
@@ -429,6 +439,10 @@ final class VoiceSessionCoordinator {
                 }
             }
 
+        case .playbackInterrupted:
+            audioPlayer?.stop()
+            transition(to: .recording, reason: "user interrupted")
+
         case .audioReceived(let data):
             audioPlayer?.enqueue(data)
             if state != .speaking { transition(to: .speaking, reason: "audio chunk") }
@@ -437,7 +451,7 @@ final class VoiceSessionCoordinator {
 
         case .transcriptUpdate(let role, let text, let isFinal):
             // Defensive accumulator: providers send deltas (per current
-            // GeminiLiveProvider contract: isFinal=false per chunk) and we
+            // OpenAIRealtimeProvider contract: isFinal=false per chunk) and we
             // append; but if a provider ever sends a cumulative snapshot we
             // detect and replace, and if it echoes an existing prefix we
             // skip. Prevents duplication if upstream semantics change.

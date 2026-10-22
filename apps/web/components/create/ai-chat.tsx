@@ -16,6 +16,7 @@ import { useConnections } from '@/hooks/use-connections';
 import type { useAgentChat } from 'agents/ai-react';
 import { Markdown } from '@react-email/components';
 import { useBilling } from '@/hooks/use-billing';
+import { useSettings } from '@/hooks/use-settings';
 import { TextShimmer } from '../ui/text-shimmer';
 import { useThread } from '@/hooks/use-threads';
 import { MailLabels } from '../mail/mail-list';
@@ -346,7 +347,9 @@ export function AIChat({
   const [, setPricingDialog] = useQueryState('pricingDialog');
   const [aiSidebarOpen] = useQueryState('aiSidebar');
   const { toggleOpen } = useAISidebar();
-  const isChatEnabled = !isBillingLoading && chatMessages.enabled;
+  const { data: settings } = useSettings();
+  const isLocalModelSelected = settings?.settings?.aiProvider === 'ollama';
+  const isChatEnabled = isLocalModelSelected || (!isBillingLoading && chatMessages.enabled);
 
   const scrollToBottom = useCallback(() => {
     if (messagesEndRef.current) {

@@ -1,3 +1,4 @@
+import { shortAiSummary } from '../../lib/ai-summary';
 import {
   getLabelPreviewClient,
   publicLabelPreview,
@@ -140,12 +141,10 @@ export const brainRouter = router({
       if (response.length && response?.[0]?.metadata?.['summary']) {
         const result = response[0].metadata as { summary: string; connection: string };
         if (result.connection !== ctx.activeConnection.id) return null;
-        const shortResponse = await env.AI.run('@cf/facebook/bart-large-cnn', {
-          input_text: result.summary,
-        });
+        const short = await shortAiSummary(result.summary, ctx.sessionUser.id);
         return {
           data: {
-            short: shortResponse.summary,
+            short,
           },
         };
       }

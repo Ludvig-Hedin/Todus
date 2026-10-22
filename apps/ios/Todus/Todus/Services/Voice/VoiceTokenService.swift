@@ -4,9 +4,9 @@ import Foundation
 
 /// Provides the backend WebSocket proxy endpoint for live voice chat.
 ///
-/// The Gemini API key never leaves the server — the iOS app connects to the
+/// The OpenAI API key never leaves the server. The app connects to the
 /// backend's `/ai/voice-ws` WebSocket proxy, which transparently relays
-/// messages to Gemini. This service builds the correct WS URL and supplies
+/// messages to OpenAI Realtime with server-enforced session limits. This service builds the correct WS URL and supplies
 /// the Bearer token for the upgrade request.
 @MainActor
 final class VoiceTokenService {

@@ -18,13 +18,14 @@ final class AudioPlayerManager: @unchecked Sendable {
 
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
-    /// Gemini Live returns PCM16 at 24kHz mono.
+    /// OpenAI Realtime returns PCM16 at 24kHz mono.
     private let outputFormat: AVAudioFormat
     /// Serial queue for thread-safe buffer scheduling and state access.
     private let audioQueue = DispatchQueue(label: "com.todus.audioPlayer", qos: .userInteractive)
     private var _isPlaying = false
     /// Tracks how many buffers are scheduled so we know when playback naturally finishes.
     private var scheduledBufferCount = 0
+    private var playbackGeneration = 0
     private var isEngineRunning = false
 
     init?(sampleRate: Double = 24000, channels: AVAudioChannelCount = 1) {
@@ -56,6 +57,7 @@ final class AudioPlayerManager: @unchecked Sendable {
     func stop() {
         audioQueue.async { [weak self] in
             guard let self else { return }
+            self.playbackGeneration &+= 1
             self.playerNode.stop()
             self._isPlaying = false
             self.scheduledBufferCount = 0
@@ -115,11 +117,13 @@ final class AudioPlayerManager: @unchecked Sendable {
         }
 
         scheduledBufferCount += 1
+        let generation = playbackGeneration
         playerNode.scheduleBuffer(buffer) { [weak self] in
             // Callback fires on an internal AVAudioEngine thread — guard before dispatching
             // so `self` is a strong let constant when captured by the audioQueue closure.
             guard let self else { return }
             self.audioQueue.async {
+                guard self.playbackGeneration == generation else { return }
                 self.scheduledBufferCount -= 1
                 if self.scheduledBufferCount <= 0 {
                     self.scheduledBufferCount = 0

@@ -250,8 +250,13 @@ final class AIChatService {
         self.emailService = emailService
 
         // Restore persisted preferences
-        self.selectedModel = UserDefaults.standard.string(forKey: "ai_selected_model")
+        let savedModel = UserDefaults.standard.string(forKey: "ai_selected_model")
             ?? configuration.primaryModel
+        self.selectedModel = LocalModelCatalog.match(modelString: savedModel) != nil
+            || savedModel.hasPrefix("mlx-community/")
+            ? savedModel
+            : AppConfiguration.normalizedCloudModel(savedModel)
+        UserDefaults.standard.set(selectedModel, forKey: "ai_selected_model")
         if UserDefaults.standard.object(forKey: "ai_can_read_tasks") != nil {
             self.aiCanReadTasks = UserDefaults.standard.bool(forKey: "ai_can_read_tasks")
         }
@@ -1124,25 +1129,23 @@ final class AIChatService {
                     } else if http.statusCode == 401 {
                         appendError(Self.sessionRefreshErrorCopy, to: assistantMessageID)
                     } else {
-                        switch http.statusCode {
-                        case 402:
-                            // Read the JSON body to surface the server's error message (e.g. "Out of AI credits").
-                            // `lines.first(where:)` would smuggle a non-Sendable closure across an
-                            // actor boundary under Swift 6 strict concurrency; iterate instead.
-                            var serverMessage: String? = nil
+                        var serverMessage: String?
+                        if http.statusCode == 402 || http.statusCode == 429 {
                             do {
                                 for try await line in asyncBytes.lines {
                                     if line.isEmpty { continue }
                                     if let data = line.data(using: .utf8),
-                                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                                       let msg = json["message"] as? String {
-                                        serverMessage = msg
+                                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                                        serverMessage = json["message"] as? String
                                     }
                                     break
                                 }
                             } catch {
-                                // Best-effort body read; fall through to default copy.
+                                // Best-effort body read; fall through to the existing fallback.
                             }
+                        }
+                        switch http.statusCode {
+                        case 402:
                             appendError(serverMessage ?? "Out of AI credits. Wait for the next reset.", to: assistantMessageID)
                         case 429:
                             // Parse Retry-After per RFC 7231: integer seconds or HTTP-date.
@@ -1161,7 +1164,9 @@ final class AIChatService {
                                 }
                             }
                             let banner: String
-                            if let s = retrySeconds, s > 0 {
+                            if let serverMessage {
+                                banner = serverMessage
+                            } else if let s = retrySeconds, s > 0 {
                                 banner = "Rate limited — try again in \(s) seconds."
                             } else {
                                 banner = "Rate limited — try again shortly."
@@ -1235,6 +1240,10 @@ final class AIChatService {
                         if let customEvent = try? JSONDecoder().decode(SSECustomEvent.self, from: data),
                            !customEvent.type.isEmpty {
                             handleCustomEvent(customEvent, messageID: assistantMessageID)
+                            if customEvent.type == "error" {
+                                result.hardError = true
+                                return result
+                            }
                         }
                     }
                 }
@@ -2092,6 +2101,7 @@ final class AIChatService {
 
     private func appendError(_ text: String, to messageID: UUID) {
         guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        messages[idx].searchState = .none
         // Flush any buffered tokens so partial assistant output already
         // produced isn't lost when the error footer is attached.
         flushTokenBuffer(to: messageID)

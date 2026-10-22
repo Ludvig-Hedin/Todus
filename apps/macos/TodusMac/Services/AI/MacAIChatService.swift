@@ -14,6 +14,14 @@ import UniformTypeIdentifiers
 @MainActor
 @Observable
 final class MacAIChatService {
+    /// Keep cloud choices aligned with web and iOS. Local models stay in their own catalog.
+    static let cloudModels: [(id: String, name: String)] = [
+        ("openai/gpt-6-luna", "GPT-6 Luna"),
+        ("anthropic/claude-haiku-5-5", "Claude Haiku 5.5"),
+        ("openai/gpt-6.1-sol", "GPT-6.1 Sol"),
+    ]
+    static let defaultCloudModel = "anthropic/claude-haiku-5-5"
+
     var messages: [MacChatMessage] = []
     var isStreaming: Bool = false
     var errorMessage: String?
@@ -87,7 +95,17 @@ final class MacAIChatService {
         self.authService = authService
         self.emailService = emailService
         self.calendarService = calendarService
-        self.selectedModel = UserDefaults.standard.string(forKey: "mac_ai_selected_model") ?? "openai/gpt-5.4-mini"
+        let savedModel = UserDefaults.standard.string(forKey: "mac_ai_selected_model") ?? Self.defaultCloudModel
+        if LocalModelCatalog.match(modelString: savedModel) != nil
+            || savedModel.hasPrefix("mlx-community/")
+            || savedModel.contains(":") {
+            self.selectedModel = savedModel
+        } else {
+            self.selectedModel = Self.cloudModels.first {
+                $0.id == savedModel || $0.id.split(separator: "/").last.map(String.init) == savedModel
+            }?.id ?? Self.defaultCloudModel
+        }
+        UserDefaults.standard.set(selectedModel, forKey: "mac_ai_selected_model")
         loadPersistedDeletedConversationIDs()
 
         // Defer conversation history loading
@@ -441,7 +459,7 @@ final class MacAIChatService {
                 extraMessages: followUpMessages,
                 modelContext: modelContext
             )
-            if step.hardError { return }
+            if step.hardError || Task.isCancelled { return }
             if step.producedContent { producedAnyContent = true }
             if step.toolCalls.isEmpty {
                 if !producedAnyContent { appendFallback(to: assistantMessageID) }
@@ -557,14 +575,29 @@ final class MacAIChatService {
                             fallback: "Session expired. Please log out and back in."
                         ), to: assistantMessageID)
                     } else {
+                        var serverMessage: String?
+                        if http.statusCode == 402 || http.statusCode == 429 {
+                            do {
+                                for try await line in asyncBytes.lines {
+                                    if line.isEmpty { continue }
+                                    if let data = line.data(using: .utf8),
+                                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                                        serverMessage = json["message"] as? String
+                                    }
+                                    break
+                                }
+                            } catch {
+                                // Best-effort body read; fall through to the existing fallback.
+                            }
+                        }
                         switch http.statusCode {
                         case 402:
-                            // Backend returns 402 with body {"error":"ai_credits_exhausted",...}
-                            // when the user has used up their monthly AI credits.
                             appendError(
-                                "You're out of AI credits this period. Open Settings → Subscription to upgrade or see your reset date.",
+                                serverMessage ?? "You're out of AI credits this period. Open Settings → Subscription to upgrade or see your reset date.",
                                 to: assistantMessageID
                             )
+                        case 429:
+                            appendError(serverMessage ?? "Rate limited — try again shortly.", to: assistantMessageID)
                         case 503:
                             appendError("AI service is not configured on the server (missing OPENROUTER_API_KEY).", to: assistantMessageID)
                         case 502:
@@ -588,6 +621,10 @@ final class MacAIChatService {
                     if let customEvent = try? JSONDecoder().decode(MacSSECustomEvent.self, from: data),
                        !customEvent.type.isEmpty {
                         handleCustomEvent(customEvent, messageID: assistantMessageID)
+                        if customEvent.type == "error" {
+                            result.hardError = true
+                            return result
+                        }
                         continue
                     }
 
@@ -925,6 +962,8 @@ final class MacAIChatService {
             }
         case "reasoning_done":
             messages[idx].reasoningDurationMs = event.durationMs
+        case "error":
+            appendError(event.content ?? "AI request failed before the model replied.", to: messageID)
         default:
             break
         }
@@ -1291,6 +1330,7 @@ final class MacAIChatService {
 
     private func appendError(_ text: String, to messageID: UUID) {
         guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        messages[idx].searchState = .none
         // Preserve any tokens already streamed before the failure — overwriting
         // wholesale (the old behavior) discarded a partial answer the user was
         // already reading when a mid-stream network drop hit.

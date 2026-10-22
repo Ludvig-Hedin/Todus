@@ -15,11 +15,11 @@
  */
 
 import { generateObject } from 'ai';
-import { resolveModel } from '../ai-model-resolver';
+import { resolveTaskModel, taskGenerationOptions } from '../ai-model-policy';
 import { z } from 'zod';
-import { env } from 'cloudflare:workers';
 
 export interface GenerateTopicsOptions {
+  userId?: string;
   sampleSize?: number;
   cacheTtlMin?: number;
   existingLabels?: { name: string; id: string }[];
@@ -38,11 +38,6 @@ export async function generateWhatUserCaresAbout(
   opts: GenerateTopicsOptions = {}
 ): Promise<UserTopic[]> {
   if (!subjects.length) {
-    return [];
-  }
-
-  if (!env.OPENAI_API_KEY) {
-    console.warn('OPENAI_API_KEY not configured - topics generation disabled');
     return [];
   }
 
@@ -65,11 +60,11 @@ export async function generateWhatUserCaresAbout(
   cleaned.forEach((s) => freq.set(s, (freq.get(s) ?? 0) + 1));
 
   // Sort by frequency and take sample that fits token budget
-  const SAMPLE_COUNT = opts.sampleSize ?? 250; // empirical: ~250 subjects ≈ 1.5k tokens
+  const SAMPLE_COUNT = Math.min(Math.max(opts.sampleSize ?? 250, 1), 250); // empirical: ~250 subjects ≈ 1.5k tokens
   const sample = Array.from(freq.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, SAMPLE_COUNT)
-    .map(([s, n]) => `${n}× ${s}`);
+    .map(([s, n]) => `${n}× ${s.slice(0, 300)}`);
 
   const schema = z.object({
     topics: z.array(z.object({
@@ -91,13 +86,11 @@ ${sample.join('\n')}`;
 
   try {
     const { object } = await generateObject({
-      // Use centralized model resolver — 'auto' preserves existing env-var cascade
-      model: resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env }),
+      model: resolveTaskModel('profile', opts.userId),
+      ...taskGenerationOptions('profile'),
       schema,
       system: systemPrompt,
       prompt: userPrompt,
-      maxTokens: 150,
-      temperature: 0.2,
     });
 
     return object.topics;

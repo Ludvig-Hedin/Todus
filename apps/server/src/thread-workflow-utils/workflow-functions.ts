@@ -31,6 +31,8 @@ import { getPromptName } from '../pipelines';
 import { env } from 'cloudflare:workers';
 import { Effect } from 'effect';
 import { z } from 'zod';
+import { generateText } from 'ai';
+import { resolveTaskModel, taskGenerationOptions } from '../lib/ai-model-policy';
 
 export type WorkflowFunction = (context: WorkflowContext) => Promise<any>;
 
@@ -241,21 +243,19 @@ export const workflowFunctions: Record<string, WorkflowFunction> = {
           SummarizeMessage,
         );
 
-        const messages = [
-          { role: 'system', content: SummarizeMessagePrompt },
-          { role: 'user', content: prompt },
-        ];
-
-        const response = await env.AI.run('@cf/meta/llama-4-scout-17b-16e-instruct', {
-          messages,
+        const response = await generateText({
+          model: resolveTaskModel('summary', context.foundConnection.userId),
+          ...taskGenerationOptions('summary'),
+          system: SummarizeMessagePrompt,
+          prompt,
         });
 
-        const summary = 'response' in response ? response.response : response;
+        const summary = response.text;
         if (!summary || typeof summary !== 'string') {
           throw new Error(`Invalid summary response for message ${message.id}`);
         }
 
-        const embeddingVector = await getEmbeddingVector(summary);
+        const embeddingVector = await getEmbeddingVector(summary, context.foundConnection.userId);
         if (!embeddingVector) {
           throw new Error(`Message Embedding vector is null ${message.id}`);
         }
@@ -282,7 +282,7 @@ export const workflowFunctions: Record<string, WorkflowFunction> = {
     const vectorizeEffects: Effect.Effect<VectorizedMessage | null, never>[] =
       messagesToVectorize.map(vectorizeSingleMessage);
 
-    const program = Effect.all(vectorizeEffects, { concurrency: 3 }).pipe(
+    const program = Effect.all(vectorizeEffects, { concurrency: 2 }).pipe(
       Effect.map((results) => {
         const validResults = results.filter(
           (result): result is VectorizedMessage => result !== null,
@@ -369,6 +369,7 @@ export const workflowFunctions: Record<string, WorkflowFunction> = {
         context.connectionId,
         context.thread.messages,
         existingSummary.summary,
+        context.foundConnection.userId,
       );
       return { summary };
     } else {
@@ -377,6 +378,7 @@ export const workflowFunctions: Record<string, WorkflowFunction> = {
         context.connectionId,
         context.thread.messages,
         undefined,
+        context.foundConnection.userId,
       );
       return { summary };
     }
@@ -389,7 +391,7 @@ export const workflowFunctions: Record<string, WorkflowFunction> = {
       return { upserted: false };
     }
 
-    const embeddingVector = await getEmbeddingVector(summaryResult.summary);
+    const embeddingVector = await getEmbeddingVector(summaryResult.summary, context.foundConnection.userId);
     if (!embeddingVector) {
       console.log('[WORKFLOW_FUNCTIONS] Thread Embedding vector is null, skipping vector upsert');
       return { upserted: false };
@@ -446,6 +448,7 @@ export const workflowFunctions: Record<string, WorkflowFunction> = {
       z
         .object({ summary: z.unknown().optional() })
         .parse(context.results?.get('generate-thread-summary') ?? {}).summary,
+      context.foundConnection.userId,
     );
     return { suggestions };
   },
@@ -469,7 +472,8 @@ export const workflowFunctions: Record<string, WorkflowFunction> = {
 const summarizeThread = async (
   connectionId: string,
   messages: ParsedMessage[],
-  existingSummary?: string,
+  existingSummary: string | undefined,
+  userId: string,
 ): Promise<string | null> => {
   try {
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
@@ -488,41 +492,17 @@ const summarizeThread = async (
       return null;
     }
 
-    if (existingSummary) {
-      const ReSummarizeThreadPrompt = await getPrompt(
-        getPromptName(connectionId, EPrompts.ReSummarizeThread),
-        ReSummarizeThread,
-      );
-      const promptMessages = [
-        { role: 'system', content: ReSummarizeThreadPrompt },
-        {
-          role: 'user',
-          content: prompt,
-        },
-      ];
-      const response = await env.AI.run('@cf/meta/llama-4-scout-17b-16e-instruct', {
-        messages: promptMessages,
-      });
-      const summary = response.response;
-      return typeof summary === 'string' ? summary : null;
-    } else {
-      const SummarizeThreadPrompt = await getPrompt(
-        getPromptName(connectionId, EPrompts.SummarizeThread),
-        SummarizeThread,
-      );
-      const promptMessages = [
-        { role: 'system', content: SummarizeThreadPrompt },
-        {
-          role: 'user',
-          content: prompt,
-        },
-      ];
-      const response = await env.AI.run('@cf/meta/llama-4-scout-17b-16e-instruct', {
-        messages: promptMessages,
-      });
-      const summary = response.response;
-      return typeof summary === 'string' ? summary : null;
-    }
+    const system = await getPrompt(
+      getPromptName(connectionId, existingSummary ? EPrompts.ReSummarizeThread : EPrompts.SummarizeThread),
+      existingSummary ? ReSummarizeThread : SummarizeThread,
+    );
+    const response = await generateText({
+      model: resolveTaskModel('summary', userId),
+      ...taskGenerationOptions('summary'),
+      system,
+      prompt,
+    });
+    return response.text.trim() || null;
   } catch (error) {
     console.log('[SUMMARIZE_THREAD] Failed to summarize thread:', {
       connectionId,

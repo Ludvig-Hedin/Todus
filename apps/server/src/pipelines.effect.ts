@@ -14,6 +14,7 @@
 
 import dedent from 'dedent';
 import { env } from './env';
+import { createAiEmbedding } from './lib/ai-embeddings';
 
 const showLogs = true;
 
@@ -99,24 +100,9 @@ export const getPrompt = async (
   }
 };
 
-export const getEmbeddingVector = async (text: string) => {
+export const getEmbeddingVector = async (text: string, userId: string) => {
   try {
-    if (!text || typeof text !== 'string' || text.trim().length === 0) {
-      log('[getEmbeddingVector] Empty or invalid text provided');
-      return null;
-    }
-
-    const embeddingResponse = await env.AI.run(
-      '@cf/baai/bge-large-en-v1.5',
-      { text: text.trim() },
-      {
-        gateway: {
-          id: 'vectorize-save',
-        },
-      },
-    );
-    const embeddingVector = (embeddingResponse as any).data?.[0];
-    return embeddingVector ?? null;
+    return await createAiEmbedding(text, userId);
   } catch (error) {
     log('[getEmbeddingVector] failed', error);
     return null;

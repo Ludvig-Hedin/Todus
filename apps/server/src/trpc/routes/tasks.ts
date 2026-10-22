@@ -8,7 +8,7 @@ import {
 } from '../../db/schema';
 import { eq, and, desc, asc, like, sql, inArray, isNotNull, lte } from 'drizzle-orm';
 import { getActiveConnection, getZeroDB } from '../../lib/server-utils';
-import { resolveModelFromSettings } from '../../lib/ai-model-resolver';
+import { resolveTaskModel, taskGenerationOptions } from '../../lib/ai-model-policy';
 import { collectDeletionWinsIDs } from './task-sync-policy';
 import { parseThreadIdentity } from '@zero/shared';
 import { privateProcedure, router } from '../trpc';
@@ -389,7 +389,8 @@ export const tasksRouter = router({
         .join('\n');
 
       const result = await generateObject({
-        model: resolveModelFromSettings(settingsRow?.settings, env),
+        model: resolveTaskModel('extraction', ctx.sessionUser.id, settingsRow?.settings),
+        ...taskGenerationOptions('extraction'),
         system: [
           'You organize a personal to-do inbox into folders.',
           'For each task, pick the best-fitting existing folder id, or — only when no existing folder fits and several tasks share an obvious theme — propose a short new folder name (1-2 words, in the language the tasks are written in).',

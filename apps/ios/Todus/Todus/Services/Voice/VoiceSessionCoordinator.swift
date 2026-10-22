@@ -94,7 +94,7 @@ final class VoiceSessionCoordinator {
         self.systemPromptClient = systemPromptClient
         self.chatService = chatService
         self.apiClient = apiClient
-        self.provider = GeminiLiveProvider()
+        self.provider = OpenAIRealtimeProvider()
         self.audioPlayer = AudioPlayerManager(sampleRate: 24000)
         self.capture = VoiceAudioCapture()
         self.micLock = micLock
@@ -137,7 +137,7 @@ final class VoiceSessionCoordinator {
         do {
             let systemInstruction = await systemPromptClient.fetchSystemPrompt()
             let (wsURL, authToken) = try await tokenService.getEndpoint()
-            let config = VoiceSessionConfig.geminiDefault(
+            let config = VoiceSessionConfig.realtimeDefault(
                 systemInstruction: systemInstruction,
                 tools: VoiceToolRegistry.declarations
             )
@@ -256,6 +256,10 @@ final class VoiceSessionCoordinator {
                     Task { await stop() }
                 }
             }
+
+        case .playbackInterrupted:
+            audioPlayer?.stop()
+            transition(to: .listening, reason: "user interrupted")
 
         case .audioReceived(let data):
             audioPlayer?.enqueue(data)

@@ -33,11 +33,11 @@
       "vectorize": [
         {
           "binding": "VECTORIZE",
-          "index_name": "threads-vector-staging",
+          "index_name": "threads-vector-staging-embedding3-small-v2",
         },
         {
           "binding": "VECTORIZE_MESSAGE",
-          "index_name": "messages-vector-staging",
+          "index_name": "messages-vector-staging-embedding3-small-v2",
         },
       ],
       "r2_buckets": [
@@ -80,6 +80,7 @@
             "name": "SHARD_REGISTRY",
             "class_name": "ShardRegistry",
           },
+          { "name": "AI_SPEND_GUARD", "class_name": "AISpendGuard" },
         ],
       },
       "workflows": [
@@ -177,6 +178,7 @@
             "ShardRegistry"
           ],
         },
+        { "tag": "ai-spend-guard-v1", "new_sqlite_classes": ["AISpendGuard"] },
       ],
       "observability": {
         "enabled": true,
@@ -192,6 +194,8 @@
       // Persist OpenRouter as `OPENROUTER_API_SECRET` in production/staging; code still falls back to `OPENROUTER_API_KEY` locally.
       "vars": {
         "NODE_ENV": "local",
+        "AI_DAILY_BUDGET_USD": "0",
+        "AI_MONTHLY_BUDGET_USD": "0",
         "COOKIE_DOMAIN": "localhost",
         "VITE_PUBLIC_BACKEND_URL": "http://localhost:8787",
         "VITE_PUBLIC_APP_URL": "http://localhost:3000",
@@ -290,11 +294,11 @@
       "vectorize": [
         {
           "binding": "VECTORIZE",
-          "index_name": "threads-vector-staging",
+          "index_name": "threads-vector-staging-embedding3-small-v2",
         },
         {
           "binding": "VECTORIZE_MESSAGE",
-          "index_name": "messages-vector-staging",
+          "index_name": "messages-vector-staging-embedding3-small-v2",
         },
       ],
       "limits": {
@@ -334,6 +338,7 @@
             "name": "SHARD_REGISTRY",
             "class_name": "ShardRegistry",
           },
+          { "name": "AI_SPEND_GUARD", "class_name": "AISpendGuard", "script_name": "todus-server-v1-production" },
         ],
       },
       "workflows": [
@@ -443,6 +448,7 @@
             "ShardRegistry"
           ],
         },
+        { "tag": "ai-spend-guard-v1", "new_sqlite_classes": ["AISpendGuard"] },
       ],
       "observability": {
         "enabled": true,
@@ -456,6 +462,8 @@
       ],
       "vars": {
         "NODE_ENV": "development",
+        "AI_DAILY_BUDGET_USD": "20",
+        "AI_MONTHLY_BUDGET_USD": "50",
         "COOKIE_DOMAIN": "todus.app",
         "VITE_PUBLIC_BACKEND_URL": "https://api.todus.app",
         "VITE_PUBLIC_APP_URL": "https://todus.app",
@@ -546,11 +554,11 @@
       "vectorize": [
         {
           "binding": "VECTORIZE",
-          "index_name": "threads-vector",
+          "index_name": "threads-vector-embedding3-small-v2",
         },
         {
           "binding": "VECTORIZE_MESSAGE",
-          "index_name": "messages-vector",
+          "index_name": "messages-vector-embedding3-small-v2",
         },
       ],
       "observability": {
@@ -597,6 +605,7 @@
             "name": "SHARD_REGISTRY",
             "class_name": "ShardRegistry",
           },
+          { "name": "AI_SPEND_GUARD", "class_name": "AISpendGuard" },
         ],
       },
       "workflows": [
@@ -654,9 +663,12 @@
             "ShardRegistry",
           ],
         },
+        { "tag": "ai-spend-guard-v1", "new_sqlite_classes": ["AISpendGuard"] },
       ],
       "vars": {
         "NODE_ENV": "production",
+        "AI_DAILY_BUDGET_USD": "20",
+        "AI_MONTHLY_BUDGET_USD": "50",
         "COOKIE_DOMAIN": "todus.app",
         "VITE_PUBLIC_BACKEND_URL": "https://api.todus.app",
         "VITE_PUBLIC_APP_URL": "https://todus.app",

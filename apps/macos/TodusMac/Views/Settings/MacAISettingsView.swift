@@ -496,16 +496,10 @@ struct MacAISettingsView: View {
                         .foregroundStyle(MacTheme.textPrimary)
                     Spacer()
                     Picker("", selection: $ai.selectedModel) {
-                        Text("GPT-5.4").tag("openai/gpt-5.4")
-                        Text("GPT-5.4 Mini").tag("openai/gpt-5.4-mini")
-                        Text("GPT-5.4 Chat").tag("openai/gpt-5.4-chat")
-                        Text("GPT-5.4 Nano").tag("openai/gpt-5.4-nano")
-                        Text("Claude Sonnet 4.5").tag("anthropic/claude-sonnet-4-5")
-                        Text("Claude Haiku 4.5").tag("anthropic/claude-haiku-4-5")
-                        Text("Kimi K2.5").tag("moonshotai/kimi-k2.5")
-                        Text("Gemini 3.1 Pro").tag("google/gemini-3.1-pro-preview")
-                        Text("Gemini 3.1 Flash Lite").tag("google/gemini-3.1-flash-lite-preview")
-                        Text("Gemini 3 Flash").tag("google/gemini-3-flash-preview")
+                        ForEach(MacAIChatService.cloudModels.indices, id: \.self) { index in
+                            let model = MacAIChatService.cloudModels[index]
+                            Text(model.name).tag(model.id)
+                        }
                     }
                     .pickerStyle(.menu)
                     .frame(minWidth: 120)

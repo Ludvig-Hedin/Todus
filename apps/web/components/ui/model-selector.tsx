@@ -18,48 +18,31 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useOllamaModels, useOllamaStatus } from '@/hooks/use-ollama';
+import { normalizeAISelection } from '@/lib/ai-models';
+import { AI_TEXT_MODELS, DEFAULT_AI_MODEL } from '@zero/shared';
 import { useSettings } from '@/hooks/use-settings';
 import { useTRPC } from '@/providers/query-provider';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import { Bot, Cloud, CircleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 
-// Curated model lists per cloud provider
+// The same cloud catalog is used by web, iOS and macOS.
+const commonModels = AI_TEXT_MODELS.map((model) => ({ id: model.id, label: model.name }));
 const CLOUD_MODELS: Record<string, { id: string; label: string }[]> = {
-  openai: [
-    { id: 'gpt-4o', label: 'GPT-4o' },
-    { id: 'gpt-4o-mini', label: 'GPT-4o Mini' },
-    { id: 'gpt-4.1', label: 'GPT-4.1' },
-    { id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini' },
-    { id: 'o4-mini', label: 'o4-mini' },
-  ],
-  anthropic: [
-    { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4' },
-    { id: 'claude-3-5-sonnet-latest', label: 'Claude 3.5 Sonnet' },
-    { id: 'claude-3-5-haiku-latest', label: 'Claude 3.5 Haiku' },
-  ],
-  google: [
-    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-  ],
-  groq: [
-    { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B' },
-    { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B' },
-    { id: 'mixtral-8x7b-32768', label: 'Mixtral 8x7B' },
-  ],
+  openai: commonModels.filter((model) => model.id.startsWith('openai/')),
+  anthropic: commonModels.filter((model) => model.id.startsWith('anthropic/')),
+  openrouter: commonModels,
 };
 
-const PROVIDER_LABELS: Record<string, string> = {
+const PROVIDER_LABELS = {
   auto: 'Auto',
   openai: 'OpenAI',
   anthropic: 'Anthropic',
-  google: 'Google',
-  groq: 'Groq',
   openrouter: 'OpenRouter',
   ollama: 'Ollama',
-};
+} as const;
 
 type AIProvider = keyof typeof PROVIDER_LABELS;
 
@@ -78,22 +61,41 @@ export function ModelSelector({ className, variant = 'compact', onModelChange }:
 
   // Local state mirrors settings, updated optimistically.
   // Note: useSettings returns { settings: { ... } } — access via settings?.settings
-  const [provider, setProvider] = useState<AIProvider>(
-    (settings?.settings?.aiProvider as AIProvider | undefined) ?? 'auto',
+  const initialSelection = normalizeAISelection(
+    settings?.settings?.aiProvider,
+    settings?.settings?.aiModel,
   );
-  const [modelId, setModelId] = useState<string>(settings?.settings?.aiModel ?? '');
+  const [provider, setProvider] = useState<AIProvider>(initialSelection.provider);
+  const [modelId, setModelId] = useState<string>(initialSelection.modelId);
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const selectionRequest = useRef(0);
   const ollamaBaseUrl = settings?.settings?.ollamaBaseUrl ?? 'http://localhost:11434';
+
+  useEffect(() => () => {
+    selectionRequest.current += 1;
+  }, []);
 
   // Sync from settings when they load/change
   useEffect(() => {
-    if (settings?.settings?.aiProvider) setProvider(settings.settings.aiProvider);
-    if (settings?.settings?.aiModel !== undefined) setModelId(settings.settings.aiModel);
+    const selection = normalizeAISelection(
+      settings?.settings?.aiProvider,
+      settings?.settings?.aiModel,
+    );
+    setProvider(selection.provider);
+    setModelId(selection.modelId);
   }, [settings?.settings?.aiProvider, settings?.settings?.aiModel]);
 
-  // Ollama-specific hooks — only active when provider is 'ollama'
+  // Discover when the menu opens, including the first switch from a cloud model.
   const isOllamaSelected = provider === 'ollama';
-  const { data: ollamaOnline } = useOllamaStatus(ollamaBaseUrl, isOllamaSelected);
-  const { data: ollamaModels } = useOllamaModels(ollamaBaseUrl, isOllamaSelected && ollamaOnline === true);
+  const discoverOllama = isOllamaSelected || isMenuOpen;
+  const { data: ollamaOnline, refetch: refetchOllamaStatus } = useOllamaStatus(
+    ollamaBaseUrl,
+    discoverOllama,
+  );
+  const { data: ollamaModels, refetch: refetchOllamaModels } = useOllamaModels(
+    ollamaBaseUrl,
+    discoverOllama && ollamaOnline === true,
+  );
 
   // Save settings mutation
   const saveSettings = useMutation(
@@ -105,32 +107,52 @@ export function ModelSelector({ className, variant = 'compact', onModelChange }:
   );
 
   const handleProviderChange = useCallback(
-    (newProvider: AIProvider) => {
+    async (newProvider: AIProvider) => {
+      const request = ++selectionRequest.current;
       if (newProvider === 'ollama') {
-        const firstOllamaModel = ollamaModels?.[0]?.name;
+        // A fast selection can beat discovery. Refetch works even while the
+        // menu-closing render disables the query; keep the current choice until ready.
+        const status = await refetchOllamaStatus();
+        if (request !== selectionRequest.current) return;
+        if (status.data !== true) {
+          toast.error('Ollama is offline');
+          return;
+        }
+        const models = await refetchOllamaModels();
+        if (request !== selectionRequest.current) return;
+        if (models.error) {
+          toast.error('Ollama is offline');
+          return;
+        }
+        const firstOllamaModel = models.data?.[0]?.name;
         if (!firstOllamaModel) {
           toast.error('Install an Ollama model before selecting Ollama.');
           return;
         }
         setProvider(newProvider);
         setModelId(firstOllamaModel);
-        saveSettings.mutate({ aiProvider: newProvider as any, aiModel: firstOllamaModel });
+        saveSettings.mutate({ aiProvider: newProvider, aiModel: firstOllamaModel });
         onModelChange?.(newProvider, firstOllamaModel);
         return;
       }
 
       setProvider(newProvider);
-      // Reset model when switching providers (each provider has different models)
-      const newModelId = '';
+      const newModelId =
+        newProvider === 'auto'
+          ? ''
+          : newProvider === 'openai'
+            ? 'openai/gpt-6-luna'
+            : DEFAULT_AI_MODEL;
       setModelId(newModelId);
-      saveSettings.mutate({ aiProvider: newProvider as any, aiModel: newModelId });
+      saveSettings.mutate({ aiProvider: newProvider, aiModel: newModelId });
       onModelChange?.(newProvider, newModelId);
     },
-    [ollamaModels, onModelChange, saveSettings],
+    [refetchOllamaStatus, refetchOllamaModels, onModelChange, saveSettings],
   );
 
   const handleModelChange = useCallback(
     (newModelId: string) => {
+      selectionRequest.current += 1;
       setModelId(newModelId);
       saveSettings.mutate({ aiModel: newModelId });
       onModelChange?.(provider, newModelId);
@@ -157,19 +179,28 @@ export function ModelSelector({ className, variant = 'compact', onModelChange }:
       <div className={cn('flex items-center gap-1', className)}>
         {/* Combined provider + model selector as a single compact dropdown */}
         <Select
-          value={provider === 'auto' ? 'auto' : `${provider}:${modelId}`}
+          onOpenChange={setIsMenuOpen}
+          value={
+            provider === 'auto'
+              ? 'auto'
+              : `${provider === 'openrouter' ? modelId.split('/')[0] : provider}:${modelId}`
+          }
           onValueChange={(value) => {
             if (value === 'auto') {
-              handleProviderChange('auto');
+              void handleProviderChange('auto');
               return;
             }
             const [newProvider, ...rest] = value.split(':');
             const newModel = rest.join(':'); // Model IDs can contain colons (e.g., ollama tags)
-            const nextProvider = newProvider as AIProvider;
+            const nextProvider =
+              provider === 'openrouter' && newProvider !== 'ollama'
+                ? 'openrouter'
+                : (newProvider as AIProvider);
             if (nextProvider !== provider) {
+              selectionRequest.current += 1;
               setProvider(nextProvider);
               setModelId(newModel);
-              saveSettings.mutate({ aiProvider: nextProvider as any, aiModel: newModel });
+              saveSettings.mutate({ aiProvider: nextProvider, aiModel: newModel });
               onModelChange?.(nextProvider, newModel);
             } else {
               handleModelChange(newModel);
@@ -201,10 +232,10 @@ export function ModelSelector({ className, variant = 'compact', onModelChange }:
             </SelectItem>
 
             {/* Cloud providers with their models */}
-            {Object.entries(CLOUD_MODELS).map(([provKey, models]) => (
+            {Object.entries(CLOUD_MODELS).filter(([key]) => key !== 'openrouter').map(([provKey, models]) => (
               <SelectGroup key={provKey}>
                 <SelectLabel className="text-xs text-muted-foreground">
-                  {PROVIDER_LABELS[provKey]}
+                  {PROVIDER_LABELS[provKey as AIProvider]}
                 </SelectLabel>
                 {models.map((m) => (
                   <SelectItem key={`${provKey}:${m.id}`} value={`${provKey}:${m.id}`}>
@@ -261,7 +292,11 @@ export function ModelSelector({ className, variant = 'compact', onModelChange }:
         <label id="ai-provider-label" className="text-sm font-medium">
           AI Provider
         </label>
-        <Select value={provider} onValueChange={handleProviderChange}>
+        <Select
+          value={provider}
+          onOpenChange={setIsMenuOpen}
+          onValueChange={(value) => void handleProviderChange(value as AIProvider)}
+        >
           <SelectTrigger
             id="ai-provider-select"
             aria-labelledby="ai-provider-label ai-provider-select"
@@ -304,12 +339,7 @@ export function ModelSelector({ className, variant = 'compact', onModelChange }:
               <SelectValue placeholder="Select model" />
             </SelectTrigger>
             <SelectContent>
-              {provider === 'openrouter' ? (
-                <div className="px-2 py-1.5 text-xs text-muted-foreground">
-                  Select a model from the dropdown when available, or use a saved model ID such as
-                  <span className="font-mono"> openai/gpt-4o</span>.
-                </div>
-              ) : availableModels.length > 0 ? (
+              {availableModels.length > 0 ? (
                 availableModels.map((m) => (
                   <SelectItem key={m.id} value={m.id}>
                     {m.label}

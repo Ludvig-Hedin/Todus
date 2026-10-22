@@ -8,12 +8,12 @@ import SwiftData
 /// *declarations* below are platform-neutral — only the dispatch layer
 /// differs per host. Mirrors `apps/macos/.../VoiceToolRegistry.swift`.
 ///
-/// Returning a JSON string keeps the contract identical to Gemini Live's
-/// expected `toolResponse.functionResponses[].response.result` shape.
+/// Results are JSON strings; the realtime adapter wraps them in OpenAI
+/// `conversation.item.create` function_call_output events.
 @MainActor
 protocol VoiceToolExecutor: AnyObject {
     /// Execute a tool call by name. Implementations must always return a
-    /// JSON string — never throw — so Gemini Live doesn't hang waiting for
+    /// JSON string — never throw — so the voice model doesn't hang waiting for
     /// a response. Failures should be encoded as `{"success":false,"message":...}`.
     func executeVoiceTool(name: String, argumentsJSON: String) async -> String
 }
@@ -35,13 +35,12 @@ enum VoiceToolName: String {
 /// service (already wired through tRPC), one local-only `get_time` tool
 /// answers without a round-trip.
 ///
-/// Tool list intentionally short: every tool call adds a turn to the Gemini
-/// Live session, and Gemini's tool-routing latency is sensitive to the
-/// number of declarations. Add more tools only when the user asks for them.
+/// Keep the tool list short: every tool call adds a model turn to the voice
+/// session and increases cost and latency. Add more tools only when the user asks for them.
 enum VoiceToolRegistry {
 
-    /// Gemini Live `setup.tools[0].functionDeclarations` payload.
-    /// Schema follows the OpenAPI subset Gemini accepts (string / object /
+    /// Provider-neutral declarations; OpenAIRealtimeProvider adds type:function.
+    /// Schema uses JSON Schema primitives (string / object /
     /// enum). Keep parameter names and enum values byte-identical to the
     /// existing text-chat tool definitions so a future merger is trivial.
     static var declarations: [[String: Any]] {

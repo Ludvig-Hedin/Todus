@@ -33,7 +33,7 @@ final class AudioPlayerManager: @unchecked Sendable {
 
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
-    /// Gemini Live returns PCM16 at 24kHz mono.
+    /// OpenAI Realtime returns PCM16 at 24kHz mono.
     private let outputFormat: AVAudioFormat
     /// Serial queue for thread-safe buffer scheduling and state access.
     private let audioQueue = DispatchQueue(label: "com.todus.audioPlayer", qos: .userInteractive)
@@ -42,6 +42,7 @@ final class AudioPlayerManager: @unchecked Sendable {
     private var _isPlaying: Bool { scheduledBufferCount > 0 }
     /// Tracks how many buffers are scheduled so we know when playback naturally finishes.
     private var scheduledBufferCount = 0
+    private var playbackGeneration = 0
     private var isEngineRunning = false
 
     init?(sampleRate: Double = 24000, channels: AVAudioChannelCount = 1) {
@@ -76,6 +77,7 @@ final class AudioPlayerManager: @unchecked Sendable {
     func stop() {
         audioQueue.async { [weak self] in
             guard let self else { return }
+            self.playbackGeneration &+= 1
             self.playerNode.stop()
             // Reset the buffer count first so the derived `_isPlaying` flips to false
             // before any observer reads it during teardown.
@@ -134,16 +136,18 @@ final class AudioPlayerManager: @unchecked Sendable {
         data.withUnsafeBytes { rawPtr in
             guard let srcPtr = rawPtr.baseAddress else { return }
             if let dst = buffer.int16ChannelData?[0] {
-                memcpy(dst, srcPtr, data.count)
+                memcpy(dst, srcPtr, Int(frameCount) * bytesPerFrame)
             }
         }
 
         scheduledBufferCount += 1
+        let generation = playbackGeneration
         playerNode.scheduleBuffer(buffer) { [weak self] in
             // Callback fires on an internal AVAudioEngine thread — guard before dispatching
             // so `self` is a strong let constant when captured by the audioQueue closure.
             guard let self else { return }
             self.audioQueue.async {
+                guard self.playbackGeneration == generation else { return }
                 // `_isPlaying` is now derived from `scheduledBufferCount`, so just
                 // decrementing the counter is enough — no separate flag to maintain.
                 self.scheduledBufferCount = max(0, self.scheduledBufferCount - 1)

@@ -8,6 +8,13 @@ import {
   appendResponseMessages,
 } from 'ai';
 import {
+  resolveModelId,
+  resolveAutoModelConfig,
+  resolveModelFromSettings,
+  isLocalInference,
+  type AIProvider,
+} from '../lib/ai-model-resolver';
+import {
   connectionToDriver,
   findLegacyConnectionById,
   isMissingConnectionColorError,
@@ -17,32 +24,33 @@ import {
   GmailSearchAssistantSystemPrompt,
   AiChatPrompt,
 } from '../lib/prompts';
+import { estimateLLMCost, logAIUsage, measureStreamTiming } from '../lib/ai-observability';
+import { resolveTaskModel, taskGenerationOptions } from '../lib/ai-model-policy';
 import { type Connection, type ConnectionContext, type WSMessage } from 'agents';
+import { buildChatMessages, toTrimmedCoreMessages } from '../lib/chat-context';
 import { EPrompts, type IOutgoingMessage, type ParsedMessage } from '../types';
 import type { IGetThreadResponse, MailManager } from '../lib/driver/types';
-import { resolveModel, resolveModelId, resolveAutoModelConfig, resolveModelFromSettings, isLocalInference, type AIProvider } from '../lib/ai-model-resolver';
-import { hasAiCredits, trackAiUsage } from '../lib/billing';
-import { buildChatMessages, toTrimmedCoreMessages } from '../lib/chat-context';
-import { estimateLLMCost, logAIUsage, measureStreamTiming } from '../lib/ai-observability';
-import type { UserSettings } from '../lib/schemas';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createSimpleAuth, type SimpleAuth } from '../lib/auth';
+import { hasAiCredits, trackAiUsage } from '../lib/billing';
 import { buildAIProfilePrompt } from '../lib/ai-profile';
 import type { CreateDraftData } from '../lib/schemas';
 import { FOLDERS, parseHeaders } from '../lib/utils';
-import { RpcTarget } from 'cloudflare:workers';
 import { AIChatAgent } from 'agents/ai-chat-agent';
+import { shortAiSummary } from '../lib/ai-summary';
+import type { UserSettings } from '../lib/schemas';
 import { tools as authTools } from './agent/tools';
 import { processToolCalls } from './agent/utils';
 import type { Message as ChatMessage } from 'ai';
 import { getZeroDB } from '../lib/server-utils';
+import { RpcTarget } from 'cloudflare:workers';
 import { getPromptName } from '../pipelines';
+import { env, type ZeroEnv } from '../env';
 import { connection } from '../db/schema';
 import { getPrompt } from '../lib/brain';
 import { and, eq } from 'drizzle-orm';
 import { McpAgent } from 'agents/mcp';
 import { createDb } from '../db';
-import { env, type ZeroEnv } from '../env';
 import { z } from 'zod';
 
 const decoder = new TextDecoder();
@@ -379,8 +387,12 @@ export class ZeroAgent extends AIChatAgent<ZeroEnv> {
         const userIdPromise = this.getUserId();
         const settingsPromise = userIdPromise.then(() => this.getCachedUserSettings());
 
-        const [resolvedAuthTools, basePrompt, userSettings, billingUserId] =
-          await Promise.all([authTools(connectionId), promptPromise, settingsPromise, userIdPromise]);
+        const [resolvedAuthTools, basePrompt, userSettings, billingUserId] = await Promise.all([
+          authTools(connectionId),
+          promptPromise,
+          settingsPromise,
+          userIdPromise,
+        ]);
 
         const sharedAIProfilePrompt = buildAIProfilePrompt(userSettings);
 
@@ -389,6 +401,7 @@ export class ZeroAgent extends AIChatAgent<ZeroEnv> {
           buildGmailSearchQuery: buildGmailSearchQuery(
             () => Promise.resolve(sharedAIProfilePrompt),
             userSettings,
+            billingUserId ?? undefined,
           ),
         };
         const processedMessages = await processToolCalls(
@@ -459,7 +472,12 @@ export class ZeroAgent extends AIChatAgent<ZeroEnv> {
               (finishEvent as any).experimental_providerMetadata;
             const cacheCreate = provMeta?.anthropic?.cacheCreationInputTokens ?? 0;
             const cacheRead = provMeta?.anthropic?.cacheReadInputTokens ?? 0;
-            if (!skipBilling && billingUserId && usage && (usage.promptTokens || usage.completionTokens)) {
+            if (
+              !skipBilling &&
+              billingUserId &&
+              usage &&
+              (usage.promptTokens || usage.completionTokens)
+            ) {
               this.ctx.waitUntil(
                 Promise.all([
                   trackAiUsage({
@@ -497,7 +515,8 @@ export class ZeroAgent extends AIChatAgent<ZeroEnv> {
         };
 
         const result = streamText({
-          model: resolveModelFromSettings(userSettings, env),
+          model: resolveModelFromSettings(userSettings, env, billingUserId ?? undefined),
+          ...taskGenerationOptions('chat'),
           messages: chatMessages,
           tools,
           onFinish: wrappedOnFinish,
@@ -896,37 +915,20 @@ export class ZeroAgent extends AIChatAgent<ZeroEnv> {
   }
 
   async buildGmailSearchQuery(query: string) {
+    const userId = await this.getUserId();
+    if (!userId) throw new Error('AI_USER_REQUIRED');
     const [settings, sharedAIProfilePrompt] = await Promise.all([
       this.getCachedUserSettings(),
       this.getSharedAIProfilePrompt(this.name),
     ]);
-    const resolvedModelId = resolveModelId({
-      provider: (settings?.aiProvider ?? 'auto') as AIProvider,
-      modelId: settings?.aiModel ?? '',
-      ollamaBaseUrl: settings?.ollamaBaseUrl ?? 'http://localhost:11434',
-      env,
-    });
     const result = await generateText({
-      model: resolveModelFromSettings(settings, env),
+      model: resolveTaskModel('search', userId, settings),
+      ...taskGenerationOptions('search'),
       system: sharedAIProfilePrompt
         ? `${sharedAIProfilePrompt}\n\n${GmailSearchAssistantSystemPrompt()}`
         : GmailSearchAssistantSystemPrompt(),
       prompt: query,
     });
-    // Track AI usage for the search-query helper (background AI call — no
-    // pre-check; users shouldn't see search silently fail because their chat
-    // credits are out).
-    const userId = await this.getUserId();
-    if (userId && result.usage) {
-      this.ctx.waitUntil(
-        trackAiUsage({
-          userId,
-          model: resolvedModelId,
-          inputTokens: result.usage.promptTokens ?? 0,
-          outputTokens: result.usage.completionTokens ?? 0,
-        }).catch((error) => console.error('[ZeroAgent] track buildGmailSearchQuery failed', error)),
-      );
-    }
     return result.text;
   }
 
@@ -1490,7 +1492,8 @@ export class ZeroMCP extends McpAgent<ZeroEnv, {}, { userId: string }> {
       async (s) => {
         const sharedAIProfilePrompt = await this.getSharedAIProfilePrompt();
         const result = await generateText({
-          model: resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env }),
+          model: resolveTaskModel('search', this.props.userId),
+          ...taskGenerationOptions('search'),
           system: sharedAIProfilePrompt
             ? `${sharedAIProfilePrompt}\n\n${GmailSearchAssistantSystemPrompt()}`
             : GmailSearchAssistantSystemPrompt(),
@@ -1584,9 +1587,7 @@ export class ZeroMCP extends McpAgent<ZeroEnv, {}, { userId: string }> {
         const response = await env.VECTORIZE.getByIds([s.threadId]);
         if (response.length && response?.[0]?.metadata?.['summary']) {
           const content = response[0].metadata['summary'] as string;
-          const shortResponse = await env.AI.run('@cf/facebook/bart-large-cnn', {
-            input_text: content,
-          });
+          const shortResponse = await shortAiSummary(content, this.props.userId);
           return {
             content: [
               ...initialResponse,
@@ -1600,7 +1601,7 @@ export class ZeroMCP extends McpAgent<ZeroEnv, {}, { userId: string }> {
               },
               {
                 type: 'text',
-                text: `Short Summary: ${shortResponse.summary}`,
+                text: `Short Summary: ${shortResponse}`,
               },
             ],
           };
@@ -1833,6 +1834,7 @@ export class ZeroMCP extends McpAgent<ZeroEnv, {}, { userId: string }> {
 const buildGmailSearchQuery = (
   getSharedAIProfilePrompt: () => Promise<string>,
   userSettings?: UserSettings,
+  userId?: string,
 ) =>
   tool({
     description: 'Build a Gmail search query',
@@ -1842,7 +1844,8 @@ const buildGmailSearchQuery = (
     execute: async ({ query }) => {
       const sharedAIProfilePrompt = await getSharedAIProfilePrompt();
       const result = await generateObject({
-        model: resolveModelFromSettings(userSettings, env),
+        model: resolveTaskModel('search', userId, userSettings),
+        ...taskGenerationOptions('search'),
         system: sharedAIProfilePrompt
           ? `${sharedAIProfilePrompt}\n\n${GmailSearchAssistantSystemPrompt()}`
           : GmailSearchAssistantSystemPrompt(),

@@ -279,16 +279,17 @@ recallWebhookRouter.post('/', async (c) => {
                     .join('\n');
 
                   const { generateText } = await import('ai');
-                  const { openai } = await import('@ai-sdk/openai');
+                  const { resolveTaskModel, taskGenerationOptions } = await import('../lib/ai-model-policy');
 
                   const langHint =
                     integration.summaryLanguage !== 'en'
                       ? ` Respond in ${integration.summaryLanguage}.`
                       : '';
 
-                  const model = openai(env.OPENAI_MINI_MODEL || 'gpt-4o-mini');
+                  const model = resolveTaskModel('meeting', meetingRow.userId);
                   const result = await generateText({
                     model,
+                    ...taskGenerationOptions('meeting'),
                     system: `You are a meeting analyst. Given a meeting transcript, produce:
 1. A concise summary (3-6 sentences) covering the key discussion points and decisions.
 2. A JSON array of action items, each with: { "description": string, "owner": string (speaker name or "Unassigned"), "dueDate": string | null }.

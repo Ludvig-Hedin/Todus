@@ -38,6 +38,7 @@ drift, broken relative links, empty lifecycle folders).
 | Doc | Covers |
 |-----|--------|
 | [../PRODUCT.md](../PRODUCT.md) | Existing product and native design context for audits |
+| [plans/doing/2026-10-22-ai-modernization.md](plans/doing/2026-10-22-ai-modernization.md) | Approved AI model/spend migration, local implementation limits, embedding cutover prerequisites and separate production-use audit findings |
 | [audits/native-readiness-notion-mail-2026-09-06.md](audits/native-readiness-notion-mail-2026-09-06.md) | Native parity, Notion Mail comparison, repaired bugs and daily-use acceptance gaps |
 | [ios-followup-tasks.md](ios-followup-tasks.md) | Agent-ready specs for the iOS follow-up work from the 2026-07-07/08 triple audit |
 | [testflight-checklist.md](testflight-checklist.md) | TestFlight submission checklist |

@@ -63,6 +63,7 @@ bun user-tasks:check --write-readme  # regenerate the table below
 | 0005 | P1 | auth | [Create the native Google OAuth client and redirect URIs](tasks/open/0005-create-the-native-google-oauth-client-and-redirect-uris.md) | 4 |
 | 0006 | P1 | infra | [Set the backend and native environment values for the target deploy](tasks/open/0006-set-the-backend-and-native-environment-values-for-the-target.md) | 4 |
 | 0007 | P1 | apps | [Upload the iOS and macOS internal archives and verify testers can sign in](tasks/open/0007-upload-the-ios-and-macos-internal-archives-and-verify-tester.md) | 3 |
+| 0014 | P1 | infra | [Prepare provider budgets and embedding indexes before AI migration release](tasks/open/0014-ai-migration-live-acceptance.md) | 8 |
 | 0008 | P2 | analytics | [Provide production analytics, Intercom and Sentry keys](tasks/open/0008-provide-production-analytics-intercom-and-sentry-keys.md) | 4 |
 | 0009 | P3 | apps | [Set up the Android signing keystore and Play Console tracks](tasks/open/0009-set-up-the-android-signing-keystore-and-play-console-tracks.md) | 3 |
 

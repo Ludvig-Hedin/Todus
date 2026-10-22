@@ -1,6 +1,19 @@
 import Foundation
 
 struct AppConfiguration: Sendable {
+    /// Cloud text choices shared with web and macOS. Local model choices stay separate.
+    static let aiTextModels: [(id: String, name: String, subtitle: String)] = [
+        ("openai/gpt-6-luna", "GPT-6 Luna", "OpenAI · Fast & cheap"),
+        ("anthropic/claude-haiku-5-5", "Claude Haiku 5.5", "Anthropic · Fast"),
+        ("openai/gpt-6.1-sol", "GPT-6.1 Sol", "OpenAI · Flagship"),
+    ]
+    static let defaultAIModel = "anthropic/claude-haiku-5-5"
+
+    static func normalizedCloudModel(_ model: String) -> String {
+        aiTextModels.first { $0.id == model || $0.id.split(separator: "/").last.map(String.init) == model }?.id
+            ?? defaultAIModel
+    }
+
     /// The unified backend URL (Cloudflare Workers with Better-Auth + TRPC)
     let backendURL: URL?
 
@@ -73,11 +86,14 @@ struct AppConfiguration: Sendable {
         let syncPath = plist["SYNC_FUNCTION_PATH"] as? String ?? "syncTasks"
         let upgradePath = plist["UPGRADE_FUNCTION_PATH"] as? String ?? "upgradeAnonymousUser"
         let chatPath = plist["CHAT_FUNCTION_PATH"] as? String ?? "chatAI"
-        let primaryModel = plist["PRIMARY_MODEL"] as? String ?? "openai/gpt-5.4-mini"
-        let fallbacks = (plist["FALLBACK_MODELS"] as? String ?? "google/gemini-3-flash-preview,openai/gpt-5.4-chat,moonshotai/kimi-k2.5,anthropic/claude-haiku-4-5")
+        let primaryModel = normalizedCloudModel(plist["PRIMARY_MODEL"] as? String ?? defaultAIModel)
+        let fallbacks = (plist["FALLBACK_MODELS"] as? String ?? "openai/gpt-6-luna,openai/gpt-6.1-sol")
             .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .map { normalizedCloudModel($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { $0 != primaryModel }
+            .reduce(into: [String]()) { models, model in
+                if !models.contains(model) { models.append(model) }
+            }
 
         return AppConfiguration(
             backendURL: backendURL,
@@ -100,13 +116,8 @@ struct AppConfiguration: Sendable {
         syncFunctionPath: "syncTasks",
         upgradeFunctionPath: "upgradeAnonymousUser",
         chatFunctionPath: "chatAI",
-        primaryModel: "openai/gpt-5.4-mini",
-        fallbackModels: [
-            "google/gemini-3-flash-preview",
-            "openai/gpt-5.4-chat",
-            "moonshotai/kimi-k2.5",
-            "anthropic/claude-haiku-4-5"
-        ]
+        primaryModel: defaultAIModel,
+        fallbackModels: ["openai/gpt-6-luna", "openai/gpt-6.1-sol"]
     )
 
     var hasRemoteBackend: Bool {

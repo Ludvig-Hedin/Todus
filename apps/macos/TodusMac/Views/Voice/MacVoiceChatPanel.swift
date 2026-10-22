@@ -51,7 +51,7 @@ final class MacVoiceChatViewModel {
     init(tokenService: VoiceTokenService, chatService: MacAIChatService) {
         self.tokenService = tokenService
         self.chatService = chatService
-        self.provider = GeminiLiveProvider()
+        self.provider = OpenAIRealtimeProvider()
         self.audioPlayer = AudioPlayerManager(sampleRate: 24000)
     }
 
@@ -85,7 +85,7 @@ final class MacVoiceChatViewModel {
                 customInstructions: chatService.customInstructions
             )
 
-            let config = VoiceSessionConfig.geminiDefault(
+            let config = VoiceSessionConfig.realtimeDefault(
                 systemInstruction: systemPrompt
             )
             try await provider.connect(endpoint: wsURL, authToken: authToken, config: config)
@@ -168,6 +168,10 @@ final class MacVoiceChatViewModel {
         switch event {
         case .connectionStateChanged(let state):
             connectionState = state
+        case .playbackInterrupted:
+            audioPlayer?.stop()
+            isAssistantSpeaking = false
+
         case .audioReceived(let data):
             audioPlayer?.enqueue(data)
             isAssistantSpeaking = true
@@ -180,7 +184,7 @@ final class MacVoiceChatViewModel {
             }
         case .toolCallReceived(let id, let name, _):
             // Tool calls aren't wired to macOS yet — return a deterministic "unsupported"
-            // result so Gemini doesn't hang waiting for a response.
+            // result so the model doesn't hang waiting for a response.
             Task {
                 try? await self.provider.sendToolResponse(
                     id: id, name: name,
@@ -480,7 +484,7 @@ struct MacVoiceChatPanel: View {
                 Text("Live Voice")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
-                Text(VoiceModelCatalog.gemini31FlashLiveDisplayName)
+                Text(VoiceModelCatalog.realtimeMiniDisplayName)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
             }

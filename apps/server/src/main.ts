@@ -51,6 +51,7 @@ import { routeAgentRequest } from 'agents';
 import type { HonoContext } from './ctx';
 import { createDb, type DB } from './db';
 import { aiRouter } from './routes/ai';
+export { AISpendGuard } from './lib/ai-budget-guard';
 import { appRouter } from './trpc';
 import { cors } from 'hono/cors';
 import { Hono } from 'hono';

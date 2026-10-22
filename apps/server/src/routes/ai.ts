@@ -19,7 +19,11 @@ import { getSharedAIProfilePromptForUser } from '../lib/ai-profile';
 import { getSecondBrainDigest } from '../lib/assistant-digest';
 import { hasAiCredits, trackAiUsage } from '../lib/billing';
 import { serializedFileSchema } from '../lib/schemas';
-import { perplexity } from '@ai-sdk/perplexity';
+import { completionResponse } from '../lib/ai-chat-compat';
+import { tavilySearch, tavilySearchContext } from '../lib/tavily-search';
+import { normalizeAITextModel } from '@zero/shared';
+import { taskGenerationOptions } from '../lib/ai-model-policy';
+import { relayVoice } from '../lib/ai-voice-relay';
 import type { HonoContext } from '../ctx';
 import { tools } from './agent/tools';
 import { generateText } from 'ai';
@@ -62,7 +66,7 @@ const trustedOrigins = new Set(
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Web Search — heuristic detection + Perplexity search + source injection
+// Web Search — heuristic detection + Tavily search + source injection
 // ─────────────────────────────────────────────────────────────────────────────
 
 interface WebSearchSource {
@@ -80,33 +84,6 @@ type OpenRouterChatResponse = {
   [key: string]: unknown;
 };
 
-type ProviderMetadataResult = {
-  experimental_providerMetadata?: {
-    perplexity?: {
-      citations?: string[];
-    };
-  };
-};
-
-type GeminiClientTurn = {
-  parts?: Array<{
-    text?: unknown;
-  }>;
-};
-
-type GeminiClientFrame = {
-  realtimeInput?: {
-    audio?: { data?: unknown };
-    media?: { data?: unknown };
-  };
-  clientContent?: {
-    turns?: GeminiClientTurn[];
-  };
-};
-
-/** Heuristic: does this user message likely need current web information?
- *  Two-tier check: time-sensitive keywords trigger immediately,
- *  factual questions only trigger if they don't look like task/email/calendar commands. */
 function shouldSearchWeb(content: string): boolean {
   // Skip search for obvious task/email/calendar management commands
   const taskPatterns =
@@ -132,102 +109,10 @@ function shouldSearchWeb(content: string): boolean {
   return false;
 }
 
-/** Call Tavily Search API and return structured sources + a summary context string.
- *  Tavily is preferred: it's a pure search API (faster, cheaper, returns real snippets).
- *  Falls back to Perplexity sonar if no TAVILY_API_KEY is configured. */
-async function performWebSearch(
-  query: string,
-  env: { TAVILY_API_KEY?: string; PERPLEXITY_API_KEY?: string },
-): Promise<{ text: string; sources: WebSearchSource[] }> {
-  if (env.TAVILY_API_KEY) {
-    return searchWithTavily(query, env.TAVILY_API_KEY);
-  }
-  if (env.PERPLEXITY_API_KEY) {
-    return searchWithPerplexity(query);
-  }
-  // Neither key configured — return empty (AI will answer from its own knowledge)
-  return { text: '', sources: [] };
-}
-
-/** Tavily: fast structured search, returns title + url + content snippet per result. */
-async function searchWithTavily(
-  query: string,
-  apiKey: string,
-): Promise<{ text: string; sources: WebSearchSource[] }> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 8000);
-
-  let response: Response;
-  try {
-    response = await fetch('https://api.tavily.com/search', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        api_key: apiKey,
-        query,
-        search_depth: 'basic', // 'basic' uses 1 credit, 'advanced' uses 2
-        include_answer: true, // Tavily's own short answer — useful for the summary
-        include_raw_content: false,
-        max_results: 5,
-      }),
-      signal: controller.signal,
-    });
-  } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('Tavily API request timed out');
-    }
-    throw err;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-
-  if (!response.ok) {
-    throw new Error(`Tavily API error: ${response.status}`);
-  }
-
-  const data = (await response.json()) as {
-    answer?: string;
-    results?: { url: string; title: string; content: string; score: number }[];
-  };
-
-  const sources: WebSearchSource[] = (data.results ?? []).map((r) => ({
-    url: r.url,
-    title: r.title,
-    snippet: r.content?.slice(0, 300) ?? '', // Cap snippet length
-  }));
-
-  // Use Tavily's concise answer as the summary injected into the LLM prompt
-  const text = data.answer ?? '';
-  return { text, sources };
-}
-
-/** Perplexity sonar fallback: LLM-powered search, returns citations but no per-source snippets. */
-async function searchWithPerplexity(
-  query: string,
-): Promise<{ text: string; sources: WebSearchSource[] }> {
-  const result = await generateText({
-    model: perplexity('sonar'),
-    system: 'You are a research assistant. Provide factual, well-sourced answers.',
-    messages: [{ role: 'user', content: query }],
-    maxTokens: 1024,
-  });
-
-  // Perplexity returns citation URLs in experimental provider metadata
-  const rawCitations: string[] =
-    (result as ProviderMetadataResult).experimental_providerMetadata?.perplexity?.citations ?? [];
-  const sources: WebSearchSource[] = rawCitations.map((url: string) => ({
-    url,
-    title: (() => {
-      try {
-        return new URL(url).hostname.replace('www.', '');
-      } catch {
-        return url;
-      }
-    })(),
-    snippet: '',
-  }));
-
-  return { text: result.text, sources };
+/** Basic Tavily search shares the app's prepaid spend guard. */
+async function performWebSearch(query: string, userId: string): Promise<{ text: string; sources: WebSearchSource[] }> {
+  const result = await tavilySearch(query, userId);
+  return { text: tavilySearchContext(result), sources: result.results.map((r) => ({ url: r.url, title: r.title, snippet: r.content.slice(0, 300) })) };
 }
 
 /** Inject search results into the message array as a system message before the last user message. */
@@ -451,10 +336,9 @@ aiRouter.post('/chat', async (c) => {
   const parsed = chatRequestSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'Invalid request' }, 400);
 
-  const apiKey = env.OPENROUTER_API_SECRET ?? env.OPENROUTER_API_KEY;
-  if (!apiKey) return c.json({ error: 'AI not configured' }, 503);
 
-  const model = parsed.data.model || env.DEFAULT_MODEL || 'openai/gpt-4.1-mini';
+  if (isLocalInference({ modelId: parsed.data.model ?? '' })) return c.json({ error: 'Local models must run on this device' }, 400);
+  const model = normalizeAITextModel(parsed.data.model);
 
   // On-device requests (Ollama-routed apps/web flows, defensive coverage for any
   // local model id that leaks through from the native apps) are never billed —
@@ -465,8 +349,7 @@ aiRouter.post('/chat', async (c) => {
 
   if (!skipBilling) {
     // Pre-flight: block if the user has exhausted their AI credits.
-    // Cached read (~1ms). Fails open if the lookup itself errors — we never want
-    // a billing-cache hiccup to take chat down.
+    // Credit lookup failures stop paid work before provider admission.
     try {
       const allowed = await hasAiCredits(user.id);
       if (!allowed) {
@@ -476,7 +359,8 @@ aiRouter.post('/chat', async (c) => {
         );
       }
     } catch (error) {
-      console.error('[ai/chat] hasAiCredits check failed (allowing through)', error);
+      console.error('[ai/chat] credit check unavailable', error);
+      return c.json({ error: 'AI_CREDITS_UNAVAILABLE' }, 503);
     }
   }
 
@@ -533,7 +417,7 @@ aiRouter.post('/chat', async (c) => {
 
   // ── Web Search: detect, search, inject sources ──────────────────────────
   // Check if the user's last message would benefit from current web information.
-  // If so, call Perplexity sonar and inject results + citation instructions.
+  // If so, run one prepaid Tavily basic search and inject its sources.
   const rawLastUserMsg = parsed.data.messages.filter((m) => m.role === 'user').pop();
   const searchQuery = typeof rawLastUserMsg?.content === 'string' ? rawLastUserMsg.content : '';
   const needsSearch = !isFollowUpStep && searchQuery ? shouldSearchWeb(searchQuery) : false;
@@ -541,7 +425,7 @@ aiRouter.post('/chat', async (c) => {
 
   if (needsSearch && searchQuery) {
     try {
-      const searchResult = await performWebSearch(searchQuery, env);
+      const searchResult = await performWebSearch(searchQuery, user.id);
       searchSources = searchResult.sources;
       if (searchSources.length > 0) {
         enrichedMessages = injectSearchContext<ChatMessage>(
@@ -884,18 +768,9 @@ aiRouter.post('/chat', async (c) => {
     }
   }
 
-  const fetchUpstreamResponse = () =>
-    fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-        'HTTP-Referer': 'https://todus.app',
-        'X-Title': 'Todus AI',
-      },
-      body: JSON.stringify(upstreamRequestBody),
-      signal: upstreamAbortController.signal,
-    });
+  const fetchUpstreamResponse = () => completionResponse(
+    upstreamRequestBody, user.id, upstreamAbortController.signal,
+  );
 
   const mem0LastUserMsg = parsed.data.messages.filter((m) => m.role === 'user').pop();
   let assistantText = '';
@@ -1199,45 +1074,14 @@ aiRouter.post('/chat', async (c) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Voice WebSocket Proxy — transparent bidirectional relay to Gemini Live.
-// The Gemini API key NEVER leaves the server. Clients authenticate with their
-// normal Bearer token (same as all other API calls). The proxy forwards every
-// WebSocket message between client ↔ Gemini without inspecting or modifying
-// the payload, so all Gemini wire-protocol logic stays in the iOS provider.
+// Voice WebSocket proxy, authenticated and bounded by prepaid provider admission.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Diagnostic endpoint — checks if Gemini Live is reachable without requiring a WS upgrade.
-// Useful for confirming the API key and BidiGenerateContent endpoint are working.
+// Configuration readiness only. Diagnostics never start a paid provider session.
 aiRouter.get('/voice-ping', async (c) => {
-  const user = c.var.sessionUser;
-  if (!user) return c.json({ ok: false, error: 'Unauthorized' }, 401);
-
-  const apiKey = env.GOOGLE_GENERATIVE_AI_API_KEY;
-  if (!apiKey) return c.json({ ok: false, error: 'GOOGLE_GENERATIVE_AI_API_KEY not set' }, 503);
-
-  // Use https:// — Cloudflare Workers outbound WebSocket requires https/http scheme.
-  // Pass the API key via the x-goog-api-key header instead of a query string so it does
-  // not end up in proxy/access logs or echoed back inside upstream error bodies.
-  const geminiUrl =
-    'https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
-
-  try {
-    const resp = await fetch(geminiUrl, {
-      headers: { Upgrade: 'websocket', 'x-goog-api-key': apiKey },
-    });
-    if (resp.webSocket) {
-      resp.webSocket.accept();
-      resp.webSocket.close(1000, 'ping');
-      return c.json({ ok: true, status: 101 });
-    }
-    const body = await resp.text().catch(() => '');
-    console.error('[voice-ping] Gemini returned non-WS response', { status: resp.status, body });
-    return c.json({ ok: false, status: resp.status, body }, 502);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error('[voice-ping] fetch error', msg);
-    return c.json({ ok: false, error: msg }, 502);
-  }
+  if (!c.var.sessionUser) return c.json({ ok: false, error: 'Unauthorized' }, 401);
+  const ready = Boolean(env.OPENAI_API_KEY && env.AI_SPEND_GUARD);
+  return c.json({ ok: ready, model: 'gpt-realtime-2.1-mini' }, ready ? 200 : 503);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1306,270 +1150,8 @@ aiRouter.get('/voice/system-prompt', async (c) => {
   });
 });
 
-aiRouter.get('/voice-ws', async (c) => {
-  // Validate the upgrade header BEFORE creating a WebSocket pair — if the client didn't ask
-  // for a WebSocket, returning 101 with a webSocket would be malformed.
-  const upgradeHeader = c.req.header('Upgrade');
-  if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
-    return c.text('Expected WebSocket upgrade', 426);
-  }
+aiRouter.get('/voice-ws', relayVoice);
 
-  // Create the WebSocket pair up-front so all subsequent failure modes (auth, missing key,
-  // credits, Gemini rejecting upstream) can surface to the client as a real WS close
-  // with a descriptive reason. Returning a non-101 HTTP response here makes URLSession
-  // bubble up an opaque -1011 "bad server response" with zero context.
-  const pair = new WebSocketPair();
-  const [clientWs, serverWs] = Object.values(pair);
-  serverWs.accept();
-
-  const wsResponse = new Response(null, {
-    status: 101,
-    webSocket: clientWs,
-  } as ResponseInit & { webSocket: WebSocket });
-
-  // Helper: surface an error to the client over the WS, then close. The client parses
-  // the JSON message in its receive loop and shows a real reason. close() reasons are
-  // capped at 123 bytes by the WS spec.
-  const fail = (closeCode: number, errorTag: string, message: string) => {
-    try {
-      serverWs.send(JSON.stringify({ error: errorTag, message }));
-    } catch {
-      /* client may already have given up */
-    }
-    try {
-      serverWs.close(closeCode, message.slice(0, 120));
-    } catch {
-      /* already closed */
-    }
-    return wsResponse;
-  };
-
-  const user = c.var.sessionUser;
-  if (!user) {
-    return fail(4401, 'unauthenticated', 'Sign in to use voice chat.');
-  }
-
-  const apiKey = env.GOOGLE_GENERATIVE_AI_API_KEY;
-  if (!apiKey) {
-    console.error('[voice-ws] GOOGLE_GENERATIVE_AI_API_KEY is not set on this environment');
-    return fail(
-      4503,
-      'voice_not_configured',
-      'Voice chat is not configured on the server (missing API key).',
-    );
-  }
-
-  // Pre-flight: block voice if user is out of AI credits. Same pattern as text chat.
-  try {
-    const allowed = await hasAiCredits(user.id);
-    if (!allowed) {
-      return fail(4402, 'ai_credits_exhausted', 'Out of AI credits. Wait for the next reset.');
-    }
-  } catch (error) {
-    console.error('[voice-ws] hasAiCredits check failed (allowing through)', error);
-  }
-
-  // Voice billing: meter only after the user actually sends billable input
-  // (audio/text/media), not from raw socket open time.
-  let sessionStartedAt: number | null = null;
-  let voiceTrackingDone = false;
-  const maybeMarkVoiceSessionStarted = (rawData: string | ArrayBuffer) => {
-    if (sessionStartedAt !== null) return;
-
-    let text: string | null = null;
-    if (typeof rawData === 'string') {
-      text = rawData;
-    } else if (rawData instanceof ArrayBuffer) {
-      text = new TextDecoder().decode(rawData);
-    }
-    if (!text) return;
-
-    try {
-      const parsed = JSON.parse(text) as GeminiClientFrame;
-      const hasRealtimeAudio =
-        typeof parsed?.realtimeInput?.audio?.data === 'string' &&
-        parsed.realtimeInput.audio.data.length > 0;
-      const hasRealtimeMedia =
-        typeof parsed?.realtimeInput?.media?.data === 'string' &&
-        parsed.realtimeInput.media.data.length > 0;
-      const hasClientText =
-        Array.isArray(parsed?.clientContent?.turns) &&
-        parsed.clientContent.turns.some(
-          (turn) =>
-            Array.isArray(turn?.parts) &&
-            turn.parts.some(
-              (part) => typeof part?.text === 'string' && part.text.trim().length > 0,
-            ),
-        );
-
-      if (hasRealtimeAudio || hasRealtimeMedia || hasClientText) {
-        sessionStartedAt = Date.now();
-      }
-    } catch {
-      // Ignore non-JSON / partial frames — they are not billable activity markers.
-    }
-  };
-  const trackVoiceUsage = () => {
-    if (voiceTrackingDone) return;
-    voiceTrackingDone = true;
-    if (sessionStartedAt === null) return;
-    const durationMs = Date.now() - sessionStartedAt;
-    if (durationMs < 1000) return; // ignore <1s noise (handshake failures, etc.)
-    c.executionCtx?.waitUntil?.(
-      import('../lib/billing')
-        .then(({ voiceSessionCostCredits, trackCreditsUsed }) => {
-          const credits = voiceSessionCostCredits(durationMs);
-          if (credits <= 0) return;
-          return trackCreditsUsed({ userId: user.id, credits });
-        })
-        .catch((error) => {
-          console.error('[voice-ws] voice billing import/trackCreditsUsed failed', error);
-        }),
-    );
-  };
-
-  // Buffer any client messages that arrive while the upstream Gemini connection is
-  // being established. Without this, messages sent between serverWs.accept() and
-  // handler attachment would be silently dropped (e.g. the setup config message).
-  const earlyMessages: (string | ArrayBuffer)[] = [];
-  let upstreamReady = false;
-  let upstreamRef: WebSocket | null = null;
-
-  serverWs.addEventListener('message', (event) => {
-    maybeMarkVoiceSessionStarted(event.data);
-    if (upstreamReady && upstreamRef) {
-      try {
-        upstreamRef.send(event.data);
-      } catch {
-        /* upstream already closed */
-      }
-    } else {
-      // Upstream not ready yet — queue for replay once connected
-      earlyMessages.push(event.data);
-    }
-  });
-
-  // Connect to Gemini Live with the server-side API key (never exposed to clients).
-  // Use https:// scheme — Cloudflare Workers outbound WebSocket requires https/http.
-  // Send the API key via the x-goog-api-key header (not a query string) so it never
-  // ends up in CDN/proxy access logs nor in upstream error bodies that get echoed back.
-  const geminiUrl =
-    'https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
-
-  // CRITICAL: do NOT await the upstream fetch before returning the 101 response.
-  // Cloudflare returns this Response to the client to complete the HTTP→WebSocket
-  // upgrade — if we hold it back while waiting on Gemini, the client sits on a
-  // hanging HTTP request and SwiftUI shows a forever-spinner. Instead we return
-  // the 101 immediately, do the upstream connect in the background, and (a)
-  // forward responses once it's ready or (b) fail() the client WS with a real
-  // close reason if it never establishes.
-  const wireUpUpstream = async () => {
-    try {
-      const upstreamResp = await fetch(geminiUrl, {
-        headers: { Upgrade: 'websocket', 'x-goog-api-key': apiKey },
-      });
-      const upstream = upstreamResp.webSocket;
-      if (!upstream) {
-        const body = await upstreamResp.text().catch(() => '');
-        console.error('[voice-ws] Gemini rejected WS upgrade', {
-          status: upstreamResp.status,
-          body,
-          userId: user.id,
-        });
-        // Don't echo the upstream body to the client over the WS — Google's error
-        // bodies have historically included echoed request fragments and internal
-        // request IDs. Client gets a generic message; full detail stays in server logs.
-        fail(
-          4502,
-          'voice_upstream_failed',
-          `Voice provider rejected the connection (${upstreamResp.status}).`,
-        );
-        return;
-      }
-      upstream.accept();
-      upstreamRef = upstream;
-
-      // Forward Gemini → client BEFORE flushing buffered client messages so we
-      // don't miss the immediate setupComplete (or an error on bad setup).
-      upstream.addEventListener('message', (event) => {
-        try {
-          serverWs.send(event.data);
-        } catch {
-          /* client already closed */
-        }
-      });
-
-      // Replay anything the client sent while we were connecting.
-      for (const msg of earlyMessages) {
-        try {
-          upstream.send(msg);
-        } catch {
-          break;
-        }
-      }
-      earlyMessages.length = 0;
-      upstreamReady = true;
-
-      // Propagate close events in both directions. Empty catches are intentional:
-      // close() throws if the other side is already closed.
-      serverWs.addEventListener('close', (event) => {
-        try {
-          upstream.close(event.code, event.reason || '');
-        } catch {
-          /* already closed */
-        }
-        trackVoiceUsage();
-      });
-      upstream.addEventListener('close', (event) => {
-        try {
-          serverWs.close(event.code, event.reason || '');
-        } catch {
-          /* already closed */
-        }
-        trackVoiceUsage();
-      });
-
-      serverWs.addEventListener('error', (event) => {
-        console.error('[voice-ws] client error', {
-          userId: user.id,
-          event: String((event as ErrorEvent).message ?? ''),
-        });
-        try {
-          upstream.close(1011, 'Client error');
-        } catch {
-          /* already closed */
-        }
-      });
-      upstream.addEventListener('error', (event) => {
-        console.error('[voice-ws] upstream error', {
-          userId: user.id,
-          event: String((event as ErrorEvent).message ?? ''),
-        });
-        try {
-          serverWs.close(1011, 'Upstream error');
-        } catch {
-          /* already closed */
-        }
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error('[voice-ws] Failed to connect to Gemini', { error: msg, userId: user.id });
-      fail(4502, 'voice_upstream_unreachable', `Failed to reach voice provider: ${msg}`);
-    }
-  };
-
-  // Keep the worker alive until the upstream pipeline is wired up; return 101 NOW.
-  // Always start the promise — waitUntil is best-effort, and even if the runtime
-  // doesn't extend the worker lifetime, the WebSocketPair itself keeps it alive
-  // while the client side stays open. Errors inside wireUpUpstream are surfaced
-  // to the client via fail() so they cannot escape unhandled.
-  const upstreamPromise = wireUpUpstream();
-  c.executionCtx?.waitUntil?.(upstreamPromise);
-
-  return wsResponse;
-});
-
-// Add CORS headers for /do/* routes
 aiRouter.use('/do/*', async (c, next) => {
   const origin = c.req.header('Origin');
   if (origin && trustedOrigins.has(origin)) {
@@ -1685,7 +1267,8 @@ aiRouter.post('/call', async (c) => {
 
   const toolset = await tools(connection.id);
   const { text } = await generateText({
-    model: resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env }),
+    model: resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env, userId: user.id }),
+    ...taskGenerationOptions('chat'),
     system: await getSharedAIProfilePromptForUser(user.id, {
       name: user.name,
       email: user.email,
@@ -1704,7 +1287,7 @@ aiRouter.post('/call', async (c) => {
       }),
     prompt: data.query,
     tools: toolset,
-    maxSteps: 10,
+    maxSteps: 5,
   });
 
   return new Response(text, {

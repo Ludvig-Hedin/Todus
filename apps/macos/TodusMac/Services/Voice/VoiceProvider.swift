@@ -28,6 +28,8 @@ enum VoiceSessionEvent: Sendable {
     case connectionStateChanged(VoiceConnectionState)
     /// Raw PCM16 audio data to play through speakers.
     case audioReceived(Data)
+    /// Stop queued assistant playback when the user interrupts.
+    case playbackInterrupted
     /// Transcript text update — `isFinal` marks the end of a complete utterance.
     case transcriptUpdate(role: TranscriptRole, text: String, isFinal: Bool)
     /// The model is requesting a tool/function call.
@@ -43,26 +45,21 @@ enum VoiceSessionEvent: Sendable {
 /// Configuration passed to a VoiceProvider on connect.
 /// Provider-agnostic — each implementation maps these fields to its wire format.
 struct VoiceSessionConfig {
-    /// Model identifier (e.g. "gemini-3.1-flash-live-preview").
     let model: String
-    /// System instruction injected at session start.
     let systemInstruction: String
-    /// Tool/function declarations as JSON-compatible dictionaries.
-    /// Each dictionary follows the OpenAPI-style schema used by both Gemini and OpenAI.
     let tools: [[String: Any]]?
-    /// Voice name for text-to-speech (provider-specific, e.g. "Puck" for Gemini).
     let voiceName: String
-    /// Audio sample rate for input capture (default 16kHz for Gemini).
+    /// Native capture remains 16kHz; OpenAIRealtimeProvider resamples to 24kHz.
     let inputSampleRate: Int
-    /// Requested response modalities (e.g. ["AUDIO", "TEXT"]).
     let responseModalities: [String]
+    let manuallyCommitAudio: Bool
 
-    /// Convenience initializer with Gemini Live defaults.
-    static func geminiDefault(
-        model: String = VoiceModelCatalog.gemini31FlashLiveModel,
+    static func realtimeDefault(
+        model: String = VoiceModelCatalog.realtimeMiniModel,
         systemInstruction: String,
         tools: [[String: Any]]? = nil,
-        voiceName: String = "Puck"
+        voiceName: String = "marin",
+        manuallyCommitAudio: Bool = false
     ) -> Self {
         VoiceSessionConfig(
             model: model,
@@ -70,10 +67,8 @@ struct VoiceSessionConfig {
             tools: tools,
             voiceName: voiceName,
             inputSampleRate: 16000,
-            // Gemini Live only supports ONE response modality per session — sending both
-            // "AUDIO" and "TEXT" causes INVALID_ARGUMENT. Pick AUDIO; we still get the
-            // text version of what the model said via `outputAudioTranscription`.
-            responseModalities: ["AUDIO"]
+            responseModalities: ["audio"],
+            manuallyCommitAudio: manuallyCommitAudio
         )
     }
 }
@@ -84,15 +79,15 @@ extension VoiceSessionConfig: @unchecked Sendable {}
 // MARK: - VoiceModelCatalog
 
 enum VoiceModelCatalog {
-    static let gemini31FlashLiveModel = "gemini-3.1-flash-live-preview"
-    static let gemini31FlashLiveDisplayName = "Gemini 3.1 flash live"
+    static let realtimeMiniModel = "gpt-realtime-2.1-mini"
+    static let realtimeMiniDisplayName = "GPT-Realtime 2.1 Mini"
 }
 
 // MARK: - VoiceProvider Protocol
 
 /// Provider-agnostic interface for a live bidirectional voice session.
 ///
-/// Implementations (e.g. `GeminiLiveProvider`, future `OpenAIRealtimeProvider`)
+/// Implementations (e.g. `OpenAIRealtimeProvider`)
 /// handle vendor-specific WebSocket protocols behind this abstraction.
 /// The UI layer (ViewModel) depends only on this protocol.
 protocol VoiceProvider: AnyObject, Sendable {

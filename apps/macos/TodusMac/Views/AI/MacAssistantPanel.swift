@@ -1652,36 +1652,12 @@ struct MacAssistantPanel: View {
         }
     }
 
-    // Parity with iOS AIChatConfigSheet.availableModels — keep in sync
     private var availableModels: [String] {
-        [
-            "openai/gpt-5.4",
-            "openai/gpt-5.4-mini",
-            "openai/gpt-5.4-chat",
-            "openai/gpt-5.4-nano",
-            "anthropic/claude-sonnet-4-5",
-            "anthropic/claude-haiku-4-5",
-            "moonshotai/kimi-k2.5",
-            "google/gemini-3.1-pro-preview",
-            "google/gemini-3.1-flash-lite-preview",
-            "google/gemini-3-flash-preview",
-        ]
+        MacAIChatService.cloudModels.map(\.id)
     }
 
     private func modelDisplayName(_ model: String) -> String {
-        switch model {
-        case "openai/gpt-5.4":                       return "GPT-5.4"
-        case "openai/gpt-5.4-mini":                  return "GPT-5.4 Mini"
-        case "openai/gpt-5.4-chat":                  return "GPT-5.4 Chat"
-        case "openai/gpt-5.4-nano":                  return "GPT-5.4 Nano"
-        case "anthropic/claude-sonnet-4-5":           return "Claude Sonnet 4.5"
-        case "anthropic/claude-haiku-4-5":            return "Claude Haiku 4.5"
-        case "moonshotai/kimi-k2.5":                  return "Kimi K2.5"
-        case "google/gemini-3.1-pro-preview":         return "Gemini 3.1 Pro"
-        case "google/gemini-3.1-flash-lite-preview":  return "Gemini 3.1 Flash Lite"
-        case "google/gemini-3-flash-preview":         return "Gemini 3 Flash"
-        default: return model
-        }
+        MacAIChatService.cloudModels.first { $0.id == model }?.name ?? model
     }
 
     private func upgradePricingURL() -> String {

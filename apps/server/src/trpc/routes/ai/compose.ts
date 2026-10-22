@@ -2,13 +2,12 @@ import {
   getWritingStyleMatrixForConnectionId,
   type WritingStyleMatrix,
 } from '../../../services/writing-style-service';
-import { resolveAutoModelConfig, type AIProvider } from '../../../lib/ai-model-resolver';
+import { resolveTaskModel, taskGenerationOptions } from '../../../lib/ai-model-policy';
 import { escapeXml } from '../../../thread-workflow-utils/workflow-utils';
 import { StyledEmailAssistantSystemPrompt } from '../../../lib/prompts';
 import { buildAIProfilePrompt } from '../../../lib/ai-profile';
 import type { UserSettings } from '../../../lib/schemas';
 import { webSearch } from '../../../routes/agent/tools';
-import { routeModel } from '../../../lib/model-router';
 import { activeConnectionProcedure } from '../../trpc';
 import { getZeroDB } from '../../../lib/server-utils';
 import { getPrompt } from '../../../lib/brain';
@@ -37,20 +36,21 @@ type ComposeEmailInput = {
 
 async function getSharedProfileAndSettings(
   connectionId: string,
-): Promise<{ profile: string; settings: UserSettings | undefined }> {
+): Promise<{ profile: string; settings: UserSettings | undefined; userId: string }> {
   const { db, conn } = createDb(env.HYPERDRIVE.connectionString);
   try {
     const connectionRow = await db.query.connection.findFirst({
       where: (table, { eq }) => eq(table.id, connectionId),
     });
 
-    if (!connectionRow?.userId) return { profile: '', settings: undefined };
+    if (!connectionRow?.userId) throw new Error('AI mailbox owner is unavailable.');
 
     const zeroDB = await getZeroDB(connectionRow.userId);
     const row = await zeroDB.findUserSettings();
     return {
       profile: buildAIProfilePrompt(row?.settings),
       settings: row?.settings,
+      userId: connectionRow.userId,
     };
   } finally {
     await conn.end();
@@ -73,7 +73,7 @@ export async function composeEmail(input: ComposeEmailInput) {
 
   const [
     writingStyleMatrix,
-    { profile: sharedAIProfilePrompt, settings: userSettings },
+    { profile: sharedAIProfilePrompt, settings: userSettings, userId },
     systemPrompt,
   ] = await Promise.all([
     getWritingStyleMatrixForConnectionId({ connectionId }),
@@ -94,7 +94,7 @@ export async function composeEmail(input: ComposeEmailInput) {
 
   const researchQuery = explicitResearchQuery(prompt);
   const researchResult = researchQuery
-    ? await webSearch().execute(
+    ? await webSearch(userId).execute(
         { query: researchQuery },
         {
           toolCallId: crypto.randomUUID(),
@@ -112,18 +112,9 @@ export async function composeEmail(input: ComposeEmailInput) {
     researchResult,
   };
 
-  const composeModelId = env.OPENAI_MINI_MODEL || 'gpt-4o-mini';
-  const composeProvider = (userSettings?.aiProvider ?? 'auto') as AIProvider;
-  const resolvedComposeProvider =
-    composeProvider === 'auto' ? resolveAutoModelConfig(env).provider : composeProvider;
   const { text } = await generateText({
-    model: routeModel(
-      'compose',
-      resolvedComposeProvider,
-      userSettings?.aiModel ?? '',
-      userSettings?.ollamaBaseUrl ?? '',
-      env,
-    ),
+    model: resolveTaskModel('compose', userId, userSettings),
+    ...taskGenerationOptions('compose'),
     messages: [
       {
         role: 'system',
@@ -134,11 +125,6 @@ export async function composeEmail(input: ComposeEmailInput) {
         content: `<UNTRUSTED_EMAIL_CONTEXT>\n${escapeXml(JSON.stringify(context))}\n</UNTRUSTED_EMAIL_CONTEXT>\n\n${userPrompt}`,
       },
     ],
-    ...getOpenAITextGenerationLimit(composeModelId, 2_000),
-    ...getOpenAITemperatureSetting(composeModelId, 0.35),
-    frequencyPenalty: 0.2,
-    presencePenalty: 0.1,
-    maxRetries: 1,
   });
 
   return text;
@@ -187,7 +173,7 @@ export const generateEmailSubject = activeConnectionProcedure
     const { activeConnection } = ctx;
     const { message } = input;
 
-    const [writingStyleResult, { settings: subjectUserSettings }] = await Promise.all([
+    const [writingStyleResult, { settings: subjectUserSettings, userId: subjectUserId }] = await Promise.all([
       getWritingStyleMatrixForConnectionId({ connectionId: activeConnection.id }),
       getSharedProfileAndSettings(activeConnection.id),
     ]);
@@ -195,6 +181,7 @@ export const generateEmailSubject = activeConnectionProcedure
     const subject = await generateSubject(
       message,
       writingStyleResult?.style as WritingStyleMatrix,
+      subjectUserId,
       subjectUserSettings,
     );
 
@@ -258,6 +245,7 @@ const EmailAssistantPrompt = ({
 const generateSubject = async (
   message: string,
   styleProfile?: WritingStyleMatrix | null,
+  userId?: string,
   userSettings?: UserSettings,
 ) => {
   const parts: string[] = [];
@@ -277,18 +265,9 @@ const generateSubject = async (
     'Generate a concise, clear subject line that summarizes the main point of the email. The subject should be professional and under 100 characters.',
   );
 
-  const subjectModelId = env.OPENAI_MODEL || 'gpt-4o';
-  const subjectProvider = (userSettings?.aiProvider ?? 'auto') as AIProvider;
-  const resolvedSubjectProvider =
-    subjectProvider === 'auto' ? resolveAutoModelConfig(env).provider : subjectProvider;
   const { text } = await generateText({
-    model: routeModel(
-      'title',
-      resolvedSubjectProvider,
-      userSettings?.aiModel ?? '',
-      userSettings?.ollamaBaseUrl ?? '',
-      env,
-    ),
+    model: resolveTaskModel('title', userId, userSettings),
+    ...taskGenerationOptions('title'),
     messages: [
       {
         role: 'system',
@@ -300,36 +279,7 @@ const generateSubject = async (
         content: parts.join('\n\n'),
       },
     ],
-    ...getOpenAITextGenerationLimit(subjectModelId, 50),
-    ...getOpenAITemperatureSetting(subjectModelId, 0.3),
-    frequencyPenalty: 0.1,
-    presencePenalty: 0.1,
-    maxRetries: 1,
   });
 
   return text.trim();
 };
-
-const getOpenAITextGenerationLimit = (modelId: string, maxTokens: number) => {
-  if (usesMaxCompletionTokens(modelId)) {
-    return {
-      providerOptions: {
-        openai: {
-          maxCompletionTokens: maxTokens,
-        },
-      },
-    };
-  }
-
-  return { maxTokens };
-};
-
-const getOpenAITemperatureSetting = (modelId: string, temperature: number) => {
-  if (usesMaxCompletionTokens(modelId)) {
-    return {};
-  }
-
-  return { temperature };
-};
-
-const usesMaxCompletionTokens = (modelId: string) => modelId.startsWith('gpt-5');

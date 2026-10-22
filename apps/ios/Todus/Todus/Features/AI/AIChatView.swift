@@ -3352,20 +3352,7 @@ struct AIChatConfigSheet: View {
 
     private var chatService: AIChatService { services.aiChatService }
 
-    /// Curated list of frontier models available via OpenRouter.
-    /// To add/remove models: edit this list or set PRIMARY_MODEL / FALLBACK_MODELS in TaskAppConfig.plist.
-    private let availableModels: [(id: String, name: String, subtitle: String)] = [
-        ("openai/gpt-5.4",                  "GPT-5.4",                    "OpenAI · Flagship"),
-        ("openai/gpt-5.4-mini",             "GPT-5.4 Mini",               "OpenAI · Fast & cheap"),
-        ("openai/gpt-5.4-chat",             "GPT-5.4 Chat",               "OpenAI · Conversational"),
-        ("openai/gpt-5.4-nano",             "GPT-5.4 Nano",               "OpenAI · Ultra-fast"),
-        ("anthropic/claude-sonnet-4-5",     "Claude Sonnet 4.5",          "Anthropic · Balanced"),
-        ("anthropic/claude-haiku-4-5",      "Claude Haiku 4.5",           "Anthropic · Fast"),
-        ("moonshotai/kimi-k2.5",            "Kimi K2.5",                  "Moonshot · Strong coding"),
-        ("google/gemini-3.1-pro-preview",   "Gemini 3.1 Pro Preview",     "Google · Advanced reasoning"),
-        ("google/gemini-3.1-flash-lite-preview", "Gemini 3.1 Flash Lite Preview", "Google · Fast & efficient"),
-        ("google/gemini-3-flash-preview",   "Gemini 3 Flash Preview",     "Google · Balanced speed"),
-    ]
+    private let availableModels = AppConfiguration.aiTextModels
 
     var body: some View {
         NavigationStack {

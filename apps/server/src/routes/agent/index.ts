@@ -1,3 +1,6 @@
+import { getAiConnectionOwner } from '../../lib/ai-call-owner';
+import { createAiEmbedding } from '../../lib/ai-embeddings';
+import { resolveTaskModel, taskGenerationOptions } from '../../lib/ai-model-policy';
 /*
  * Licensed to Zero Email Inc. under one or more contributor license agreements.
  * You may not use this file except in compliance with the Apache License, Version 2.0 (the "License").
@@ -542,8 +545,8 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
 
       existingLabels = existingLabelsResult;
 
-      const topics = yield* Effect.tryPromise(() =>
-        generateWhatUserCaresAbout(subjects, { existingLabels }),
+      const topics = yield* Effect.tryPromise(async () =>
+        generateWhatUserCaresAbout(subjects, { existingLabels, userId: await getAiConnectionOwner(this.name) }),
       ).pipe(
         Effect.tap((topics) =>
           Effect.sync(() => {
@@ -1228,29 +1231,27 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
     }
 
     try {
-      console.log(`[inboxRag] Executing AI search with parameters:`, {
-        query,
-        max_num_results: 3,
-        score_threshold: 0.3,
-        folder_filter: `${this.name}/`,
+      const embedding = await createAiEmbedding(query, await getAiConnectionOwner(this.name));
+      const matches = await this.env.VECTORIZE.query(embedding, {
+        topK: 3,
+        returnMetadata: 'all',
+        filter: { connection: this.name },
       });
-
-      const answer = await this.env.AI.autorag(this.env.AUTORAG_ID).aiSearch({
-        query: query,
-        //   rewrite_query: true,
-        max_num_results: 3,
-        ranking_options: {
-          score_threshold: 0.3,
-        },
-        //   stream: true,
-        filters: {
-          type: 'eq',
-          key: 'folder',
-          value: `${this.name}/`,
-        },
-      });
-
-      return { result: answer.response, data: answer.data };
+      const data = matches.matches
+        .filter((match) => match.score >= 0.3 && match.metadata?.connection === this.name)
+        .map((match) => ({
+          id: match.id,
+          score: match.score,
+          attributes: {
+            threadId:
+              typeof match.metadata?.thread === 'string' && match.metadata.thread.length > 0
+                ? match.metadata.thread
+                : match.id,
+          },
+        }));
+      // Retrieval only. searchThreads consumes these IDs; generating a separate
+      // answer here added hidden cost without contributing to the search result.
+      return { result: '', data };
     } catch (error) {
       console.error(`[inboxRag] Search failed for query: "${query}"`, {
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -1285,16 +1286,23 @@ export class ZeroDriver extends DurableObject<ZeroEnv> {
     ).pipe(Effect.catchAll(() => Effect.succeed([])));
 
     const sharedAIProfilePrompt = await this.getSharedAIProfilePrompt();
+    const owner = await getAiConnectionOwner(this.name).catch(() => {
+      console.warn('[searchThreads] AI mailbox owner unavailable; using the original Gmail query');
+      return undefined;
+    });
 
-    const genQueryEffect = Effect.tryPromise(() =>
-      generateText({
-        model: resolveModel({ provider: 'auto', modelId: '', ollamaBaseUrl: '', env: this.env }),
-        system: sharedAIProfilePrompt
-          ? `${sharedAIProfilePrompt}\n\n${GmailSearchAssistantSystemPrompt()}`
-          : GmailSearchAssistantSystemPrompt(),
-        prompt: params.query,
-      }).then((response) => response.text),
-    ).pipe(Effect.catchAll(() => Effect.succeed(query)));
+    const genQueryEffect = owner
+      ? Effect.tryPromise(() =>
+          generateText({
+            model: resolveTaskModel('search', owner),
+            ...taskGenerationOptions('search'),
+            system: sharedAIProfilePrompt
+              ? `${sharedAIProfilePrompt}\n\n${GmailSearchAssistantSystemPrompt()}`
+              : GmailSearchAssistantSystemPrompt(),
+            prompt: params.query,
+          }).then((response) => response.text),
+        ).pipe(Effect.catchAll(() => Effect.succeed(query)))
+      : Effect.succeed(query);
 
     const genQueryResult = await Effect.runPromise(genQueryEffect);
 
@@ -1975,7 +1983,7 @@ export class ZeroAgent extends AIChatAgent<ZeroEnv> {
       execute: async (dataStream) => {
         if (this.name === 'general') return;
         const connectionId = this.name;
-        const orchestrator = new ToolOrchestrator(dataStream, connectionId);
+        const orchestrator = new ToolOrchestrator(dataStream, connectionId, await getAiConnectionOwner(connectionId));
 
         const mcpTools = this.mcp.unstable_getAITools();
 
@@ -2002,6 +2010,7 @@ export class ZeroAgent extends AIChatAgent<ZeroEnv> {
           modelId: aiPrefs?.aiModel ?? '',
           ollamaBaseUrl: aiPrefs?.ollamaBaseUrl ?? 'http://localhost:11434',
           env: this.env,
+          userId: await getAiConnectionOwner(connectionId),
         });
         const sharedAIProfilePrompt = await this.getSharedAIProfilePrompt();
 
@@ -2089,7 +2098,9 @@ export class ZeroAgent extends AIChatAgent<ZeroEnv> {
 
         const result = streamText({
           model,
-          maxSteps: 10,
+          maxSteps: 5,
+          maxRetries: 0,
+          maxTokens: 8192,
           messages: messagesWithMentions,
           tools,
           onFinish: wrappedOnFinish,

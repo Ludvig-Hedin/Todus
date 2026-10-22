@@ -1,3 +1,4 @@
+import { shortAiSummary } from '../../lib/ai-summary';
 /*
  * Licensed to Zero Email Inc. under one or more contributor license agreements.
  * You may not use this file except in compliance with the Apache License, Version 2.0 (the "License").
@@ -98,14 +99,12 @@ export class ZeroMCP extends McpAgent<typeof env, Record<string, unknown>, { use
               ],
             };
           }
-          const shortResponse = await env.AI.run('@cf/facebook/bart-large-cnn', {
-            input_text: result.summary,
-          });
+          const short = await shortAiSummary(result.summary, this.props.userId);
           return {
             content: [
               {
                 type: 'text' as const,
-                text: shortResponse.summary as string,
+                text: short,
               },
               {
                 type: 'text' as const,

@@ -1726,6 +1726,7 @@ async function buildThreadAnalysis(
   // returns {} on disabled flag, timeout, or model failure → actionLine stays
   // null on each candidate and the client falls back to title+summary render.
   const actionLines = await generateActionLines({
+    userId,
     senderName,
     senderEmail: senderEmail ?? '',
     subject,

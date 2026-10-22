@@ -1,7 +1,7 @@
 import { calculateAICostUsd, usdToCredits } from './ai/model-pricing';
 import { user as userTable } from '../db/schema';
+import { and, eq, sql } from 'drizzle-orm';
 import { Autumn } from 'autumn-js';
-import { eq } from 'drizzle-orm';
 import { createDb } from '../db';
 import { env } from '../env';
 
@@ -57,7 +57,7 @@ const logAutumnFailure = (
  * with zero usage. Source of truth is Autumn — this is for fast reads only.
  */
 export const getCachedSubscription = async (userId: string): Promise<CachedSubscription> => {
-  const { db } = createDb(env.HYPERDRIVE.connectionString);
+  const { db, conn } = createDb(env.HYPERDRIVE.connectionString);
   const rows = await db
     .select({
       plan: userTable.plan,
@@ -68,7 +68,8 @@ export const getCachedSubscription = async (userId: string): Promise<CachedSubsc
     })
     .from(userTable)
     .where(eq(userTable.id, userId))
-    .limit(1);
+    .limit(1)
+    .finally(() => conn.end());
 
   const row = rows[0];
   if (!row) {
@@ -277,8 +278,7 @@ export const refreshSubscriptionCache = async (
  *
  * Fast path: serve from local DB cache (~1ms). If the cache shows 0 credits
  * (either never hydrated or genuinely exhausted), fall back to autumn.check()
- * which is the authoritative source. Fails open on Autumn errors so a billing
- * hiccup never blocks the user.
+ * which is the authoritative source. Paid AI stops on billing errors; local AI is exempt.
  */
 export const hasAiCredits = async (userId: string): Promise<boolean> => {
   const sub = await getCachedSubscription(userId);
@@ -299,10 +299,10 @@ export const hasAiCredits = async (userId: string): Promise<boolean> => {
       return result.data.allowed;
     }
     console.error('[billing] hasAiCredits autumn.check returned no data', { userId });
-    return true; // fail open
+    return false; // fail closed
   } catch (error) {
-    console.error('[billing] hasAiCredits autumn.check failed (failing open)', error);
-    return true; // fail open — billing hiccup must not block AI
+    console.error('[billing] hasAiCredits autumn.check failed (blocking paid AI)', error);
+    return false; // fail closed — billing hiccup must not block AI
   }
 };
 
@@ -319,52 +319,258 @@ export const trackAiUsage = async (params: {
   idempotencyKey?: string;
 }): Promise<void> => {
   const { userId, model, inputTokens, outputTokens, idempotencyKey } = params;
+  // The managed models are billed once by the pre-reservation provider adapter.
+  if (
+    ['gpt-6.1-sol', 'gpt-6-luna', 'claude-haiku-5-5', 'claude-haiku-5.5'].includes(
+      model.split('/').pop() ?? '',
+    )
+  )
+    return;
   const usd = calculateAICostUsd(model, inputTokens, outputTokens);
   await trackCreditsUsed({ userId, credits: usdToCredits(usd), idempotencyKey });
 };
 
-/**
- * Generic credit-debit helper for AI surfaces that price by something other
- * than tokens (voice = per-minute, image = per-image, etc.). Caller computes
- * the credit value; we just push to Autumn + update the cache.
- */
+/** Immutable intent persisted by the spend guard before any billing request. */
+export type CreditDebitIntent = {
+  userId: string;
+  credits: number;
+  idempotencyKey: string;
+  timestamp: number;
+};
+
+export type CreditDebitReceipt = {
+  id: string;
+  userId: string;
+  value: number;
+  timestamp: number;
+  periods: { period: string; value: number }[];
+  unlimited: boolean;
+};
+
+const debitFailure = () => new Error('AI_BILLING_RECONCILIATION_REQUIRED');
+const objectValue = (value: unknown): Record<string, unknown> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw debitFailure();
+  return value as Record<string, unknown>;
+};
+const finiteNonnegative = (value: unknown): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw debitFailure();
+  return value;
+};
+const debitPeriod = (reset: unknown): string => {
+  if (reset === null) return 'no-reset';
+  const time = objectValue(reset).resets_at;
+  if (typeof time !== 'number' || !Number.isSafeInteger(time) || time <= 0) throw debitFailure();
+  const date = new Date(time);
+  if (!Number.isFinite(date.getTime())) throw debitFailure();
+  return date.toISOString();
+};
+
+/** API 2.6 supplies deductions; the installed SDK's legacy /track does not. */
+async function creditDebitRequest(path: string, body: Record<string, unknown>, key?: string) {
+  if (!env.AUTUMN_SECRET_KEY) throw debitFailure();
+  const response = await fetch(`https://api.useautumn.com/v1/${path}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.AUTUMN_SECRET_KEY}`,
+      'Content-Type': 'application/json',
+      'x-api-version': '2.6.0',
+      ...(key ? { 'Idempotency-Key': key } : {}),
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  // 202 is queued, and 409 only proves key reuse. Neither confirms a deduction.
+  if (response.status !== 200) throw debitFailure();
+  return objectValue(await response.json());
+}
+
+function receiptFromDeductions(
+  intent: CreditDebitIntent,
+  payload: Record<string, unknown>,
+  direct: boolean,
+): CreditDebitReceipt {
+  if (payload.customer_id !== intent.userId || payload.value !== intent.credits)
+    throw debitFailure();
+  if (
+    !direct &&
+    (payload.feature_id !== 'ai_usage' ||
+      payload.timestamp !== intent.timestamp ||
+      objectValue(payload.properties).todus_reservation_id !== intent.idempotencyKey ||
+      typeof payload.id !== 'string' ||
+      !payload.id)
+  )
+    throw debitFailure();
+  if (!Array.isArray(payload.deductions) || payload.deductions.length > 100) throw debitFailure();
+  const periods = new Map<string, number>();
+  const balances = new Set<string>();
+  let deducted = 0;
+  for (const item of payload.deductions) {
+    const deduction = objectValue(item);
+    if (
+      deduction.feature_id !== 'ai_usage' ||
+      typeof deduction.balance_id !== 'string' ||
+      !deduction.balance_id ||
+      balances.has(deduction.balance_id)
+    )
+      throw debitFailure();
+    balances.add(deduction.balance_id);
+    const value = finiteNonnegative(deduction.value);
+    const period = debitPeriod(deduction.reset);
+    periods.set(period, (periods.get(period) ?? 0) + value);
+    deducted += value;
+  }
+  // Empty deductions only count with the synchronous response's explicit unlimited
+  // balance. A current unlimited plan cannot prove an old event was unlimited.
+  const unlimited =
+    direct &&
+    payload.deductions.length === 0 &&
+    objectValue(payload.balance).feature_id === 'ai_usage' &&
+    objectValue(payload.balance).unlimited === true;
+  if (!unlimited && (deducted <= 0 || Math.abs(deducted - intent.credits) > intent.credits * 1e-8))
+    throw debitFailure();
+  return {
+    id: intent.idempotencyKey,
+    userId: intent.userId,
+    value: intent.credits,
+    timestamp: intent.timestamp,
+    periods: [...periods].map(([period, value]) => ({ period, value })),
+    unlimited,
+  };
+}
+
+/** A lost HTTP response is reconciled against the exact immutable event, never
+ * inferred from a timestamp, a 409, or an empty search. No second debit is sent. */
+async function recoverCreditDebit(intent: CreditDebitIntent): Promise<CreditDebitReceipt> {
+  let cursor = '';
+  const matches: Record<string, unknown>[] = [];
+  for (let page = 0; page < 5; page++) {
+    const response = await creditDebitRequest('events.list', {
+      customer_id: intent.userId,
+      feature_id: 'ai_usage',
+      limit: 100,
+      start_cursor: cursor,
+      custom_range: { start: intent.timestamp - 1, end: intent.timestamp + 1 },
+    });
+    if (!Array.isArray(response.list) || response.list.length > 100) throw debitFailure();
+    for (const raw of response.list) {
+      const event = objectValue(raw);
+      if (
+        event.properties &&
+        objectValue(event.properties).todus_reservation_id === intent.idempotencyKey
+      )
+        matches.push(event);
+    }
+    if (response.next_cursor === null) {
+      if (matches.length !== 1) throw debitFailure();
+      return receiptFromDeductions(intent, matches[0]!, false);
+    }
+    if (
+      typeof response.next_cursor !== 'string' ||
+      !response.next_cursor ||
+      response.next_cursor === cursor
+    )
+      throw debitFailure();
+    cursor = response.next_cursor;
+  }
+  throw debitFailure();
+}
+
+/** Update only a matching cache period from an authoritative snapshot. Replays
+ * cannot increment usage twice, and a late old-period result cannot rewind it. */
+export async function syncCreditDebitCache(
+  userId: string,
+): Promise<{ period: string; used: number }> {
+  const result = await autumnClient().customers.get(userId);
+  if (!result.data) throw debitFailure();
+  const feature = result.data.features?.['ai_usage'];
+  if (!feature) throw debitFailure();
+  const unlimited = feature.unlimited === true;
+  const used = unlimited
+    ? finiteNonnegative(Number(feature.usage ?? 0))
+    : Math.max(
+        0,
+        finiteNonnegative(Number(feature.included_usage)) -
+          finiteNonnegative(Number(feature.balance)),
+      );
+  const reset = feature.next_reset_at == null ? null : new Date(Number(feature.next_reset_at));
+  if (reset && (!Number.isFinite(reset.getTime()) || reset.getTime() <= Date.now()))
+    throw debitFailure();
+  const { db, conn } = createDb(env.HYPERDRIVE.connectionString);
+  try {
+    const updated = await db
+      .update(userTable)
+      .set({
+        aiUsageUsed: sql`greatest(coalesce(${userTable.aiUsageUsed}, 0), ${used})`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(userTable.id, userId),
+          sql`${userTable.aiUsageResetAt} is not distinct from ${reset}`,
+        ),
+      )
+      .returning({ id: userTable.id });
+    if (updated.length !== 1) throw debitFailure();
+    return { period: reset?.toISOString() ?? 'no-reset', used };
+  } finally {
+    await conn.end();
+  }
+}
+
+/** Strict debit helper. The durable caller retains liability until this returns
+ * a receipt; ambiguous failures are recovered by event lookup, never new keys. */
 export const trackCreditsUsed = async (params: {
   userId: string;
   credits: number;
   idempotencyKey?: string;
-}): Promise<void> => {
-  const { userId, credits, idempotencyKey } = params;
-  if (!credits || credits <= 0) return;
-
-  try {
-    const result = await autumnClient().track({
-      customer_id: userId,
-      feature_id: 'ai_usage',
-      value: credits,
-      ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
-    });
-    if (!result.data) {
-      logAutumnFailure('Autumn track', result);
-      return;
-    }
-  } catch (error) {
-    console.error('[billing] Autumn track failed', error);
-    return;
+  timestamp?: number;
+  reconcileOnly?: boolean;
+  deferCache?: boolean;
+}): Promise<CreditDebitReceipt> => {
+  const intent: CreditDebitIntent = {
+    userId: params.userId,
+    credits: params.credits,
+    idempotencyKey: params.idempotencyKey ?? crypto.randomUUID(),
+    timestamp: params.timestamp ?? Date.now(),
+  };
+  if (
+    !intent.userId ||
+    !Number.isFinite(intent.credits) ||
+    intent.credits < 0 ||
+    !Number.isSafeInteger(intent.timestamp) ||
+    intent.timestamp <= 0
+  )
+    throw debitFailure();
+  if (intent.credits === 0)
+    return {
+      id: intent.idempotencyKey,
+      userId: intent.userId,
+      value: 0,
+      timestamp: intent.timestamp,
+      periods: [],
+      unlimited: false,
+    };
+  let receipt: CreditDebitReceipt;
+  if (params.reconcileOnly) {
+    receipt = await recoverCreditDebit(intent);
+  } else {
+    const payload = await creditDebitRequest(
+      'balances.track',
+      {
+        customer_id: intent.userId,
+        feature_id: 'ai_usage',
+        value: intent.credits,
+        timestamp: intent.timestamp,
+        properties: { todus_reservation_id: intent.idempotencyKey },
+        async: false,
+        overage_behavior: 'cap',
+      },
+      intent.idempotencyKey,
+    );
+    receipt = receiptFromDeductions(intent, payload, true);
   }
-
-  try {
-    const { db } = createDb(env.HYPERDRIVE.connectionString);
-    const sub = await getCachedSubscription(userId);
-    await db
-      .update(userTable)
-      .set({
-        aiUsageUsed: sub.aiUsageUsed + credits,
-        updatedAt: new Date(),
-      })
-      .where(eq(userTable.id, userId));
-  } catch (error) {
-    console.error('[billing] cache usage update failed', error);
-  }
+  if (!params.deferCache) await syncCreditDebitCache(intent.userId);
+  return receipt;
 };
 
 /**
