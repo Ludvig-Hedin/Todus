@@ -2,9 +2,13 @@
 """
 Build macOS AppIcon assets from the iOS 1024 master.
 
-The iOS file is a full white square; the mark sits in the middle. Crop to the ink bounds,
-scale that crop, then paste it onto a clean opaque white canvas. Keeping the canvas opaque
-prevents macOS/Dock backing gradients from showing through the logo counter or corners.
+macOS icons are not full-bleed squares. Apple's grid puts an 824px rounded tile in the
+middle of the 1024 canvas with transparent margin around it. A full square makes the Dock
+treat the icon as legacy art and squeeze it into its own tile, which crops the mark.
+
+So: scale the whole iOS square (white background + mark, same proportions as iPhone) to
+824px, clip it to a continuous-corner tile, and add Apple's soft drop shadow. The tile itself
+stays opaque white so Dock backgrounds never show through the logo counter.
 """
 from __future__ import annotations
 
@@ -14,52 +18,54 @@ import sys
 from pathlib import Path
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageFilter
     import numpy as np
 except ImportError as e:
     print("error: need Pillow and numpy: pip install pillow numpy", file=sys.stderr)
     raise e
 
-# How much of 1024 the longest side of the ink crop should use.
-FILL = 0.95
-# Treat near-white pixels as background when finding the mark bounds.
-WHITE_MIN = 250
+CANVAS = 1024
+# Apple macOS icon grid: 824px tile centered on the 1024 canvas.
+TILE = 824
+# Superellipse exponent approximating Apple's continuous corner.
+SQUIRCLE_N = 5.0
+# Supersampling factor for smooth tile edges.
+SS = 4
 
 
-def bbox_nonwhite(rgb: np.ndarray) -> tuple[int, int, int, int] | None:
-    nonwhite = np.any(rgb < WHITE_MIN, axis=2)
-    ys, xs = np.where(nonwhite)
-    if len(xs) == 0:
-        return None
-    t, b, l, r = ys.min(), ys.max(), xs.min(), xs.max()
-    return l, t, r, b
+def squircle_mask(size: int, n: float) -> Image.Image:
+    big = size * SS
+    c = (big - 1) / 2
+    ys, xs = np.mgrid[0:big, 0:big].astype(np.float64)
+    nx = np.abs((xs - c) / c)
+    ny = np.abs((ys - c) / c)
+    inside = (nx**n + ny**n) <= 1.0
+    mask = Image.fromarray((inside * 255).astype(np.uint8), "L")
+    return mask.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def compose(source: Path, out1024: Path, fill: float) -> None:
-    rgb = np.array(Image.open(source).convert("RGB"), dtype=np.uint8)
-    h, w = rgb.shape[0], rgb.shape[1]
-    if h != 1024 or w != 1024:
-        print(f"warning: expected 1024^2, got {w}x{h}", file=sys.stderr)
-    bb = bbox_nonwhite(rgb)
-    if bb is None:
-        raise SystemExit("no logo content in source icon (check WHITE_MIN)")
-    l, t, r, b = bb
-    pad = 6
-    l = max(0, l - pad)
-    t = max(0, t - pad)
-    r = min(w - 1, r + pad)
-    b = min(h - 1, b + pad)
-    crop = rgb[t : b + 1, l : r + 1, :]
-    ch, cw = crop.shape[0], crop.shape[1]
-    target = int(1024 * fill)
-    scale = target / max(cw, ch)
-    nw, nh = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
-    im = Image.fromarray(crop)
-    im = im.resize((nw, nh), Image.Resampling.LANCZOS)
-    out = Image.new("RGB", (1024, 1024), (255, 255, 255))
-    x0 = (1024 - nw) // 2
-    y0 = (1024 - nh) // 2
-    out.paste(im, (x0, y0))
+def compose(source: Path, out1024: Path) -> None:
+    src = Image.open(source).convert("RGB")
+    if src.size != (CANVAS, CANVAS):
+        print(f"warning: expected 1024^2, got {src.size}", file=sys.stderr)
+    tile_rgb = src.resize((TILE, TILE), Image.Resampling.LANCZOS)
+    mask = squircle_mask(TILE, SQUIRCLE_N)
+    offset = (CANVAS - TILE) // 2
+
+    out = Image.new("RGBA", (CANVAS, CANVAS), (0, 0, 0, 0))
+
+    # Soft shadow below the tile, as in Apple's macOS icon template.
+    shadow_alpha = Image.new("L", (CANVAS, CANVAS), 0)
+    shadow_alpha.paste(mask.point(lambda v: int(v * 0.28)), (offset, offset + 10))
+    shadow_alpha = shadow_alpha.filter(ImageFilter.GaussianBlur(12))
+    shadow = Image.new("RGBA", (CANVAS, CANVAS), (0, 0, 0, 0))
+    shadow.putalpha(shadow_alpha)
+    out = Image.alpha_composite(out, shadow)
+
+    tile = Image.new("RGBA", (CANVAS, CANVAS), (0, 0, 0, 0))
+    tile.paste(tile_rgb.convert("RGBA"), (offset, offset), mask)
+    out = Image.alpha_composite(out, tile)
+
     out1024.parent.mkdir(parents=True, exist_ok=True)
     out.save(out1024, "PNG")
 
@@ -113,8 +119,8 @@ def main() -> None:
     script_dir = Path(__file__).resolve().parent
     out_dir = root / "TodusMac" / "Resources" / "Assets.xcassets" / "AppIcon.appiconset"
     master = script_dir / "AppIcon-macos-master.png"
-    print(f"composing {master} from {ios} (fill={FILL}, opaque white background)")
-    compose(ios, master, FILL)
+    print(f"composing {master} from {ios} ({TILE}px tile on {CANVAS}px canvas)")
+    compose(ios, master)
     for stale in out_dir.glob("mac_*.png"):
         stale.unlink()
         print("removed stale", stale)
