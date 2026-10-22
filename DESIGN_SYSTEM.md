@@ -223,3 +223,7 @@ Shared dialogs use overlay layer 99 and panel layer 100. `SelectContent` uses la
 101 so its portal remains visible and receives pointer input above a dialog. This
 fix applies to the saved-mail-view manager and other dialog-based select controls.
 The change does not alter native tokens.
+
+### iOS login reference (owner decision, 2026-10-22)
+
+The three login pages follow the supplied Sana screenshots, using the Todus mark and existing adaptive tokens: `AppTheme.backgroundTop` for the page, `surfacePrimary` for the email capsule and six code circles, `cardBorder` for provider outlines, `accent` / `primaryButtonForeground` for the inline arrow, and `Accents.blue` for the active code circle. Provider buttons are 58 pt high with 17 pt page insets; the email capsule is 52 pt high. Native navigation supplies the eased push/pop and interactive back gesture; the keyboard remains attached to the active input. No shared tokens change.

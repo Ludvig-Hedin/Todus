@@ -50,9 +50,10 @@ Four primary "lenses" expose the shared data model. These are navigation modes, 
 App launch
   → Welcome screen (app icon + "Get started")
   → Sign in screen:
-      • "Continue with Apple" (native)
       • "Continue with Google" (web OAuth — also connects Gmail)
-      • "Continue with Email" (OTP code)
+      • "Continue with Apple" (native)
+      • "Continue with email" → separate Email input + inline arrow
+          → separate six-circle code input → automatic submission at six digits
   → Connect Gmail (if signed in with Apple/Email — optional, skip available)
   → Connect Apple Reminders (optional, skip available)
       → Connecting → Connected → Continue (no automatic advance)
@@ -62,6 +63,7 @@ App launch
 ```
 
 **Key behaviors:**
+- iOS login follows the owner's three reference screenshots (2026-10-22), with Todus branding and colors. The input pages keep keyboard focus, including on background taps and code errors. Native back navigation and interactive swipe-back preserve the entered email. The reference replaces the former login guest/legal footer and additional OTP buttons; Back allows requesting a new code from Email.
 - Google sign-in automatically connects Gmail (OAuth scopes include `gmail.modify` for full read/write/send access, plus `gmail.readonly` and `gmail.send` as narrower fallbacks)
 - Apple/Email sign-in requires a separate Gmail connection step
 - Reminders connection is optional. While connecting, both connection and skip actions are disabled. Granted access shows a connected confirmation until Continue is tapped; denied access keeps the user on the page with a message and the option to retry or skip. The confirmation means access is granted and sync is enabled, not that every reminder has finished syncing.

@@ -1,618 +1,382 @@
 import SwiftUI
+import UIKit
 
-/// Sign-in screen — matches the RN app's auth flow.
-/// Stage 1: Email input + social buttons (Apple, Google).
-/// Stage 2: 6-digit OTP code entry with resend + auto-submit.
+/// Three-step sign-in with native navigation and interactive swipe-back.
 struct AuthView: View {
     @Environment(AppServices.self) private var services
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var authService: AuthService { services.authService }
-
-    /// Which stage-1 flow the user actually tapped. `authService.isLoading` is
-    /// shared across every auth call, so a single tap used to light the spinner on
-    /// *both* the Send-code button and the social buttons at once. Gating each
-    /// button's spinner on `isLoading && activeAction == <its case>` keeps only the
-    /// tapped button spinning while the shared `isLoading` still disables the rest.
-    private enum AuthAction { case otp, apple, google }
-    @State private var activeAction: AuthAction? = nil
-
+    @State private var path: [Step] = []
     @State private var email = ""
-    @State private var code = ""
-    @FocusState private var isEmailFocused: Bool
-    @FocusState private var isCodeFocused: Bool
-    /// Tracks whether the email field has ever lost focus after being edited —
-    /// gates the "Enter a valid email" hint so it doesn't flash on every
-    /// keystroke while the user is still mid-type.
-    @State private var emailFieldDidEndEditing = false
-    /// Resend cooldown (seconds remaining). Started after every successful
-    /// send/resend so the resend button can't be hammered.
-    @State private var resendCooldown = 0
-    private let resendCooldownDuration = 60
-    private let otpHelpMessage = "You can keep using tasks without email and connect it later in Settings."
 
-    /// Blue accent used for primary action buttons (matches todo app).
-    /// Sourced from the shared `AppTheme.Accents.blue` palette so the same RGB
-    /// triple is used here and on macOS / web — change the palette to rebrand.
-    private let accentBlue = AppTheme.Accents.blue
-
-    private let expectedCodeLength = 6
-
-    private var isValidEmail: Bool {
-        // Trim whitespace and require at least `local@host.tld`. The previous check
-        // accepted strings like "@.aa" because `contains("@")` and `contains(".")` can
-        // both succeed on garbage; that produced a confusing "send code failed" round
-        // trip to the backend. Validate the structural shape locally instead.
-        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let atIndex = trimmed.firstIndex(of: "@") else { return false }
-        let local = trimmed[..<atIndex]
-        let domain = trimmed[trimmed.index(after: atIndex)...]
-        guard !local.isEmpty,
-              let dotIndex = domain.firstIndex(of: "."),
-              dotIndex > domain.startIndex else { return false }
-        let tld = domain[domain.index(after: dotIndex)...]
-        return !tld.isEmpty
-    }
+    private enum Step: Hashable { case email, code }
 
     var body: some View {
-        ZStack {
-            // Background-only tap target so the dismiss gesture doesn't intercept
-            // taps along button edges (which used to swallow the first tap on
-            // Send/Apple/Google when SwiftUI hit-tested the ZStack first).
-            AppTheme.backgroundTop
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    isEmailFocused = false
-                    isCodeFocused = false
-                }
-
-            VStack(spacing: 0) {
-                Spacer()
-
-                // Brand logo + title
-                VStack(spacing: 4) {
-                    Image("BrandLogo")
-                        .resizable()
-                        .renderingMode(.template)
-                        .foregroundStyle(.primary)
-                        .frame(width: 48, height: 48)
-                        .padding(.bottom, 6)
-
-                    Text("Welcome to Todus")
-                        .font(.system(size: 24, weight: .semibold))
-
-                    Text(
-                        otpPendingEmail == nil
-                            ? "Email, tasks, and calendar in one workspace."
-                            : "Enter the 6-digit code we sent to finish signing in."
-                    )
-                        .font(.system(size: 17, weight: .regular))
-                        .foregroundStyle(.primary.opacity(0.5))
-                        .multilineTextAlignment(.center)
-                }
-                .padding(.horizontal, 32)
-
-                Spacer()
-
-                // Auth content — switches between email input and OTP verification
-                VStack(spacing: 12) {
-                    // Error banner
-                    if let error = authService.lastErrorMessage {
-                        errorBanner(error)
-                    }
-
-                    if let pendingEmail = otpPendingEmail {
-                        otpVerificationView(email: pendingEmail)
-                    } else {
-                        // Disable the entire stage-1 stack while an auth request is
-                        // in flight. Previously the Apple/Google buttons remained
-                        // tappable while Send-OTP was loading, which let the user
-                        // start a second flow on top of the first and stranded the
-                        // app with overlapping spinner state.
-                        VStack(spacing: 12) {
-                            emailInputView
-                            socialButtons
-                            guestLink
+        NavigationStack(path: $path) {
+            AuthWelcomePage {
+                path.append(.email)
+            }
+            .navigationDestination(for: Step.self) { step in
+                switch step {
+                case .email:
+                    AuthEmailPage(email: $email) {
+                        guard path.last == .email else {
+                            services.authService.returnToLogin()
+                            return
                         }
-                        .disabled(authService.isLoading)
+                        path.append(.code)
                     }
-                }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 20)
-
-                // Terms / Privacy pinned at screen bottom
-                legalLinks
-                    .padding(.bottom, 16)
-            }
-        }
-        // Keyboard dismiss is wired on the background Color above so button-edge
-        // taps aren't intercepted by a ZStack-level gesture.
-        .animation(.snappy(duration: 0.25), value: otpPendingEmail)
-        .animation(.snappy(duration: 0.3), value: authService.lastErrorMessage != nil)
-        // Auto-dismiss the error banner after a short delay so a stale message from
-        // a previous attempt doesn't follow the user across screens or stages.
-        .task(id: authService.lastErrorMessage) {
-            guard authService.lastErrorMessage != nil else { return }
-            let snapshot = authService.lastErrorMessage
-            do {
-                try await Task.sleep(for: .seconds(6))
-            } catch {
-                return // task was cancelled because the message changed
-            }
-            // Only clear if the message hasn't changed in the meantime.
-            if authService.lastErrorMessage == snapshot {
-                authService.lastErrorMessage = nil
-            }
-        }
-        .onChange(of: otpPendingEmail) { _, newEmail in
-            // Clear the code field whenever we leave the OTP stage (success, failure from
-            // completeAuthentication, or manual back navigation) so the input is fresh
-            // the next time the OTP view appears
-            if newEmail == nil {
-                code = ""
-            }
-        }
-    }
-
-    /// Extracts the pending email if in OTP state
-    private var otpPendingEmail: String? {
-        if case .otpPending(let email) = authService.authState { return email }
-        return nil
-    }
-
-    // MARK: - Email Input (Stage 1)
-
-    private var emailInputView: some View {
-        VStack(spacing: 10) {
-            TextField("Email", text: $email)
-                .keyboardType(.emailAddress)
-                .textContentType(.emailAddress)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .submitLabel(.continue)
-                .focused($isEmailFocused)
-                .font(.system(size: 16, weight: .medium))
-                .padding(.leading, 20)
-                .padding(.trailing, 56)
-                .padding(.vertical, 14)
-                .background(Color(UIColor.systemBackground), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(Color(UIColor.separator), lineWidth: 1)
-                )
-                .overlay(alignment: .trailing) {
-                    sendCodeButton
-                        .padding(.trailing, 4)
-                }
-                .accessibilityIdentifier("auth.email")
-                .accessibilityLabel("Email address")
-                .accessibilityHint("Enter your email to sign in or create an account")
-                .onSubmit {
-                    sendEmailCode()
-                }
-                .onChange(of: isEmailFocused) { _, isFocused in
-                    // Only start showing the validation hint once the user has
-                    // left the field after typing — avoids flashing "Enter a
-                    // valid email" on every keystroke while still mid-type.
-                    if !isFocused && !email.isEmpty {
-                        emailFieldDidEndEditing = true
-                    }
-                }
-                .onChange(of: email) { _, newValue in
-                    // A fresh edit after a prior "invalid" state should hide the
-                    // hint again until the user leaves the field once more.
-                    if newValue.isEmpty {
-                        emailFieldDidEndEditing = false
-                    }
-                }
-
-            // Inline validation hint — only after the user has left the field
-            // (not on every keystroke) and only when the text doesn't
-            // structurally look like an email. Silent while empty so the
-            // first-impression state stays clean.
-            if emailFieldDidEndEditing && !isEmailFocused && !email.isEmpty && !isValidEmail {
-                Text("Enter a valid email")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
-            }
-        }
-    }
-
-    private var sendCodeButton: some View {
-        Button(action: sendEmailCode) {
-            Label("Send code", systemImage: "arrow.right")
-                .labelStyle(.iconOnly)
-                .font(.system(size: 16, weight: .semibold))
-                .frame(width: 44, height: 44)
-                .background(accentBlue, in: Circle())
-                .foregroundStyle(.white)
-                .opacity((isValidEmail && !authService.isLoading) ? 1 : 0.5)
-        }
-        .buttonStyle(.plain)
-        .disabled(!isValidEmail || authService.isLoading)
-        .accessibilityIdentifier("auth.sendCode")
-        .overlay {
-            if authService.isLoading && activeAction == .otp {
-                ButtonInlineProgressView()
-            }
-        }
-    }
-
-    private func sendEmailCode() {
-        guard isValidEmail, !authService.isLoading, activeAction == nil else { return }
-        isEmailFocused = false
-        activeAction = .otp
-        Task {
-            await authService.sendEmailOTP(email: email)
-            startResendCooldown()
-            activeAction = nil
-        }
-    }
-
-    /// Starts (or restarts) the 60s resend cooldown after a successful send.
-    /// Guarded by an id-based Task so a superseded countdown doesn't keep
-    /// ticking after a newer send restarts it.
-    private func startResendCooldown() {
-        guard authService.lastErrorMessage == nil else { return }
-        resendCooldown = resendCooldownDuration
-        Task {
-            while resendCooldown > 0 {
-                try? await Task.sleep(for: .seconds(1))
-                if resendCooldown > 0 { resendCooldown -= 1 }
-            }
-        }
-    }
-
-    // MARK: - OTP Verification (Stage 2)
-
-    private func otpVerificationView(email: String) -> some View {
-        VStack(spacing: 10) {
-            // Show the email we're verifying
-            Text(email)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.secondary)
-
-            // Code input — auto-submits when 6 digits entered
-            TextField("Verification code", text: $code)
-                .textContentType(.oneTimeCode)
-                .keyboardType(.numberPad)
-                .submitLabel(.done)
-                .focused($isCodeFocused)
-                .font(.system(size: 16, weight: .medium))
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-                .background(Color(UIColor.systemBackground), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(Color(UIColor.separator), lineWidth: 1)
-                )
-                .accessibilityLabel("Verification code")
-                .accessibilityHint("Enter the 6-digit code sent to your email")
-                .onChange(of: code) { _, newValue in
-                    // Strip any pasted non-digit characters (e.g. from a paste
-                    // that includes surrounding text) before the length check
-                    // below, so auto-submit only fires on a clean 6-digit code.
-                    let digitsOnly = newValue.filter(\.isNumber)
-                    if digitsOnly != newValue {
-                        code = digitsOnly
-                        return
-                    }
-                    // Guard: skip if already verifying (prevents double-submit when iOS
-                    // auto-fill fires onChange multiple times in rapid succession)
-                    if newValue.count >= expectedCodeLength && !authService.isLoading {
-                        // Don't dismiss focus eagerly — keeping the keyboard up while
-                        // verifying avoids a visible bounce when verification fails and
-                        // we re-focus to let the user retry. Focus naturally drops on
-                        // success when the OTP screen is unmounted.
-                        Task {
-                            await authService.verifyEmailOTP(code: newValue)
-                            // On failure, clear the consumed code and refocus the field.
-                            // Doing the refocus here (only after a failed attempt) avoids
-                            // the keyboard flicker the previous .onAppear-toggle caused.
-                            if authService.lastErrorMessage != nil {
-                                code = ""
-                                isCodeFocused = true
-                            }
-                        }
-                    }
-                }
-                .onAppear {
-                    // Initial focus when the OTP stage first renders. We deliberately do
-                    // not toggle focus on every state change — see the .onChange handler
-                    // for refocus-on-failure logic.
-                    if !isCodeFocused {
-                        isCodeFocused = true
-                    }
-                }
-
-            // Show Verify when code is complete, Resend when not
-            if code.count >= expectedCodeLength {
-                Button {
-                    // Keep focus while verifying so the keyboard doesn't bounce on failure
-                    Task {
-                        await authService.verifyEmailOTP(code: code)
-                        if authService.lastErrorMessage != nil {
-                            code = ""
-                            isCodeFocused = true
-                        }
-                    }
-                } label: {
-                    Text("Verify code")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(accentBlue, in: Capsule())
-                        .foregroundStyle(.white)
-                        .opacity(authService.isLoading ? 0.6 : 1)
-                }
-                .buttonStyle(.plain)
-                .disabled(authService.isLoading)
-                .overlay {
-                    // Mirror the Send pattern: overlay the spinner on the button so
-                    // it stays visible above the keyboard rather than sitting in the
-                    // middle of the (now off-screen) parent stack.
-                    if authService.isLoading {
-                        ButtonInlineProgressView()
-                    }
-                }
-            } else {
-                Button {
-                    Task {
-                        await authService.sendEmailOTP(email: email)
-                        startResendCooldown()
-                    }
-                } label: {
-                    Text(resendCooldown > 0 ? "Resend in \(resendCooldown)s" : "Resend code")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Color(UIColor.systemBackground), in: Capsule())
-                        .overlay(Capsule().stroke(Color(UIColor.separator), lineWidth: 1))
-                        .opacity((authService.isLoading || resendCooldown > 0) ? 0.6 : 1)
-                }
-                .buttonStyle(.plain)
-                .disabled(authService.isLoading || resendCooldown > 0)
-                .overlay {
-                    if authService.isLoading {
-                        ButtonInlineProgressView(tint: .primary)
-                    }
-                }
-            }
-
-            // Open email app — only render the button when the device actually has
-            // a default mail handler that can open `mailto:`. Otherwise the tap is
-            // a no-op (or worse, surfaces a "can't open" toast). The tap itself opens
-            // the inbox (not a blank composer) via openEmailInbox().
-            if let mailURL = URL(string: "mailto:"), UIApplication.shared.canOpenURL(mailURL) {
-                Button {
-                    openEmailInbox()
-                } label: {
-                    Text("Open your email app")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Color(UIColor.systemBackground), in: Capsule())
-                        .overlay(Capsule().stroke(Color(UIColor.separator), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            }
-
-            // P13: bump muted help text contrast so it reads cleanly against the
-            // capsule background while staying visually secondary.
-            Text(otpHelpMessage)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.7))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 8)
-
-            // Back button — returns to main login screen
-            Button {
-                code = ""
-                authService.returnToLogin()
-            } label: {
-                Text("Use another email")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
-        }
-        // Spinner is rendered on the active button (Verify or Resend) so it stays
-        // visible above the keyboard. The previous outer overlay centered the
-        // spinner in the parent stack, which on small devices ended up behind
-        // the OTP keyboard and looked frozen.
-    }
-
-    // MARK: - Social Buttons
-
-    private var socialButtons: some View {
-        VStack(spacing: 10) {
-            // Divider with "or"
-            HStack(spacing: 12) {
-                Rectangle().fill(Color(UIColor.separator)).frame(height: 0.5)
-                Text("or")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Rectangle().fill(Color(UIColor.separator)).frame(height: 0.5)
-            }
-            .padding(.vertical, 6)
-
-            // Apple Sign In — custom button so logo size and label match Google exactly.
-            // Taps invoke the native Sign In with Apple flow via authService.
-            Button {
-                activeAction = .apple
-                Task {
-                    await authService.signInWithApple()
-                    activeAction = nil
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "apple.logo")
-                        .font(.system(size: 18, weight: .medium))
-                        .frame(width: 20, height: 20)
-                    Text("Continue with Apple")
-                        .font(.system(size: 16, weight: .semibold))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 48)
-                .background(colorScheme == .dark ? Color.white : Color.black, in: Capsule())
-                .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("auth.signIn.appleButton")
-            .accessibilityHint("Signs you in with your Apple ID")
-            .overlay {
-                // Spinner tint matches the Apple button's foreground so it reads on
-                // the black (light mode) / white (dark mode) capsule.
-                if authService.isLoading && activeAction == .apple {
-                    ButtonInlineProgressView(
-                        tint: colorScheme == .dark ? .black : .white,
-                        side: AppTheme.Metrics.buttonInlineSpinner
-                    )
-                }
-            }
-
-            // Google Sign In — outline pill with accurate multi-color Google SVG logo
-            Button {
-                activeAction = .google
-                Task {
-                    await authService.signInWithGoogle()
-                    activeAction = nil
-                }
-            } label: {
-                HStack(spacing: 10) {
-                    GoogleLogoView()
-                        .frame(width: 20, height: 20)
-                    Text("Continue with Google")
-                        .font(.system(size: 16, weight: .semibold))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 48)
-                .background(Color(UIColor.systemBackground), in: Capsule())
-                .overlay(Capsule().stroke(Color(UIColor.separator), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Signs you in with your Google account")
-            .overlay {
-                if authService.isLoading && activeAction == .google {
-                    ButtonInlineProgressView(tint: .primary, side: AppTheme.Metrics.buttonInlineSpinner)
+                case .code:
+                    AuthCodePage()
                 }
             }
         }
-        // Shared `isLoading` still disables every stage-1 button while any flow runs;
-        // only the spinner is now scoped to the tapped button (see per-button overlays).
-        .disabled(authService.isLoading)
-        .opacity(authService.isLoading ? 0.6 : 1)
-    }
-
-    // MARK: - Footer
-
-    /// "Continue without account" link — shown below Google button
-    private var guestLink: some View {
-        Button {
-            authService.continueAsGuest()
-        } label: {
-            Text("Continue as guest")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)
-        .padding(.top, 16)
-    }
-
-    /// Terms / Privacy links — pinned at the very bottom of the screen
-    private var legalLinks: some View {
-        HStack(spacing: 8) {
-            Button {
-                if let url = URL(string: "https://todus.app/terms") {
-                    UIApplication.shared.open(url)
-                }
-            } label: {
-                Text("Terms of Service")
-            }
-            Circle().fill(.secondary.opacity(0.5)).frame(width: 3, height: 3)
-            Button {
-                if let url = URL(string: "https://todus.app/privacy") {
-                    UIApplication.shared.open(url)
-                }
-            } label: {
-                Text("Privacy Policy")
+        .tint(.primary)
+        .onChange(of: services.authService.authState) { _, state in
+            if case .guest = state, path.last == .code {
+                path.removeLast()
             }
         }
-        .font(.system(size: 13, weight: .regular))
-        .foregroundStyle(.secondary.opacity(0.7))
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Error Banner
-
-    private func errorBanner(_ message: String) -> some View {
-        // Use .footnote (which scales with Dynamic Type) instead of a fixed 13pt size.
-        // The icon weight stays semibold and the message stays medium so visual hierarchy
-        // is preserved while text now respects the user's Dynamic Type preference.
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.red)
-            Text(message)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.red.opacity(0.9))
-            Spacer()
-        }
-        .padding(14)
-        .background(
-            Color.red.opacity(0.08),
-            in: RoundedRectangle(cornerRadius: AppTheme.Radius.control, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: AppTheme.Radius.control, style: .continuous)
-                .stroke(Color.red.opacity(0.15), lineWidth: 1)
-        )
-    }
-
-    // MARK: - Open Email App
-
-    /// Opens the user's email inbox — tries known app-specific inbox URL schemes
-    /// before falling back to mailto: (which opens the composer, not the inbox).
-    /// Ported from the deleted legacy auth sheet's `openEmailInbox()`. NOTE: the
-    /// custom schemes below only resolve via `canOpenURL` because they're
-    /// declared under `LSApplicationQueriesSchemes` in Info.plist; without that
-    /// they'd silently fall through to `mailto:`.
-    private func openEmailInbox() {
-        // Ordered by most-specific inbox URL first.
-        // googlegmail:/// opens Gmail directly to the inbox (not the composer).
-        // ms-outlook://inbox opens Outlook inbox.
-        // message:// opens Apple Mail (may land in inbox).
-        let inboxSchemes = [
-            "googlegmail:///",
-            "ms-outlook://inbox",
-            "readdle-spark://",
-            "message://"
-        ]
-
-        for scheme in inboxSchemes {
-            if let url = URL(string: scheme),
-               UIApplication.shared.canOpenURL(url) {
-                UIApplication.shared.open(url)
-                return
+        .onChange(of: path) { oldPath, newPath in
+            // A back button or an interactive pop returns to the saved email.
+            if oldPath.last == .code, newPath.last != .code,
+               case .otpPending = services.authService.authState {
+                services.authService.returnToLogin()
             }
-        }
-
-        // Last resort: mailto: opens whatever the default email app is,
-        // but lands on the compose screen on most clients.
-        if let url = URL(string: "mailto:") {
-            UIApplication.shared.open(url)
         }
     }
 }
 
-// MARK: - Google Logo
+private struct AuthWelcomePage: View {
+    @Environment(AppServices.self) private var services
+    let continueWithEmail: () -> Void
+    @State private var activeProvider: String?
 
-/// Pixel-accurate Google "G" logo — paths converted 1:1 from the official Google SVG
-/// (viewBox 0 0 24 24). Scaled proportionally to whatever frame is applied.
+    var body: some View {
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                AuthBrandHeader(title: "Welcome to Todus", subtitle: "Your AI agent for work")
+                    .padding(.top, geometry.size.height * 0.22)
+                Spacer(minLength: 24)
+                VStack(spacing: 12) {
+                    AuthErrorMessage()
+                    providerButton("Google", systemImage: nil)
+                    providerButton("Apple", systemImage: "apple.logo")
+                    Text("or")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 2)
+                    Button(action: continueWithEmail) {
+                        Text("Continue with email")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 58)
+                            .background(AppTheme.surfacePrimary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("auth.continueEmail")
+                }
+                .disabled(services.authService.isLoading)
+                .padding(.horizontal, 17)
+                .padding(.bottom, 16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(AppTheme.backgroundTop.ignoresSafeArea())
+        .background(AuthSwipeBackSupport())
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func providerButton(_ provider: String, systemImage: String?) -> some View {
+        Button {
+            activeProvider = provider
+            Task {
+                if provider == "Apple" {
+                    await services.authService.signInWithApple()
+                } else {
+                    await services.authService.signInWithGoogle()
+                }
+                activeProvider = nil
+            }
+        } label: {
+            Text("Continue with \(provider)")
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .frame(height: 58)
+                .overlay(alignment: .leading) {
+                    Group {
+                        if let systemImage {
+                            Image(systemName: systemImage)
+                                .font(.system(size: 24))
+                        } else {
+                            GoogleLogoView().frame(width: 22, height: 22)
+                        }
+                    }
+                    .padding(.leading, 25)
+                    .accessibilityHidden(true)
+                }
+                .overlay {
+                    if services.authService.isLoading && activeProvider == provider {
+                        ProgressView().tint(.primary)
+                    }
+                }
+                .background(AppTheme.backgroundTop, in: Capsule())
+                .overlay(Capsule().stroke(AppTheme.cardBorder, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("auth.signIn.\(provider.lowercased())Button")
+    }
+}
+
+private struct AuthEmailPage: View {
+    @Environment(AppServices.self) private var services
+    @Binding var email: String
+    let didSendCode: () -> Void
+    @FocusState private var isFocused: Bool
+    @State private var isSending = false
+
+    private var isValidEmail: Bool {
+        let value = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = value.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !value.contains(where: \.isWhitespace) else { return false }
+        let domain = parts[1].split(separator: ".", omittingEmptySubsequences: false)
+        return domain.count >= 2 && domain.allSatisfy { !$0.isEmpty }
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                AuthBrandHeader(title: "Welcome to Todus", subtitle: "Please sign in")
+                    .padding(.top, geometry.size.height * 0.16)
+                Spacer(minLength: 24)
+                VStack(spacing: 12) {
+                    AuthErrorMessage()
+                    HStack(spacing: 8) {
+                        TextField("Email", text: $email)
+                            .font(.body)
+                            .keyboardType(.emailAddress)
+                            .textContentType(.emailAddress)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .submitLabel(.continue)
+                            .focused($isFocused)
+                            .onSubmit(sendCode)
+                            .padding(.leading, 20)
+                            .accessibilityIdentifier("auth.email")
+                            .accessibilityLabel("Email")
+                        Button(action: sendCode) {
+                            Label("Send code", systemImage: "arrow.right")
+                                .labelStyle(.iconOnly)
+                                .font(.title3.weight(.semibold))
+                                .frame(width: 44, height: 44)
+                                .background(AppTheme.accent, in: Circle())
+                                .foregroundStyle(AppTheme.primaryButtonForeground)
+                                .overlay {
+                                    if isSending { ProgressView().tint(AppTheme.primaryButtonForeground) }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isValidEmail || isSending || services.authService.isLoading)
+                        .accessibilityIdentifier("auth.sendCode")
+                        .padding(4)
+                    }
+                    .frame(minHeight: 52)
+                    .background(AppTheme.surfacePrimary, in: Capsule())
+                }
+                .padding(.horizontal, 17)
+                .padding(.bottom, 12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(AppTheme.backgroundTop.ignoresSafeArea())
+        .background(AuthSwipeBackSupport())
+        .toolbar(.hidden, for: .navigationBar)
+        .overlay(alignment: .topLeading) { AuthBackButton() }
+        .task { isFocused = true }
+    }
+
+    private func sendCode() {
+        guard isValidEmail, !isSending, !services.authService.isLoading else { return }
+        isSending = true
+        let requestedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        Task {
+            await services.authService.sendEmailOTP(email: requestedEmail)
+            isSending = false
+            guard case .otpPending = services.authService.authState else { return }
+            guard email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == requestedEmail else {
+                services.authService.returnToLogin()
+                return
+            }
+            didSendCode()
+        }
+    }
+}
+
+private struct AuthCodePage: View {
+    @Environment(AppServices.self) private var services
+    @FocusState private var isFocused: Bool
+    @State private var code = ""
+    @State private var isVerifying = false
+
+    var body: some View {
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                AuthBrandHeader(title: "We sent you a code", subtitle: "Check your email and enter\nthe code")
+                    .padding(.top, geometry.size.height * 0.16)
+                Spacer(minLength: 24)
+                VStack(spacing: 12) {
+                    AuthErrorMessage()
+                    codeInput
+                }
+                .padding(.horizontal, 17)
+                .padding(.bottom, 12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(AppTheme.backgroundTop.ignoresSafeArea())
+        .background(AuthSwipeBackSupport())
+        .toolbar(.hidden, for: .navigationBar)
+        .overlay(alignment: .topLeading) { AuthBackButton() }
+        .task { isFocused = true }
+    }
+
+    private var codeInput: some View {
+        HStack(spacing: 6) {
+            ForEach(0..<6, id: \.self) { index in
+                Circle()
+                    .fill(AppTheme.surfacePrimary)
+                    .overlay {
+                        if index == min(code.count, 5) && isFocused {
+                            Circle().stroke(AppTheme.Accents.blue, lineWidth: 3)
+                        }
+                    }
+                    .overlay {
+                        Text(digit(at: index))
+                            .font(.title2.weight(.medium))
+                    }
+                    .aspectRatio(1, contentMode: .fit)
+                    .accessibilityHidden(true)
+            }
+        }
+        .overlay {
+            TextField("", text: $code)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .focused($isFocused)
+                .foregroundStyle(.clear)
+                .tint(.clear)
+                .accessibilityIdentifier("auth.code")
+                .accessibilityLabel("Verification code")
+                .onChange(of: code) { _, value in
+                    let digits = String(value.filter(\.isNumber).prefix(6))
+                    if digits != value {
+                        code = digits
+                        return
+                    }
+                    if digits.count == 6 { verifyCode() }
+                }
+        }
+        .overlay {
+            if isVerifying { ProgressView().allowsHitTesting(false) }
+        }
+    }
+
+    private func digit(at index: Int) -> String {
+        let digits = Array(code)
+        return digits.indices.contains(index) ? String(digits[index]) : ""
+    }
+
+    private func verifyCode() {
+        guard !isVerifying, !services.authService.isLoading else { return }
+        isVerifying = true
+        Task {
+            await services.authService.verifyEmailOTP(code: code)
+            if services.authService.lastErrorMessage != nil {
+                code = ""
+            }
+            isVerifying = false
+        }
+    }
+}
+
+/// Hiding the system bar preserves the reference layout but disables its pop gesture.
+/// Restore only this auth stack's native edge gesture, and guard its root page.
+private struct AuthSwipeBackSupport: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> AuthSwipeBackController {
+        AuthSwipeBackController()
+    }
+
+    func updateUIViewController(_ controller: AuthSwipeBackController, context: Context) {}
+}
+
+private final class AuthSwipeBackController: UIViewController, UIGestureRecognizerDelegate {
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard let navigationController,
+              let gesture = navigationController.interactivePopGestureRecognizer else { return }
+        gesture.delegate = self
+        gesture.isEnabled = navigationController.viewControllers.count > 1
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        (navigationController?.viewControllers.count ?? 0) > 1
+    }
+}
+
+private struct AuthBackButton: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Button {
+            dismiss()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.left")
+                    .font(.title2.weight(.medium))
+                Text("Back").font(.body)
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, 10)
+        .accessibilityIdentifier("auth.back")
+    }
+}
+
+private struct AuthBrandHeader: View {
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(spacing: 40) {
+            Image("BrandLogo")
+                .resizable()
+                .renderingMode(.template)
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+            VStack(spacing: 8) {
+                Text(title).font(.title3)
+                Text(subtitle).font(.title3.weight(.semibold))
+            }
+            .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, 24)
+    }
+}
+
+private struct AuthErrorMessage: View {
+    @Environment(AppServices.self) private var services
+
+    var body: some View {
+        if let message = services.authService.lastErrorMessage {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("auth.error")
+        }
+    }
+}
+
 private struct GoogleLogoView: View {
     var body: some View {
         Canvas { context, size in

@@ -780,7 +780,9 @@ Meeting search remains available when results are empty, with a clear-search act
 | Auth root | [Features/Auth/AuthView.swift](apps/ios/Todus/Todus/Features/Auth/AuthView.swift) |
 | Onboarding auth | [Features/Auth/OnboardingAuthSheet.swift](apps/ios/Todus/Todus/Features/Auth/OnboardingAuthSheet.swift) |
 
-iOS startup keeps the branded loading view visible while checking the saved session. Valid sessions open the app; rejected sessions return quietly to login without a session-expired error. Startup requests share an eight-second budget; temporary network failures retain the saved session for offline use. The login email field contains a trailing arrow to send the code, with the same action available from the keyboard.
+iOS startup keeps the branded loading view visible while checking the saved session. Valid sessions open the app; rejected sessions return quietly to login without a session-expired error. Startup requests share an eight-second budget; temporary network failures retain the saved session for offline use.
+
+The iOS login has three native navigation pages (owner reference screenshots, 2026-10-22): provider choice (Google, Apple, Continue with email), a focused Email field with an inline arrow, and six circular code slots. Email and code stay focused above the keyboard; background taps do not dismiss it. Six digits submit automatically, with no Verify button. Native back navigation and interactive swipe-back return to the prior page while preserving the email. The welcome page follows the reference without the former guest/legal footer; code recovery uses Back and a new send from the email page.
 
 ### 3.11 Settings
 
