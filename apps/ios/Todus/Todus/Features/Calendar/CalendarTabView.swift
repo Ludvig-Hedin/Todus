@@ -633,7 +633,7 @@ struct CalendarTabView: View {
                 return
             }
             guard let topVC = UIApplication.topViewController() else { return }
-            let eventVC = EKEventViewController()
+            let eventVC = AppEventViewController()
             eventVC.event = ekEvent
             eventVC.allowsCalendarPreview = true
             eventVC.allowsEditing = true

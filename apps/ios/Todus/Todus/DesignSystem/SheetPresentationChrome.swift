@@ -39,6 +39,9 @@ extension View {
     /// Sheet fill (`AppTheme.sheetBackground`), a subtle top hairline, and a slightly stronger drop shadow.
     func appSheetBackground() -> some View {
         self
+            .toolbarBackground(AppTheme.sheetBackground, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             .presentationBackground {
                 ZStack(alignment: .top) {
                     AppTheme.sheetBackground.ignoresSafeArea()

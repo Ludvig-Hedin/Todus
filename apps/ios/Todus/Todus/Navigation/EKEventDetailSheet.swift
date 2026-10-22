@@ -17,7 +17,7 @@ struct EKEventDetailSheet: UIViewControllerRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(dismiss: dismiss) }
 
     func makeUIViewController(context: Context) -> UINavigationController {
-        let eventVC = EKEventViewController()
+        let eventVC = AppEventViewController()
         eventVC.allowsCalendarPreview = true
         eventVC.allowsEditing = true
         eventVC.delegate = context.coordinator
@@ -72,4 +72,38 @@ struct EKEventDetailSheet: UIViewControllerRepresentable {
 /// constructed; `@unchecked Sendable` documents that we've checked this.
 private final class EKStoreHolder: @unchecked Sendable {
     let store = EKEventStore()
+}
+
+/// Shares the app's sheet surface while leaving EventKit's rows and actions intact.
+final class AppEventViewController: EKEventViewController {
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        additionalSafeAreaInsets.top = 16
+
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = UIColor(AppTheme.sheetBackground)
+        appearance.shadowColor = .clear
+        navigationItem.standardAppearance = appearance
+        navigationItem.scrollEdgeAppearance = appearance
+        navigationItem.compactAppearance = appearance
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        view.backgroundColor = UIColor(AppTheme.sheetBackground)
+        configureScrollSurfaces(in: view)
+    }
+
+    private func configureScrollSurfaces(in view: UIView) {
+        if let scrollView = view as? UIScrollView {
+            scrollView.backgroundColor = UIColor(AppTheme.sheetBackground)
+            // Short content must yield downward pans to the system sheet.
+            // Content taller than the viewport still scrolls normally.
+            scrollView.alwaysBounceVertical = false
+        }
+        for subview in view.subviews {
+            configureScrollSurfaces(in: subview)
+        }
+    }
 }
