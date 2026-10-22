@@ -81,8 +81,16 @@ struct MacEmailInboxView: View {
     @State private var listPanelWidth: CGFloat = 300
     @State private var dragStartWidth: CGFloat = 300
     @State private var isListResizeDragging = false
-    private let minPanelWidth: CGFloat = 200
+    private let minPanelWidth: CGFloat = 240
     private let maxPanelWidth: CGFloat = 600
+    /// Reading pane floor. The list may only grow into what is left, so dragging
+    /// it can never push the page wider than the window (and the sidebar off it).
+    private static let minDetailWidth: CGFloat = 320
+
+    private func clampedListWidth(_ width: CGFloat, available: CGFloat) -> CGFloat {
+        let roomForList = max(minPanelWidth, available - Self.minDetailWidth - 5)
+        return min(min(maxPanelWidth, roomForList), max(minPanelWidth, width))
+    }
 
     /// Which email folder to show — matches backend FOLDERS constant.
     /// Values: "inbox", "draft", "sent", "archive", "snoozed", "spam", "bin"
@@ -110,10 +118,12 @@ struct MacEmailInboxView: View {
     }
 
     var body: some View {
+        GeometryReader { geo in
+        let listWidth = clampedListWidth(listPanelWidth, available: geo.size.width)
         HStack(spacing: 0) {
             // LEFT: thread list panel (resizable)
             leftPanel
-                .frame(width: listPanelWidth)
+                .frame(width: listWidth)
                 // Explicitly opt out of any inherited implicit animation on the
                 // width — without this, the parent's `.animation(.snappy, value:
                 // selectedThreadId)` modifier interpolates intermediate widths
@@ -144,7 +154,7 @@ struct MacEmailInboxView: View {
                             // translation is always relative to drag start, so adding to
                             // the captured pre-drag width gives the correct absolute value.
                             let newWidth = dragStartWidth + value.translation.width
-                            let clamped = min(maxPanelWidth, max(minPanelWidth, newWidth))
+                            let clamped = clampedListWidth(newWidth, available: geo.size.width)
                             // Force a non-animated transaction so each frame of
                             // the drag commits straight through. Without this,
                             // the implicit animations propagating from parent
@@ -157,6 +167,7 @@ struct MacEmailInboxView: View {
                             }
                         }
                         .onEnded { _ in
+                            listPanelWidth = clampedListWidth(listPanelWidth, available: geo.size.width)
                             dragStartWidth = listPanelWidth
                             isListResizeDragging = false
                             NSCursor.arrow.set()
@@ -191,6 +202,7 @@ struct MacEmailInboxView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(MacTheme.Motion.fast, value: selectedThreadId)
@@ -666,7 +678,7 @@ struct MacEmailInboxView: View {
 
                         if showUnreadBadge && thread.unread {
                             Circle()
-                                .fill(Color.blue)
+                                .fill(MacTheme.accent)
                                 .frame(width: 7, height: 7)
                         }
                     }
@@ -883,7 +895,7 @@ struct MacEmailInboxView: View {
                                     if showUnreadBadge && group.unreadCount > 0 {
                                         Text("\(group.unreadCount)")
                                             .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(MacTheme.primaryButtonForeground)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
                                             .background(MacTheme.accent, in: Capsule())
@@ -964,7 +976,7 @@ struct MacEmailInboxView: View {
 
                                     if showUnreadBadge && thread.unread {
                                         Circle()
-                                            .fill(Color.blue)
+                                            .fill(MacTheme.accent)
                                             .frame(width: 7, height: 7)
                                     }
 
@@ -1046,7 +1058,7 @@ struct MacEmailInboxView: View {
                 GmailIconView(size: 20)
                 if isConnectGmailLoading {
                     ProgressView()
-                        .tint(.white)
+                        .tint(MacTheme.primaryButtonForeground)
                         .scaleEffect(0.85)
                 }
                 Text(isConnectGmailLoading ? "Connecting…" : "Connect Gmail")

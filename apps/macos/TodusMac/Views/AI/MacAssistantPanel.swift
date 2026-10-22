@@ -30,16 +30,6 @@ final class FloatingPanelGeometry: @unchecked Sendable {
     }
 }
 
-// MARK: - Prompt Template
-
-/// A reusable prompt from the prompt library.
-private struct PromptTemplate: Identifiable {
-    let id = UUID()
-    let icon: String
-    let category: String
-    let text: String
-}
-
 // MARK: - WeakRef
 
 /// Sendable weak-reference box so we can capture a @MainActor object inside a
@@ -343,7 +333,7 @@ private final class MacVoiceController {
 /// Two display modes: floating overlay window, or docked side pane.
 ///
 /// Features matching iOS AIChatView:
-/// - Context-aware suggestion pools with Show more / Prompt library
+/// - Context-aware suggestion pools with Show more
 /// - Page context chip showing current view (Home / Tasks / Email / Calendar)
 /// - Voice input (speech-to-text) via macOS Speech framework
 /// - Full input bar with attachment button, config, mic, and send controls
@@ -367,7 +357,6 @@ struct MacAssistantPanel: View {
 
     @State private var inputText = ""
     @State private var showsHistory = false
-    @State private var showsPromptLibrary = false
     @State private var folderFilter: String = "all"
     @State private var movingConversation: MacChatConversation?
 
@@ -621,11 +610,6 @@ struct MacAssistantPanel: View {
                 movingConversation = nil
             }
         }
-        // Prompt library popover
-        .popover(isPresented: $showsPromptLibrary, arrowEdge: .bottom) {
-            promptLibraryContent
-                .frame(width: 320, height: 420)
-        }
         // Share conversation popover — creates a public shareable link
         .popover(isPresented: $showsSharePanel, arrowEdge: .bottom) {
             if let id = chatService.currentConversationID?.uuidString {
@@ -737,8 +721,10 @@ struct MacAssistantPanel: View {
                         Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
                             .font(.system(size: 12, weight: .semibold))
                         Text("History")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
                     }
+                    .fixedSize()
                     .foregroundStyle(.primary.opacity(0.7))
                     .padding(.horizontal, 6)
                     .frame(height: 28)
@@ -950,7 +936,7 @@ struct MacAssistantPanel: View {
     private var macConnectServicesPrompt: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Connect a service to get started")
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(MacTheme.mutedText)
             HStack(spacing: 8) {
                 if !calendarConnected && ["calendar", "home"].contains(currentSelection.category) {
@@ -958,7 +944,7 @@ struct MacAssistantPanel: View {
                         Task { _ = await services.calendarService.requestAccess() }
                     } label: {
                         Label("Connect Calendar", systemImage: "calendar")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(Color.primary.opacity(0.1), in: Capsule())
@@ -972,11 +958,11 @@ struct MacAssistantPanel: View {
                         openInternetAccountsSettings()
                     } label: {
                         Label("Connect Email", systemImage: "envelope")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
-                            .background(Color.orange.opacity(0.1), in: Capsule())
-                            .foregroundStyle(.orange)
+                            .background(Color.primary.opacity(0.1), in: Capsule())
+                            .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
                     .macClickablePointer()
@@ -991,7 +977,9 @@ struct MacAssistantPanel: View {
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 0) {
+        // Leading-aligned throughout: the block hugs the panel's left edge
+        // instead of floating as a left-aligned island in the middle.
+        VStack(alignment: .leading, spacing: 0) {
             Spacer()
 
             VStack(alignment: .leading, spacing: 16) {
@@ -1000,24 +988,31 @@ struct MacAssistantPanel: View {
                     AnimatedSparkleIcon(size: 18)
 
                     Text("How can I help you today?")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 18, weight: .semibold))
                         .tracking(-0.3)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
 
                 if let error = chatService.errorMessage, !chatService.isStreaming {
                     Text(error)
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 13))
                         .foregroundStyle(MacTheme.mutedText)
                         .multilineTextAlignment(.leading)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 16)
                 }
 
                 // Suggestions — 3 default, up to 10 when expanded
                 VStack(alignment: .leading, spacing: 0) {
-                    let pool = contextualSuggestionsPool
-                    // When pool is empty the current section's service isn't connected — show CTA
-                    if pool.isEmpty {
+                    let pool = services.authService.isAuthenticated ? contextualSuggestionsPool : []
+                    if !services.authService.isAuthenticated {
+                        // Guests have no account, so the assistant cannot answer yet.
+                        Button("Sign In") { services.authService.hasSeenOnboarding = false }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 2)
+                    } else if pool.isEmpty {
+                        // The current section's service isn't connected — show CTA
                         macConnectServicesPrompt
                             .padding(.horizontal, 12)
                             .padding(.top, 2)
@@ -1038,7 +1033,7 @@ struct MacAssistantPanel: View {
                                 withAnimation(MacTheme.Motion.base) { suggestionsExpanded = false }
                             } label: {
                                 Label("Show less", systemImage: "chevron.up")
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(MacTheme.mutedText)
                             }
                             .buttonStyle(.plain)
@@ -1049,7 +1044,7 @@ struct MacAssistantPanel: View {
                                 withAnimation(MacTheme.Motion.fast) { suggestionSeed += 1 }
                             } label: {
                                 Label("Refresh", systemImage: "arrow.clockwise")
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(MacTheme.mutedText)
                             }
                             .buttonStyle(.plain)
@@ -1062,7 +1057,7 @@ struct MacAssistantPanel: View {
                             withAnimation(MacTheme.Motion.base) { suggestionsExpanded = true }
                         } label: {
                             Text("Show more")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(MacTheme.mutedText)
                         }
                         .buttonStyle(.plain)
@@ -1071,27 +1066,14 @@ struct MacAssistantPanel: View {
                         .padding(.vertical, 6)
                     }
 
-                    // Prompt library link
-                    Button { showsPromptLibrary = true } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "bookmark")
-                                .font(.system(size: 11, weight: .medium))
-                            Text("Prompt library")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(MacTheme.mutedText)
-                    }
-                    .buttonStyle(.plain)
-                    .macClickablePointer()
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 4)
                 }
                 .padding(.horizontal, 6)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Spacer()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
     // MARK: - Conversation View
@@ -1213,7 +1195,8 @@ struct MacAssistantPanel: View {
                                 Image(systemName: selectionIcon(currentSelection))
                                     .font(.system(size: 11, weight: .semibold))
                                 Text(pillTitle)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
                                 Button {
                                     withAnimation(MacTheme.Motion.fast) {
                                         pageContextAttached = false
@@ -1330,7 +1313,7 @@ struct MacAssistantPanel: View {
                             .foregroundStyle(isEmpty ? Color.secondary : MacTheme.primaryButtonForeground)
                             .frame(width: 24, height: 24)
                             .background(
-                                isEmpty ? Color.secondary.opacity(0.3) : Color.accentColor,
+                                isEmpty ? Color.secondary.opacity(0.3) : MacTheme.accent,
                                 in: Circle()
                             )
                     }
@@ -1346,7 +1329,14 @@ struct MacAssistantPanel: View {
             .padding(.bottom, 8)
             .animation(MacTheme.Motion.base, value: chatService.isStreaming)
         }
-        .padding(.horizontal, 10)
+        // A raised field so the composer reads as a place to type, not more chat.
+        .background(MacTheme.surfaceCard, in: RoundedRectangle(cornerRadius: MacTheme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: MacTheme.cardRadius, style: .continuous)
+                .stroke(MacTheme.cardBorder, lineWidth: 1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
         .animation(MacTheme.Motion.fast, value: pendingAttachments.count)
     }
 
@@ -1453,60 +1443,6 @@ struct MacAssistantPanel: View {
                             .macClickablePointer()
                         }
                     }
-                }
-            }
-        }
-    }
-
-    // MARK: - Prompt Library
-
-    private var promptLibraryContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Image(systemName: "bookmark")
-                    .font(.system(size: 12, weight: .semibold))
-                Text("Prompt Library")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.7))
-                Spacer()
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
-            .padding(.bottom, 8)
-
-            Divider().opacity(0.3)
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(promptTemplates) { prompt in
-                        Button {
-                            inputText = prompt.text
-                            showsPromptLibrary = false
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: prompt.icon)
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(MacTheme.mutedText)
-                                    .frame(width: 16)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(prompt.category)
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                        .textCase(.uppercase)
-                                    Text(prompt.text)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                }
-                                Spacer()
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .macClickablePointer()
-    }
                 }
             }
         }
@@ -1692,25 +1628,6 @@ struct MacAssistantPanel: View {
         var rng = SeededRandomNumberGenerator(seed: UInt64(suggestionSeed))
         let shuffled = extended.shuffled(using: &rng)
         return pinned + Array(shuffled.prefix(7))
-    }
-
-    // MARK: - Prompt Templates
-
-    private var promptTemplates: [PromptTemplate] {
-        [
-            PromptTemplate(icon: "pencil", category: "Writing", text: "Help me write a professional email"),
-            PromptTemplate(icon: "brain.head.profile", category: "Analysis", text: "Analyze my productivity this week"),
-            PromptTemplate(icon: "lightbulb", category: "Ideas", text: "Brainstorm project ideas for…"),
-            PromptTemplate(icon: "list.bullet", category: "Planning", text: "Create a detailed plan for…"),
-            PromptTemplate(icon: "doc.text", category: "Summary", text: "Summarize the key points of…"),
-            PromptTemplate(icon: "person.2", category: "Communication", text: "Draft a message to my team about…"),
-            PromptTemplate(icon: "chart.bar", category: "Reports", text: "Generate a weekly status report"),
-            PromptTemplate(icon: "calendar.badge.plus", category: "Scheduling", text: "Optimize my calendar for next week"),
-            PromptTemplate(icon: "envelope.open", category: "Email", text: "Triage my inbox and flag urgent emails"),
-            PromptTemplate(icon: "checkmark.circle", category: "Tasks", text: "Review all overdue tasks and suggest next steps"),
-            PromptTemplate(icon: "moon.stars", category: "Reflection", text: "End-of-day wrap-up — what did I accomplish?"),
-            PromptTemplate(icon: "flag", category: "Priorities", text: "Help me set priorities for the week ahead"),
-        ]
     }
 
     // MARK: - Helpers
@@ -2484,12 +2401,13 @@ private struct SuggestionRow: View {
         Button { action(text) } label: {
             HStack(spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(MacTheme.mutedText)
                     .frame(width: 16)
                 Text(text)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.8))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.85))
+                    .multilineTextAlignment(.leading)
                 Spacer()
             }
             .padding(.horizontal, 10)

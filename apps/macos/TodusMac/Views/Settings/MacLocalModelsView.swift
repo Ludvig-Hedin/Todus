@@ -409,10 +409,10 @@ private struct MacLocalModelRow: View {
                     // "Built-in" — don't also render the redundant "Installed"
                     // capsule for it.
                     if model.runtime != .appleFM, state.isInstalled {
-                        MacBadge(text: "Installed", tint: .blue)
+                        MacBadge(text: "Installed", tint: .secondary)
                     }
                     if isSelected {
-                        MacBadge(text: "Active", tint: .accentColor)
+                        MacBadge(text: "Active", tint: MacTheme.accent)
                     }
                 }
                 if let reason {
@@ -461,7 +461,7 @@ private struct MacLocalModelRow: View {
         switch state {
         case .downloading(let progress, let down, let total):
             VStack(alignment: .leading, spacing: 2) {
-                ProgressView(value: progress).tint(.blue)
+                ProgressView(value: progress).tint(.primary)
                 Text(progressCaption(down: down, total: total))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(MacTheme.textSecondary)

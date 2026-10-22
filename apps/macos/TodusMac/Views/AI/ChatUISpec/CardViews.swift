@@ -705,7 +705,7 @@ struct MacInlineComposeCardView: View {
                             Text(sendStatus == "sent" ? "Sent" : "Send").font(.caption).fontWeight(.semibold)
                         }
                         .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(Color.blue).foregroundColor(.white).clipShape(Capsule())
+                        .background(MacTheme.accent).foregroundColor(MacTheme.primaryButtonForeground).clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(isLocked || to.isEmpty)
@@ -880,7 +880,7 @@ struct MacActionConfirmationCardView: View {
                             Image(systemName: "arrow.uturn.backward").font(.system(size: 11))
                             Text("Undo").font(.caption).fontWeight(.medium)
                         }
-                        .foregroundStyle(Color.blue)
+                        .foregroundStyle(MacTheme.accent)
                     }
                     .buttonStyle(.plain)
                 }
@@ -906,7 +906,7 @@ struct MacQuoteCardView: View {
     var body: some View {
         if let p = parsed {
             HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 1.5).fill(Color.blue).frame(width: 3)
+                RoundedRectangle(cornerRadius: 1.5).fill(MacTheme.accent).frame(width: 3)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(p.quote).font(.subheadline).italic()
                     if let label = p.sourceLabel {
@@ -1094,10 +1094,10 @@ struct MacChecklistCardView: View {
                                     .frame(width: 16, height: 16)
                                 if checks[item.id] ?? item.done {
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(Color.blue).frame(width: 16, height: 16)
+                                        .fill(MacTheme.accent).frame(width: 16, height: 16)
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(MacTheme.primaryButtonForeground)
                                 }
                             }
                             let isDone = checks[item.id] ?? item.done
@@ -1199,9 +1199,9 @@ struct MacWeeklyAgendaCardView: View {
     private func densityColor(_ count: Int) -> Color {
         switch count {
         case 0: return .clear
-        case 1...2: return Color.blue.opacity(0.18)
-        case 3...5: return Color.blue.opacity(0.40)
-        default: return Color.blue
+        case 1...2: return MacTheme.accent.opacity(0.18)
+        case 3...5: return MacTheme.accent.opacity(0.40)
+        default: return MacTheme.accent
         }
     }
 
@@ -1225,10 +1225,10 @@ struct MacWeeklyAgendaCardView: View {
                                 .font(.system(size: 9, weight: .medium))
                                 .foregroundStyle(MacTheme.textSecondary)
                             ZStack {
-                                if isToday { Circle().fill(Color.blue).frame(width: 24, height: 24) }
+                                if isToday { Circle().fill(MacTheme.accent).frame(width: 24, height: 24) }
                                 Text(dom)
                                     .font(.system(size: 13, weight: isToday ? .semibold : .regular))
-                                    .foregroundStyle(isToday ? Color.white : MacTheme.textPrimary)
+                                    .foregroundStyle(isToday ? MacTheme.primaryButtonForeground : MacTheme.textPrimary)
                             }
                             ZStack {
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)

@@ -479,7 +479,7 @@ struct MacSettingsView: View {
                             }
                             .font(.system(size: 11))
                             .buttonStyle(.plain)
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(MacTheme.textPrimary)
                         }
                     }
                 } else if activeSessions.isEmpty {

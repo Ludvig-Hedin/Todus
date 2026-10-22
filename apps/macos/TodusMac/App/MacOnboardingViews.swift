@@ -51,7 +51,7 @@ struct MacOnboardingPrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.white.opacity(configuration.isPressed ? 0.88 : 1))
+            .foregroundStyle(MacTheme.primaryButtonForeground.opacity(configuration.isPressed ? 0.88 : 1))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
             .interactiveHitTarget(expansion: 6)
@@ -106,7 +106,7 @@ struct MacGmailOnboardingView: View {
                         GmailIconView(size: 20)
                         if isConnecting {
                             ProgressView()
-                                .tint(.white)
+                                .tint(MacTheme.primaryButtonForeground)
                                 .scaleEffect(0.85)
                         }
                         Text(isConnecting ? "Connecting…" : (errorMessage != nil ? "Try again" : "Connect Gmail"))
@@ -183,7 +183,7 @@ struct MacRemindersOnboardingView: View {
                         AppleRemindersIconView(size: 20)
                         if isConnecting {
                             ProgressView()
-                                .tint(.white)
+                                .tint(MacTheme.primaryButtonForeground)
                                 .scaleEffect(0.85)
                         }
                         Text(isConnecting ? "Connecting…" : "Connect Apple Reminders")
@@ -265,7 +265,7 @@ struct MacCalendarOnboardingView: View {
                             AppleCalendarIconView(size: 20)
                             if isRequestingAccess {
                                 ProgressView()
-                                    .tint(.white)
+                                    .tint(MacTheme.primaryButtonForeground)
                                     .scaleEffect(0.85)
                             }
                             Text(isRequestingAccess ? "Requesting…" : "Enable Calendar Access")
@@ -452,7 +452,7 @@ struct MacNotificationsOnboardingView: View {
                             Image(systemName: "bell.fill")
                             if isRequesting {
                                 ProgressView()
-                                    .tint(.white)
+                                    .tint(MacTheme.primaryButtonForeground)
                                     .scaleEffect(0.85)
                             }
                             Text(isRequesting ? "Requesting…" : "Enable Notifications")

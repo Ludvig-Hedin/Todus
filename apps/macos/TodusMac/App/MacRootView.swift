@@ -376,8 +376,10 @@ struct MacRootView: View {
     /// Reset by the `showsOnboarding` change handler so re-login refreshes correctly.
     @State private var didFetchProfileForSession = false
 
-    // Accent color — drives .tint() on root so SwiftUI controls update immediately
-    @AppStorage("mac_accent_color") private var accentColorKey = "blue"
+    /// Docked assistant width bounds. The minimum keeps the panel header on one
+    /// line; the maximum leaves room for the sidebar and the page beside it.
+    private static let sidePaneMinWidth: Double = 320
+    private static let sidePaneMaxWidth: Double = 520
 
     var body: some View {
         Group {
@@ -655,13 +657,16 @@ struct MacRootView: View {
                 .gesture(
                     DragGesture(minimumDistance: 1)
                         .onChanged { value in
-                            if sidePaneDragStartWidth == nil { sidePaneDragStartWidth = CGFloat(sidePaneWidth) }
+                            if sidePaneDragStartWidth == nil {
+                                // Start from the width on screen, not a stale stored value.
+                                sidePaneDragStartWidth = CGFloat(min(max(sidePaneWidth, Self.sidePaneMinWidth), Self.sidePaneMaxWidth))
+                            }
                             let start = sidePaneDragStartWidth ?? CGFloat(sidePaneWidth)
                             let proposed = start - value.translation.width
                             var txn = Transaction()
                             txn.disablesAnimations = true
                             withTransaction(txn) {
-                                sidePaneWidth = Double(max(280, min(600, proposed)))
+                                sidePaneWidth = Double(max(Self.sidePaneMinWidth, min(Self.sidePaneMaxWidth, proposed)))
                             }
                         }
                         .onEnded { _ in sidePaneDragStartWidth = nil }
@@ -672,7 +677,7 @@ struct MacRootView: View {
                     displayMode: assistantDisplayModeBinding,
                     currentSelection: selection
                 )
-                .frame(width: CGFloat(sidePaneWidth))
+                .frame(width: CGFloat(min(max(sidePaneWidth, Self.sidePaneMinWidth), Self.sidePaneMaxWidth)))
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
@@ -775,7 +780,8 @@ struct MacRootView: View {
 
                 // Calendar manages its own scroll and needs edge-to-edge layout;
                 // other views use a standard padded ScrollView wrapper.
-                if selection.category == "calendar" || selection.category == "docs" || selection.category == "email" {
+                if selection.category == "calendar" || selection.category == "docs" || selection.category == "email"
+                    || (!services.authService.isAuthenticated && accountOnlyFeatureName(for: selection) != nil) {
                     // These views manage their own layout/scroll and need edge-to-edge frames.
                     // WKWebView (docs) must not be wrapped in a ScrollView — it has no intrinsic height
                     // and would render as 0-height (black) inside one.
@@ -807,8 +813,19 @@ struct MacRootView: View {
                     .transition(.scale(scale: 0.8).combined(with: .opacity))
                 }
             }
+            // One hairline under the toolbar so the page's column dividers end on a
+            // clear top bar instead of fading out into the window chrome.
             .overlay(alignment: .top) {
-                if !services.networkMonitor.isConnected {
+                Rectangle()
+                    .fill(MacTheme.cardBorder)
+                    .frame(height: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .top) {
+                if services.authService.isSessionExpired && services.authService.isAuthenticated {
+                    sessionExpiredBanner
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                } else if !services.networkMonitor.isConnected {
                     HStack(spacing: 5) {
                         Image(systemName: "wifi.slash")
                             .imageScale(.small)
@@ -824,6 +841,7 @@ struct MacRootView: View {
                 }
             }
             .animation(MacTheme.Motion.slow, value: services.networkMonitor.isConnected)
+            .animation(MacTheme.Motion.base, value: services.authService.isSessionExpired)
             .animation(MacTheme.Motion.base, value: isAssistantPresented)
             .navigationTitle(selection.title)
             // Hide the toolbar's own background so the content-area
@@ -832,24 +850,16 @@ struct MacRootView: View {
             // that only happened with .visible which drew an opaque bar.)
             .toolbarBackground(.hidden, for: .windowToolbar)
             .toolbar {
-                // Context-specific toolbar items based on active view
-                ToolbarItemGroup(placement: .secondaryAction) {
-                    contextToolbarItems
-                }
-
                 ToolbarItemGroup(placement: .primaryAction) {
                     // Notifications — AI-powered digest of tasks due, events, and important emails
                     Button {
                         isNotificationsPresented = true
                     } label: {
-                        Image(systemName: "bell")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary.opacity(0.9))
+                        Label("Daily Brief", systemImage: "bell")
                     }
                     .help("Daily Brief")
                     .accessibilityLabel("Notifications")
                     .accessibilityHint("Opens your daily brief with tasks, events, and emails")
-                    .macClickablePointer()
                     .popover(isPresented: $isNotificationsPresented, arrowEdge: .bottom) {
                         MacNotificationCenterView(onOpen: { relatedId, type in
                             // Route the notification tap to the relevant tab so the popover
@@ -871,12 +881,36 @@ struct MacRootView: View {
                         })
                     }
 
+                    // Create / compose
+                    Button {
+                        isCreatePresented = true
+                    } label: {
+                        Label("New Item", systemImage: "square.and.pencil")
+                    }
+                    .help("New Item (⌘N)")
+                    .accessibilityLabel("Create new item")
+                    .keyboardShortcut("n", modifiers: .command)
+
+                    // Search — ⌘K (command palette convention)
+                    Button {
+                        isSearchPresented = true
+                    } label: {
+                        Label("Search", systemImage: "magnifyingglass")
+                    }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .help("Search (⌘K)")
+                    .accessibilityLabel("Search")
+
                     Menu {
                         Button("Preferences…  ⌘,") { openWindow(id: "settings") }
                         Divider()
                         Button("New Email  ⌘⇧E") { isComposePresented = true }
                         Button("Refresh  ⌘R") {
                             Task { await services.emailService.refreshVisible(triggerSync: true) }
+                        }
+                        // Lived as a lone toolbar button in the middle of the window bar.
+                        if selection.category == "email" {
+                            Button("Mark All Read  ⌘⇧M") { markAllEmailRead() }
                         }
                         Divider()
                         Button("Toggle Sidebar  ⌘B") {
@@ -896,58 +930,11 @@ struct MacRootView: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary.opacity(0.9))
+                        Label("More Options", systemImage: "ellipsis")
                     }
-                    .tint(Color.primary.opacity(0.55))
+                    .menuIndicator(.hidden)
                     .help("More Options")
                     .accessibilityLabel("More options menu")
-                    .macClickablePointer()
-
-                    // Create / compose
-                    Button {
-                        isCreatePresented = true
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 28, height: 28)
-                            .background(
-                                MacTheme.surfaceCard.opacity(0.95),
-                                in: RoundedRectangle(cornerRadius: MacTheme.compactRadius, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: MacTheme.compactRadius, style: .continuous)
-                                    .stroke(MacTheme.cardBorder.opacity(0.9), lineWidth: 0.6)
-                            )
-                    }
-                    .help("New Item (⌘N)")
-                    .accessibilityLabel("Create new item")
-                    .macClickablePointer()
-                    .keyboardShortcut("n", modifiers: .command)
-
-                    // Search — ⌘K (command palette convention)
-                    Button {
-                        isSearchPresented = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 28, height: 28)
-                            .background(
-                                MacTheme.surfaceCard.opacity(0.95),
-                                in: RoundedRectangle(cornerRadius: MacTheme.compactRadius, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: MacTheme.compactRadius, style: .continuous)
-                                    .stroke(MacTheme.cardBorder.opacity(0.9), lineWidth: 0.6)
-                            )
-                    }
-                    .macClickablePointer()
-                    .keyboardShortcut("k", modifiers: .command)
-                    .help("Search (⌘K)")
-                    .accessibilityLabel("Search")
                 }
             }
         }
@@ -1011,12 +998,7 @@ struct MacRootView: View {
 
                 // ⌘⇧M — Mark all read (email)
                 Button("") {
-                    if selection.category == "email" {
-                        Task {
-                            let ids = services.emailService.threads.filter(\.unread).map(\.id)
-                            if !ids.isEmpty { await services.emailService.markAsRead(ids: ids) }
-                        }
-                    }
+                    if selection.category == "email" { markAllEmailRead() }
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
 
@@ -1138,30 +1120,33 @@ struct MacRootView: View {
         hasAppliedStartupSelection = true
     }
 
-    // MARK: - Context Toolbar
-
-    /// Toolbar items that change based on the active view.
-    /// Only functional actions are shown — filter menus removed until backend filtering is wired up.
-    @ViewBuilder
-    private var contextToolbarItems: some View {
-        switch selection.category {
-        case "email":
-            // Mark all read — functional, wired to EmailService
-            Button {
-                Task {
-                    let ids = services.emailService.threads.filter(\.unread).map(\.id)
-                    if !ids.isEmpty {
-                        await services.emailService.markAsRead(ids: ids)
-                    }
-                }
-            } label: {
-                Image(systemName: "envelope.open")
+    private func markAllEmailRead() {
+        Task {
+            let ids = services.emailService.threads.filter(\.unread).map(\.id)
+            if !ids.isEmpty {
+                await services.emailService.markAsRead(ids: ids)
             }
-            .help("Mark All Read")
+        }
+    }
 
-        default:
-            // No context toolbar items for calendar, tasks, home
-            EmptyView()
+    /// Shown when the API rejected the saved session and a silent refresh failed.
+    /// Every account screen fails until the user signs in again, so the fix sits
+    /// above all of them instead of inside each error state.
+    private var sessionExpiredBanner: some View {
+        HStack(spacing: MacTheme.spacing12) {
+            Text("Your session has expired.")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(MacTheme.textPrimary)
+            Spacer(minLength: MacTheme.spacing8)
+            Button("Sign In") { services.signOut() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, MacTheme.spacing16)
+        .padding(.vertical, MacTheme.spacing8)
+        .background(MacTheme.surfaceCard)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MacTheme.cardBorder).frame(height: 0.5)
         }
     }
 
@@ -1169,6 +1154,29 @@ struct MacRootView: View {
 
     @ViewBuilder
     private func contentView(for currentSelection: MacPrimarySelection) -> some View {
+        if !services.authService.isAuthenticated,
+           let feature = accountOnlyFeatureName(for: currentSelection) {
+            // Guests have no account session, so these screens can only fail.
+            MacSignInRequiredView(featureName: feature) {
+                services.authService.hasSeenOnboarding = false
+            }
+        } else {
+            accountContentView(for: currentSelection)
+        }
+    }
+
+    /// Screens that read from the Todus backend and cannot work as a guest.
+    private func accountOnlyFeatureName(for selection: MacPrimarySelection) -> String? {
+        switch selection {
+        case .email: "Email"
+        case .meetings: "Meetings"
+        case .docs: "Docs"
+        default: nil
+        }
+    }
+
+    @ViewBuilder
+    private func accountContentView(for currentSelection: MacPrimarySelection) -> some View {
         switch currentSelection {
         case .home:
             MacHomeView(
@@ -1258,5 +1266,25 @@ struct MacRootView: View {
                 selectedEmailThread = IdentifiableString(value: threadId)
             }
         )
+    }
+}
+
+// MARK: - Sign-in required
+
+/// Empty state for account-only screens while browsing as a guest.
+struct MacSignInRequiredView: View {
+    let featureName: String
+    let onSignIn: () -> Void
+
+    var body: some View {
+        VStack(spacing: MacTheme.spacing12) {
+            Text("Sign in to use \(featureName)")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(MacTheme.textPrimary)
+            Button("Sign In", action: onSignIn)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

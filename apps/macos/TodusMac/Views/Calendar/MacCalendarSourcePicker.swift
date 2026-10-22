@@ -40,7 +40,7 @@ struct MacCalendarSourcePicker: View {
                     ForEach(googleConnections, id: \.id) { conn in
                         let sources = services.googleCalendarService.sources(forConnectionId: conn.id)
                         if !sources.isEmpty || services.googleCalendarService.scopeMissingConnectionIds.contains(conn.id) {
-                            sectionHeader(conn.email, dotColor: Color(hex: conn.displayColor) ?? .accentColor)
+                            sectionHeader(conn.email, dotColor: Color(hex: conn.displayColor) ?? MacTheme.accent)
                             if services.googleCalendarService.scopeMissingConnectionIds.contains(conn.id) {
                                 Text("Reconnect to enable calendar editing.")
                                     .font(.caption)

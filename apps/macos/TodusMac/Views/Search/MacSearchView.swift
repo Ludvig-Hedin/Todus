@@ -318,7 +318,7 @@ struct MacSearchView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .foregroundStyle(isSelected ? Color.white : MacTheme.textSecondary)
+            .foregroundStyle(isSelected ? MacTheme.primaryButtonForeground : MacTheme.textSecondary)
             .background(
                 Capsule()
                     .fill(isSelected ? MacTheme.accent : MacTheme.badgeSurface)

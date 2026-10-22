@@ -204,10 +204,19 @@ struct MacTasksView: View {
 
     // MARK: - Toolbar
 
+    /// Full labels when the row fits; icon-only buttons on narrow windows so
+    /// labels never wrap onto several lines.
     private var toolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            toolbarRow(compact: false)
+            toolbarRow(compact: true)
+        }
+    }
+
+    private func toolbarRow(compact: Bool) -> some View {
         HStack(spacing: MacTheme.spacing8) {
             // View mode picker
-            viewModePicker
+            viewModePicker(compact: compact)
 
             if services.isSyncingSharedFolders {
                 MacInlineRefreshBadge(label: "Syncing")
@@ -216,16 +225,17 @@ struct MacTasksView: View {
             if !services.remindersSyncEnabled
                 || services.remindersSyncService.authorizationState() != .authorized
             {
-                connectRemindersButton
+                connectRemindersButton(compact: compact)
             }
 
             Button {
                 onCreateItem()
             } label: {
                 Label("Add Task", systemImage: "plus")
+                    .labelStyle(AdaptiveToolbarLabelStyle(compact: compact))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(MacTheme.textPrimary)
-                    .padding(.horizontal, MacTheme.spacing12)
+                    .padding(.horizontal, compact ? MacTheme.spacing8 : MacTheme.spacing12)
                     .padding(.vertical, MacTheme.spacing6)
                     .background(MacTheme.surfaceCard, in: RoundedRectangle(cornerRadius: MacTheme.buttonRadius, style: .continuous))
                     .overlay(
@@ -236,8 +246,9 @@ struct MacTasksView: View {
             .buttonStyle(.plain)
             .interactiveHitTarget(expansion: 6)
             .macClickablePointer()
+            .help("Add Task")
 
-            Spacer()
+            Spacer(minLength: MacTheme.spacing8)
 
             // Search field
             HStack(spacing: MacTheme.spacing6) {
@@ -248,7 +259,7 @@ struct MacTasksView: View {
                 TextField("Search tasks...", text: $searchText)
                     .font(.system(size: 12))
                     .textFieldStyle(.plain)
-                    .frame(maxWidth: 200)
+                    .frame(minWidth: compact ? 90 : 120, maxWidth: 200)
 
                 if !searchText.isEmpty {
                     Button {
@@ -281,8 +292,12 @@ struct MacTasksView: View {
                 }
             } label: {
                 HStack(spacing: MacTheme.spacing6) {
-                    Text(sortOrder.title)
-                        .font(.system(size: 11, weight: .semibold))
+                    if !compact {
+                        Text(sortOrder.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.system(size: 12, weight: .medium))
                 }
@@ -301,11 +316,13 @@ struct MacTasksView: View {
             .menuStyle(.borderlessButton)
             .interactiveHitTarget(expansion: 6)
             .tint(Color.primary.opacity(0.7))
+            .fixedSize()
             .macClickablePointer()
+            .help("Sort: \(sortOrder.title)")
         }
     }
 
-    private var connectRemindersButton: some View {
+    private func connectRemindersButton(compact: Bool) -> some View {
         Button {
             Task { await connectAppleReminders() }
         } label: {
@@ -316,11 +333,15 @@ struct MacTasksView: View {
                         .scaleEffect(0.65)
                         .frame(width: 14, height: 14)
                 }
-                Text(isConnectingReminders ? "Connecting…" : "Connect Apple Reminders")
-                    .font(.system(size: 12, weight: .semibold))
+                if !compact {
+                    Text(isConnectingReminders ? "Connecting…" : "Connect Apple Reminders")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
             .foregroundStyle(MacTheme.textPrimary)
-            .padding(.horizontal, MacTheme.spacing12)
+            .padding(.horizontal, compact ? MacTheme.spacing8 : MacTheme.spacing12)
             .padding(.vertical, MacTheme.spacing6)
             .background(MacTheme.surfaceCard, in: RoundedRectangle(cornerRadius: MacTheme.buttonRadius, style: .continuous))
             .overlay(
@@ -330,7 +351,7 @@ struct MacTasksView: View {
         }
         .buttonStyle(.plain)
         .disabled(isConnectingReminders)
-        .help("Sync tasks with Apple Reminders")
+        .help("Connect Apple Reminders")
         .interactiveHitTarget(expansion: 6)
         .macClickablePointer()
     }
@@ -360,7 +381,7 @@ struct MacTasksView: View {
     }
 
     /// Same visual system as `CalendarViewModePicker` — strong selected pill on a recessed track.
-    private var viewModePicker: some View {
+    private func viewModePicker(compact: Bool) -> some View {
         HStack(spacing: 2) {
             ForEach(TaskViewMode.allCases) { mode in
                 let isSelected = viewMode == mode
@@ -372,20 +393,28 @@ struct MacTasksView: View {
                     HStack(spacing: 6) {
                         Image(systemName: mode.systemImage)
                             .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                        Text(mode.shortTitle)
-                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                        if !compact {
+                            Text(mode.shortTitle)
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                     .foregroundStyle(isSelected ? MacTheme.textPrimary : MacTheme.mutedText)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background {
                         if isSelected {
-                            Capsule(style: .continuous)
+                            // ViewThatFits measures both toolbar variants, so only the
+                            // full one owns the matched-geometry id.
+                            let pill = Capsule(style: .continuous)
                                 .fill(MacTheme.segmentedSelectedPill)
                                 .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
-                                .matchedGeometryEffect(id: "task-view-mode-pill", in: taskViewModeSegmentNamespace)
+                            if compact {
+                                pill
+                            } else {
+                                pill.matchedGeometryEffect(id: "task-view-mode-pill", in: taskViewModeSegmentNamespace)
+                            }
                         }
                     }
                     .contentShape(Capsule())
@@ -394,6 +423,7 @@ struct MacTasksView: View {
                 .focusEffectDisabled()
                 .interactiveHitTarget(expansion: 6)
                 .macClickablePointer()
+                .help(mode.shortTitle)
             }
         }
         .padding(3)

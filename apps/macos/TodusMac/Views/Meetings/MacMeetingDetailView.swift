@@ -147,7 +147,7 @@ struct MacMeetingDetailView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .background(MacTheme.accent.opacity(0.12), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .macClickablePointer()
@@ -176,8 +176,8 @@ struct MacMeetingDetailView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: MacTheme.compactRadius, style: .continuous))
-                    .foregroundStyle(Color.accentColor)
+                    .background(MacTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: MacTheme.compactRadius, style: .continuous))
+                    .foregroundStyle(MacTheme.accent)
                 }
                 .buttonStyle(.plain)
                 .macClickablePointer()
@@ -343,7 +343,7 @@ struct MacMeetingDetailView: View {
                     .font(.system(size: 11))
                     .buttonStyle(.plain)
                     .macClickablePointer()
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(MacTheme.accent)
                 }
             }
 
@@ -408,7 +408,7 @@ struct MacMeetingDetailView: View {
                         .foregroundStyle(
                             (qaInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAskingQuestion)
                                 ? Color.secondary
-                                : Color.accentColor
+                                : MacTheme.accent
                         )
                 }
                 .buttonStyle(.plain)
@@ -451,7 +451,7 @@ struct MacMeetingDetailView: View {
                 .padding(.vertical, 6)
                 .background(
                     msg.role == "user"
-                        ? Color.accentColor.opacity(0.15)
+                        ? MacTheme.accent.opacity(0.15)
                         : Color.primary.opacity(0.05),
                     in: RoundedRectangle(cornerRadius: MacTheme.compactRadius, style: .continuous)
                 )

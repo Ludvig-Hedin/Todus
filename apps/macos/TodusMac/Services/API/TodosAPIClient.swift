@@ -280,7 +280,9 @@ final class TodosAPIClient {
                         let refreshed = await authService.attemptSilentRefresh()
                         if refreshed { continue }
                     }
-                    authService.isSessionExpired = true
+                    // Guests (and a refresh that already signed out) have no session
+                    // left to expire, so their 401s must not raise the banner.
+                    if authService.isAuthenticated { authService.isSessionExpired = true }
                     throw APIError.unauthorized
                 }
 

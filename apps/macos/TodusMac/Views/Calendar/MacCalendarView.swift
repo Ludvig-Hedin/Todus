@@ -307,12 +307,31 @@ struct MacCalendarView: View {
         MacTheme.segmentedTrack
     }
 
+    /// One row when the title and controls fit; otherwise the controls move to
+    /// a second row so the month name is never cut off.
     private var calendarHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) {
+                calendarHeaderTitle
+                Spacer(minLength: 10)
+                calendarHeaderControls
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                calendarHeaderTitle
+                calendarHeaderControls
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var calendarHeaderTitle: some View {
         HStack(alignment: .center, spacing: 10) {
             // Large month/date title — Apple Calendar uses ~24pt regular weight (no app-icon tile: avoids duplicate branding with the sidebar)
             Text(headerText)
                 .font(MacTheme.calendarTitleFont())
                 .foregroundStyle(MacTheme.textPrimary)
+                .lineLimit(1)
+                .fixedSize()
 
             if isLoading {
                 if events.isEmpty {
@@ -322,9 +341,11 @@ struct MacCalendarView: View {
                     MacInlineRefreshBadge()
                 }
             }
+        }
+    }
 
-            Spacer()
-
+    private var calendarHeaderControls: some View {
+        HStack(alignment: .center, spacing: 10) {
             // Navigation arrows — circular, same surface as picker
             HStack(spacing: 4) {
                 calendarNavButton(icon: "chevron.left") { navigate(by: -1) }
@@ -338,7 +359,9 @@ struct MacCalendarView: View {
                 withAnimation(MacTheme.Motion.base) { selectedDate = Date() }
             } label: {
                 Text("Today")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize()
                     .foregroundStyle(Color.primary.opacity(0.75))
                     .padding(.horizontal, 12)
                     .frame(height: headerControlHeight)
@@ -375,6 +398,7 @@ struct MacCalendarView: View {
 
             // Apple Calendar-style segmented control
             CalendarViewModePicker(selection: $viewMode)
+                .fixedSize()
         }
     }
 
@@ -1532,7 +1556,9 @@ struct CalendarViewModePicker: View {
                     }
                 } label: {
                     Text(mode)
-                        .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                        .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                        .lineLimit(1)
+                        .fixedSize()
                         .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)

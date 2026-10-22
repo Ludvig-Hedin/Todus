@@ -160,7 +160,7 @@ struct MacMeetingDetailView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .background(MacTheme.accent.opacity(0.12), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(isSchedulingBot)
@@ -321,7 +321,7 @@ struct MacMeetingDetailView: View {
                     }
                     .font(.system(size: 11))
                     .buttonStyle(.plain)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(MacTheme.accent)
                 }
             }
 
@@ -379,7 +379,7 @@ struct MacMeetingDetailView: View {
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 20))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(MacTheme.accent)
                 }
                 .buttonStyle(.plain)
                 .disabled(qaInput.trimmingCharacters(in: .whitespaces).isEmpty || isAskingQuestion)
@@ -482,7 +482,7 @@ private struct MeetingQAMessageRow: View {
 
     private var isUserMessage: Bool { message.role == "user" }
     private var bubbleColor: Color {
-        isUserMessage ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05)
+        isUserMessage ? MacTheme.accent.opacity(0.15) : Color.primary.opacity(0.05)
     }
     private var bubbleAlignment: Alignment {
         isUserMessage ? .trailing : .leading

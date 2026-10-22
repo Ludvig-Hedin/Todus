@@ -65,7 +65,7 @@ struct MacToastOverlay: View {
         switch message.style {
         case .success: return .green
         case .failure: return .orange
-        case .info: return .accentColor
+        case .info: return MacTheme.accent
         }
     }
 }

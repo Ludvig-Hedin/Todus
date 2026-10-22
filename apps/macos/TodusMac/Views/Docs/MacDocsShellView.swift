@@ -17,8 +17,11 @@ struct MacDocsShellView: View {
                 isCreatingDocument: isCreatingDocument,
                 onNewDocument: { Task { await newDocumentTapped() } }
             )
-            .frame(minWidth: 200, idealWidth: 240, maxWidth: 300)
+            .frame(minWidth: 180, idealWidth: 220, maxWidth: 280)
+            // A firm but small minimum: the split view can never grow wider than
+            // the window, which used to shove the app sidebar off-screen.
             rightPane
+                .frame(minWidth: 340, maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(MacTheme.contentBackground)
@@ -151,25 +154,11 @@ struct MacDocsAllPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("All docs")
-                    .font(.system(size: 16, weight: .semibold))
-                Spacer()
-                sortMenu
-                Button(action: onNewDocument) {
-                    Label("New document", systemImage: "square.and.pencil")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isCreatingDocument)
-                .help("Create a new page (⌘N)")
-                // Segmented grid/list toggle. Matches the visual language of
-                // `viewModePicker` in MacTasksView — selected option gets a pill
-                // on a recessed track instead of a bare borderless button.
-                gridListPicker
-                TextField("Search", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 220)
+            // Full labels when they fit; icon-only controls on narrow panes so
+            // the title and buttons never wrap or truncate.
+            ViewThatFits(in: .horizontal) {
+                header(compact: false)
+                header(compact: true)
             }
             .padding(.horizontal, MacTheme.spacing20)
             .padding(.vertical, MacTheme.spacing12)
@@ -227,10 +216,37 @@ struct MacDocsAllPane: View {
         }
     }
 
+    private func header(compact: Bool) -> some View {
+        HStack(spacing: MacTheme.spacing8) {
+            Text("All docs")
+                .font(.system(size: 17, weight: .semibold))
+                .lineLimit(1)
+                .fixedSize()
+            Spacer(minLength: MacTheme.spacing8)
+            sortMenu(compact: compact)
+            Button(action: onNewDocument) {
+                Label("New document", systemImage: "square.and.pencil")
+                    .labelStyle(AdaptiveToolbarLabelStyle(compact: compact))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(isCreatingDocument)
+            .help("Create a new page (⌘N)")
+            // Segmented grid/list toggle. Matches the visual language of
+            // `viewModePicker` in MacTasksView — selected option gets a pill
+            // on a recessed track instead of a bare borderless button.
+            gridListPicker
+            TextField("Search", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: compact ? 100 : 140, maxWidth: 220)
+        }
+    }
+
     /// Sort picker — `Picker` inside a `Menu` so SwiftUI renders the active
     /// mode with a checkmark automatically (the previous `Button + sibling
     /// Image` markup didn't render the checkmark on macOS Menus).
-    private var sortMenu: some View {
+    private func sortMenu(compact: Bool) -> some View {
         Menu {
             Picker("Sort", selection: $sortModeRaw) {
                 ForEach(DocsSortMode.allCases) { mode in
@@ -241,13 +257,14 @@ struct MacDocsAllPane: View {
             .pickerStyle(.inline)
         } label: {
             Label(sortMode.label, systemImage: sortMode.systemImage)
-                .font(.system(size: 12))
+                .labelStyle(AdaptiveToolbarLabelStyle(compact: compact))
+                .font(.system(size: 13))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Sort documents")
+        .help("Sort: \(sortMode.label)")
     }
 
     /// Loading state shows a grid of redacted skeleton cards so users get a
@@ -302,7 +319,7 @@ struct MacDocsAllPane: View {
             Text("Couldn’t load docs")
                 .font(.system(size: 16, weight: .semibold))
             Text(message)
-                .font(.system(size: 12))
+                .font(.system(size: 13))
                 .multilineTextAlignment(.center)
                 .foregroundStyle(MacTheme.mutedText)
                 .frame(maxWidth: 420)
@@ -326,8 +343,7 @@ struct MacDocsAllPane: View {
             }
         }
         .padding(3)
-        .background(MacTheme.surfaceCard, in: Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).stroke(MacTheme.cardBorder, lineWidth: 0.5))
+        .background(MacTheme.segmentedTrack, in: Capsule(style: .continuous))
     }
 
     private func gridListSegment(
@@ -345,7 +361,8 @@ struct MacDocsAllPane: View {
                 .background {
                     if isSelected {
                         Capsule(style: .continuous)
-                            .fill(MacTheme.accent.opacity(0.12))
+                            .fill(MacTheme.segmentedSelectedPill)
+                            .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
                     }
                 }
                 .contentShape(Capsule())
@@ -360,7 +377,7 @@ struct MacDocsAllPane: View {
             Text("No documents yet")
                 .font(.system(size: 16, weight: .semibold))
             Text("Start with a new document, or add one from the Docs sidebar when your workspace is ready.")
-                .font(.system(size: 12))
+                .font(.system(size: 13))
                 .multilineTextAlignment(.center)
                 .foregroundStyle(MacTheme.mutedText)
                 .frame(maxWidth: 360)
@@ -588,7 +605,7 @@ private struct DocCardView: View {
 
     private var cardFill: Color {
         if isSelected {
-            return MacTheme.accent.opacity(0.06)
+            return MacTheme.surfaceHover
         }
         if isHovered {
             return MacTheme.surfaceHover
@@ -598,7 +615,7 @@ private struct DocCardView: View {
 
     private var cardBorder: Color {
         if isSelected {
-            return MacTheme.accent
+            return Color.primary.opacity(0.35)
         }
         return MacTheme.cardBorder
     }
@@ -623,7 +640,7 @@ struct MacDocsSidebarView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
                 Text("My space")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button(action: onNewDocument) {
                     Label("New", systemImage: "plus")
@@ -647,14 +664,14 @@ struct MacDocsSidebarView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(selectedDocId == nil ? MacTheme.accent.opacity(0.16) : Color.clear)
+                                    .fill(selectedDocId == nil ? Color.primary.opacity(0.08) : Color.clear)
                             )
                     }
                     .buttonStyle(.plain)
 
                     if !services.docsService.starredDocs.isEmpty {
                         Text("Starred")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(MacTheme.mutedText)
                         ForEach(services.docsService.starredDocs) { d in
                             sidebarRow(d)
@@ -663,7 +680,7 @@ struct MacDocsSidebarView: View {
                     ForEach(services.docsService.workspaces) { w in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(w.emoji.map { "\($0) \(w.name)" } ?? w.name)
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(MacTheme.mutedText)
                             ForEach(roots(w.id), id: \.id) { d in
                                 docOutline(d, w: w, depth: 0)
@@ -794,7 +811,7 @@ struct MacDocsSidebarView: View {
             .padding(.horizontal, 6)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(selectedDocId == d.id ? MacTheme.accent.opacity(0.16) : Color.clear)
+                    .fill(selectedDocId == d.id ? Color.primary.opacity(0.08) : Color.clear)
             )
             .contentShape(Rectangle())
         }
@@ -916,7 +933,7 @@ private struct DocsOutlineRow: View {
 
     private var rowFill: Color {
         if isSelected {
-            return MacTheme.accent.opacity(0.16)
+            return Color.primary.opacity(0.08)
         }
         if isHovered {
             return MacTheme.surfaceHover

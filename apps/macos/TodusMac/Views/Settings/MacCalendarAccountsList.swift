@@ -91,7 +91,7 @@ struct MacCalendarAccountsList: View {
         let scopeMissing = services.googleCalendarService.scopeMissingConnectionIds.contains(conn.id)
         let sources = services.googleCalendarService.sources(forConnectionId: conn.id)
         let isExpanded = expandedConnections.contains(conn.id)
-        let dotColor = Color(hex: conn.displayColor) ?? .accentColor
+        let dotColor = Color(hex: conn.displayColor) ?? MacTheme.accent
         let accountKey = "\(CalendarSourceIDPrefix.google):\(conn.id)"
 
         return VStack(alignment: .leading, spacing: 6) {

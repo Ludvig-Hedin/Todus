@@ -86,6 +86,8 @@ Six muted "refined editorial" accents. Hex identical across platforms in **light
 
 Storage keys: web — `ACCENT_COLOR_STORAGE_KEY` in `localStorage`. iOS / macOS — `accentPreference: AccentPreference` on `AppServices` / `MacAppServices` (UserDefaults-backed).
 
+**macOS chrome is neutral (owner decision, 2026-10-22):** the Mac app shows no blue. `MacTheme.accent` resolves to `Color.primary`, so selected tabs, segmented controls, primary buttons, unread dots and badges use near-black / near-white with `MacTheme.primaryButtonForeground` for text on filled controls. Never use `Color.accentColor` in Mac views: it ignores the root `.tint()` and falls back to the system accent (blue). The palette above still drives the Settings swatches; system switches keep `MacTheme.switchTint`.
+
 **Known followup:** iOS has two parallel accent stores (`@AppStorage("ios_accent_color")` synced to backend + `services.accentPreference` local-only). Both render the same canonical palette but don't sync to each other. Tracked in [DESIGN_SYSTEM_INCONSISTENCIES.md](DESIGN_SYSTEM_INCONSISTENCIES.md).
 
 ---

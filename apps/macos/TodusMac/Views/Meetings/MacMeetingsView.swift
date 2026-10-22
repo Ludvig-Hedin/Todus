@@ -337,7 +337,7 @@ struct MacMeetingsView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(
-                    Capsule().fill(isActive ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
+                    Capsule().fill(isActive ? MacTheme.accent.opacity(0.12) : Color.primary.opacity(0.04))
                 )
         }
         .buttonStyle(.plain)
@@ -438,7 +438,7 @@ struct MacMeetingRowView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(isSelected ? Color.accentColor.opacity(0.1) : Color.clear)
+            .background(isSelected ? MacTheme.accent.opacity(0.1) : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

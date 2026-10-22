@@ -210,17 +210,21 @@ struct MacSidebarView: View {
                 // Name — menu trigger. tint(.primary.opacity(0.5)) prevents the
                 // borderlessButton disclosure chevron from rendering in blue accent color.
                 Menu {
-                    Button("Profile") { onOpenSettings() }
-                    Divider()
-                    Button("Log Out", role: .destructive) {
-                        // Gate destructive sign-out behind a confirmation — accidental
-                        // taps used to wipe the session immediately with no undo.
-                        showLogOutConfirm = true
+                    if authService.isAuthenticated {
+                        Button("Profile") { onOpenSettings() }
+                        Divider()
+                        Button("Log Out", role: .destructive) {
+                            // Gate destructive sign-out behind a confirmation — accidental
+                            // taps used to wipe the session immediately with no undo.
+                            showLogOutConfirm = true
+                        }
+                    } else {
+                        Button("Sign In") { authService.hasSeenOnboarding = false }
                     }
                 } label: {
                     Text(displayName)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary.opacity(0.6))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.7))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -235,9 +239,9 @@ struct MacSidebarView: View {
                 // Gear icon pinned to trailing edge
                 Button(action: onOpenSettings) {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(.primary)
-                        .opacity(0.3)
+                        .opacity(0.5)
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
@@ -344,9 +348,9 @@ struct MacSidebarView: View {
             Button(action: onCompose) {
                 HStack(spacing: 6) {
                     Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .medium))
-                    Text("New Message")
                         .font(.system(size: 12, weight: .medium))
+                    Text("New Message")
+                        .font(.system(size: 13, weight: .medium))
                 }
                 .foregroundStyle(.secondary)
             }
@@ -421,7 +425,7 @@ struct MacSidebarView: View {
             .frame(width: 22, height: 22)
             .overlay(
                 Text(userInitial)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.primary)
                     .opacity(0.5)
             )
@@ -452,13 +456,14 @@ private struct SidebarItemButton: View {
             Button(action: action) {
                 HStack(spacing: 8) {
                     Image(systemName: systemImage)
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.5))
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.55))
                         .frame(width: 18)
 
                     Text(title)
                         .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.8))
+                        .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -476,7 +481,7 @@ private struct SidebarItemButton: View {
                     if let badgeCount, let trailingSystemImage {
                         HStack(spacing: 4) {
                             Text("\(badgeCount)")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                             Image(systemName: trailingSystemImage)
@@ -485,7 +490,7 @@ private struct SidebarItemButton: View {
                         }
                     } else if let badgeCount {
                         Text("\(badgeCount)")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     } else if let trailingSystemImage {
@@ -553,13 +558,14 @@ private struct SidebarChildItemButton: View {
                 if let icon = systemImage {
                     // Icon slot — fixed width keeps text left-edges aligned across all rows
                     Image(systemName: icon)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.4))
-                        .frame(width: 14, alignment: .center)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.5))
+                        .frame(width: 16, alignment: .center)
                 }
                 Text(title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.6))
+                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.7))
+                    .lineLimit(1)
 
                 Spacer(minLength: 0)
             }
@@ -630,7 +636,7 @@ private struct MiniCalendarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(monthName)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.primary.opacity(0.6))
 
             // Weekday headers
@@ -638,15 +644,18 @@ private struct MiniCalendarView: View {
                 columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7),
                 spacing: 2
             ) {
-                ForEach(Array(weekdaySymbols.enumerated()), id: \.offset) { _, day in
-                    Text(day)
-                        .font(.system(size: 9, weight: .semibold))
+                // Weekday headers. Every cell id is a unique string: the old Int ids
+                // (header offsets, blank indexes, day numbers) collided, so the lazy
+                // grid silently dropped the first week of the month.
+                ForEach(weekdaySymbols.indices.map { "weekday-\($0)" }, id: \.self) { key in
+                    Text(weekdaySymbols[Int(key.dropFirst("weekday-".count)) ?? 0])
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity)
                 }
 
                 // Empty cells before the 1st
-                ForEach(0..<firstWeekdayOffset, id: \.self) { _ in
+                ForEach((0..<firstWeekdayOffset).map { "blank-\($0)" }, id: \.self) { _ in
                     Text("")
                         .frame(maxWidth: .infinity)
                 }
@@ -656,12 +665,12 @@ private struct MiniCalendarView: View {
                     let isToday = day == todayDay
                     let isSelected = day == selectedDay
                     Text("\(day)")
-                        .font(.system(size: 10, weight: (isToday || isSelected) ? .bold : .regular))
-                        .foregroundStyle(isToday ? Color.accentColor : isSelected ? MacTheme.textPrimary : .primary.opacity(0.55))
+                        .font(.system(size: 11, weight: (isToday || isSelected) ? .bold : .regular))
+                        .foregroundStyle(isToday ? MacTheme.primaryButtonForeground : isSelected ? MacTheme.textPrimary : .primary.opacity(0.6))
                         .frame(width: 20, height: 20)
                         .background(
                             Circle()
-                                .fill(isToday ? Color.accentColor.opacity(0.15) : isSelected ? Color.primary.opacity(0.08) : .clear)
+                                .fill(isToday ? MacTheme.accent : isSelected ? Color.primary.opacity(0.08) : .clear)
                         )
                         .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())

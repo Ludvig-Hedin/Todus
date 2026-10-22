@@ -1218,7 +1218,7 @@ struct MacHomeView: View {
                             if isConnectingGmail {
                                 ProgressView()
                                     .controlSize(.mini)
-                                    .tint(.white)
+                                    .tint(MacTheme.primaryButtonForeground)
                             } else {
                                 Image(systemName: "link")
                                     .font(.system(size: 11, weight: .medium))

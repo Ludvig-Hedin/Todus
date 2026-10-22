@@ -70,11 +70,12 @@ enum MacTheme {
     /// `Toggle` / `NSSwitch` on-state. Root uses `.tint(.primary)` for monochrome chrome; switches need explicit blue.
     static let switchTint = Color(nsColor: .systemBlue)
 
-    /// Accent — resolves to SwiftUI's `Color.accentColor`, which is set by `.tint()`
-    /// on the root view. This ensures ALL accent uses (sidebar icons, buttons, badges)
-    /// show the exact same color. The root view calls `.tint(MacTheme.accentColor(for: key))`
-    /// so this getter always matches it.
-    static var accent: Color { .accentColor }
+    /// Accent — neutral by owner decision (2026-10-22): the Mac app has no blue
+    /// chrome. Selected tabs, primary buttons, badges and highlights all use the
+    /// primary text color (near-black in light mode, near-white in dark mode).
+    /// Do not use `Color.accentColor` in views: on macOS it ignores the root
+    /// `.tint()` and resolves to the system accent (blue by default).
+    static let accent = Color.primary
 
     /// Foreground for pill/circle buttons whose background is `MacTheme.accent` / `Color.primary`.
     /// Root uses `.tint(Color.primary)` → dark mode accent = white → white-on-white without this.
@@ -302,6 +303,23 @@ extension View {
     /// Web-style hand cursor on hover for primary click targets.
     func macClickablePointer() -> some View {
         pointerStyle(.link)
+    }
+}
+
+/// Toolbar label that drops its title on narrow windows. Pair with `.help()`
+/// so the icon-only form still has a tooltip.
+struct AdaptiveToolbarLabelStyle: LabelStyle {
+    var compact: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 6) {
+            configuration.icon
+            if !compact {
+                configuration.title
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
     }
 }
 
