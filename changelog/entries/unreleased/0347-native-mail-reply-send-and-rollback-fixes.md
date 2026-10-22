@@ -23,6 +23,6 @@ blocking Send. A cancelled forward or AI-drafted reply is restored when reopened
 failed archive, delete or move returns the thread to the folder it came from, never to
 another folder or twice. Signing out clears the Move to… label list.
 
-Evidence: macOS built from a clean copy of HEAD plus these changes. iOS compiled every
-source file; the final link failed because the disk filled (`errno=28`), so the iOS
-app binary was not produced. No device or live mailbox test ran.
+Evidence: macOS built from a clean copy of HEAD plus these changes. iOS first failed
+at link because the disk filled (`errno=28`); on 2026-10-22 a clean copy of 0ef81a8a
+built for the iOS Simulator (BUILD SUCCEEDED). No device or live mailbox test ran.
