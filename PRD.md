@@ -53,15 +53,19 @@ App launch
       • "Continue with Apple" (native)
       • "Continue with Google" (web OAuth — also connects Gmail)
       • "Continue with Email" (OTP code)
-  → Connect Apple Reminders (optional, skip available)
   → Connect Gmail (if signed in with Apple/Email — optional, skip available)
+  → Connect Apple Reminders (optional, skip available)
+      → Connecting → Connected → Continue (no automatic advance)
+  → Notifications permission (optional, skip available)
+  → Three product-tour pages, shown directly (skip available)
   → Land on Home tab
 ```
 
 **Key behaviors:**
 - Google sign-in automatically connects Gmail (OAuth scopes include `gmail.modify` for full read/write/send access, plus `gmail.readonly` and `gmail.send` as narrower fallbacks)
 - Apple/Email sign-in requires a separate Gmail connection step
-- Reminders connection is always optional but prompted first
+- Reminders connection is optional. While connecting, both connection and skip actions are disabled. Granted access shows a connected confirmation until Continue is tapped; denied access keeps the user on the page with a message and the option to retry or skip. The confirmation means access is granted and sync is enabled, not that every reminder has finished syncing.
+- After setup, the product tour opens directly without a separate opt-in question (owner decision, 2026-10-22).
 - The app is usable immediately after sign-in — email/calendar are additive
 
 ### 3.2 Return Visit

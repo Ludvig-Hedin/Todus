@@ -5,11 +5,13 @@ import SwiftData
 
 /// Shown once after sign-up to introduce Apple Reminders sync.
 /// Tapping "Connect" requests permission and imports existing reminders immediately.
+/// Successful connection stays on this page until the user taps Continue.
 /// "Skip" dismisses without enabling sync — user can always enable later in Settings.
 struct RemindersOnboardingView: View {
     @Environment(AppServices.self) private var services
     @Environment(\.modelContext) private var modelContext
     @State private var isConnecting = false
+    @State private var hasConnected = false
     @State private var deniedMessage: String?
 
     var body: some View {
@@ -33,7 +35,9 @@ struct RemindersOnboardingView: View {
 
                 Spacer().frame(height: 12)
 
-                Text("Connect Apple Reminders to keep your tasks aligned. If you skip, Todus still works normally and you can turn sync on later in Settings.")
+                Text(hasConnected
+                     ? "You can manage sync anytime in Settings."
+                     : "Connect Apple Reminders to keep your tasks aligned. If you skip, Todus still works normally and you can turn sync on later in Settings.")
                     .font(.system(size: 15, weight: .regular))
                     .foregroundStyle(AppTheme.mutedText)
                     .multilineTextAlignment(.center)
@@ -42,7 +46,13 @@ struct RemindersOnboardingView: View {
                 Spacer().frame(height: 28)
 
                 VStack(spacing: 12) {
-                    if let deniedMessage {
+                    if hasConnected {
+                        Label("Connected", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(AppTheme.Accents.blue)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .accessibilityIdentifier("remindersOnboarding.connected")
+                    } else if let deniedMessage {
                         onboardingMessage(text: deniedMessage, tint: AppTheme.danger)
                     } else {
                         onboardingMessage(
@@ -51,16 +61,21 @@ struct RemindersOnboardingView: View {
                         )
                     }
 
-                    // Connect button — requests permission, enables sync, imports reminders
                     Button {
-                        Task { await connect() }
+                        if hasConnected {
+                            services.hasConfiguredRemindersPrompt = true
+                        } else {
+                            Task { await connect() }
+                        }
                     } label: {
                         HStack(spacing: 8) {
-                            AppleRemindersIconView(size: 20)
+                            if !hasConnected {
+                                AppleRemindersIconView(size: 20)
+                            }
                             if isConnecting {
                                 ButtonInlineProgressView()
                             }
-                            Text(isConnecting ? "Connecting…" : "Connect Apple Reminders")
+                            Text(hasConnected ? "Continue" : (isConnecting ? "Connecting…" : "Connect Apple Reminders"))
                                 .font(.system(size: 15, weight: .semibold))
                         }
                         .frame(maxWidth: .infinity)
@@ -68,6 +83,7 @@ struct RemindersOnboardingView: View {
                     }
                     .buttonStyle(AppPrimaryButtonStyle())
                     .disabled(isConnecting)
+                    .accessibilityIdentifier("remindersOnboarding.primary")
 
                     // Skip — marks prompt as seen without enabling sync. Copy aligned
                     // with NotificationsOnboardingView's "Skip, decide later" tone.
@@ -79,6 +95,10 @@ struct RemindersOnboardingView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
                     .buttonStyle(.plain)
+                    .disabled(isConnecting || hasConnected)
+                    .opacity(hasConnected ? 0 : 1)
+                    .accessibilityHidden(hasConnected)
+                    .accessibilityIdentifier("remindersOnboarding.skip")
                 }
                 .padding(.horizontal, 24)
 
@@ -87,8 +107,11 @@ struct RemindersOnboardingView: View {
         }
     }
 
+    @MainActor
     private func connect() async {
+        guard !isConnecting && !hasConnected else { return }
         isConnecting = true
+        defer { isConnecting = false }
         deniedMessage = nil
         // Enable the flag first so requestRemindersPermissionIfNeeded proceeds
         services.remindersSyncEnabled = true
@@ -98,13 +121,12 @@ struct RemindersOnboardingView: View {
             await services.importFromReminders(in: modelContext)
             // Sync new app tasks back out to Reminders
             services.syncExistingTasksToReminders(in: modelContext)
-            services.hasConfiguredRemindersPrompt = true
+            hasConnected = true
         } else {
             // Permission denied — roll back the enabled flag
             services.remindersSyncEnabled = false
             deniedMessage = "Permission was not granted. You can keep going and enable Reminders later in Settings."
         }
-        isConnecting = false
     }
 
     private func onboardingMessage(text: String, tint: Color) -> some View {
