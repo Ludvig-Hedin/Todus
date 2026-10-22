@@ -252,7 +252,7 @@ struct NotificationCenterView: View {
     private func loadDigest() async {
         let service = NotificationDigestService(
             configuration: services.configuration,
-            authService: services.authService
+            apiClient: services.apiClient
         )
         digestService = service
 

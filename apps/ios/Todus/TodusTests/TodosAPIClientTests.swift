@@ -398,3 +398,79 @@ final class APIClientURLProtocolStub: URLProtocol, @unchecked Sendable {
     }
     override func stopLoading() {}
 }
+
+@MainActor
+final class NotificationDigestServiceTests: XCTestCase {
+    private func completion(_ content: String?) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "choices": [["message": ["content": content as Any? ?? NSNull()]]]
+        ])
+    }
+
+    func testProvider502UsesConfiguredAlternativeAndReturnsNotifications() async throws {
+        var models: [String] = []
+        let response = try completion("""
+        [{"id":"due-task","type":"task_due","title":"Due today","description":"Review draft","priority":"high","related_id":null}]
+        """)
+        let configuration = AppConfiguration.defaults
+        let service = NotificationDigestService(configuration: configuration) { body in
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            models.append(try XCTUnwrap(payload["model"] as? String))
+            XCTAssertEqual(payload["stream"] as? Bool, false)
+            XCTAssertEqual(payload["supportsGenerativeUI"] as? Bool, false)
+            if models.count == 1 {
+                throw APIError.httpError(statusCode: 502, body: "AI provider error")
+            }
+            return response
+        }
+        await service.fetchDigest(tasks: [], events: [], emailThreads: [])
+        XCTAssertEqual(models, Array(configuration.preferredModels.prefix(2)))
+        XCTAssertEqual(service.items.first?.id, "due-task")
+        XCTAssertNil(service.errorMessage)
+        XCTAssertFalse(service.isLoading)
+    }
+
+    func testExhaustedProvidersKeepFailureVisible() async {
+        var attempts = 0
+        let service = NotificationDigestService(configuration: .defaults) { _ in
+            attempts += 1
+            throw APIError.httpError(statusCode: 502, body: nil)
+        }
+        await service.fetchDigest(tasks: [], events: [], emailThreads: [])
+        XCTAssertEqual(attempts, AppConfiguration.defaults.preferredModels.count)
+        XCTAssertNotNil(service.errorMessage)
+        XCTAssertTrue(service.items.isEmpty)
+    }
+
+    func testAuthenticationAndCreditErrorsDoNotTryOtherModels() async {
+        for status in [401, 402, 429, 503] {
+            var attempts = 0
+            let service = NotificationDigestService(configuration: .defaults) { _ in
+                attempts += 1
+                throw APIError.httpError(statusCode: status, body: nil)
+            }
+            await service.fetchDigest(tasks: [], events: [], emailThreads: [])
+            XCTAssertEqual(attempts, 1)
+            XCTAssertNotNil(service.errorMessage)
+        }
+    }
+
+    func testMalformedAndToolOnlyCompletionsAreNotShownAsCaughtUp() async throws {
+        for content: String? in ["not JSON", nil] {
+            let data = try completion(content)
+            let service = NotificationDigestService(configuration: .defaults) { _ in data }
+            await service.fetchDigest(tasks: [], events: [], emailThreads: [])
+            XCTAssertNotNil(service.errorMessage)
+        }
+    }
+
+    func testValidEmptyDigestAndCodeFencesAreAccepted() async throws {
+        for content in ["[]", "```json\n[]\n```"] {
+            let data = try completion(content)
+            let service = NotificationDigestService(configuration: .defaults) { _ in data }
+            await service.fetchDigest(tasks: [], events: [], emailThreads: [])
+            XCTAssertNil(service.errorMessage)
+            XCTAssertTrue(service.items.isEmpty)
+        }
+    }
+}

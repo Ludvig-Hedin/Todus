@@ -54,21 +54,25 @@ final class NotificationDigestService {
     var isLoading = false
     var errorMessage: String?
 
-    private weak var authService: AuthService?
     private let configuration: AppConfiguration
-    /// Preferred transport when supplied — reuses the shared 401-refresh / retry /
-    /// header pipeline instead of the hand-rolled URLSession path below. Falls back
-    /// to URLSession when nil so legacy callers keep compiling without changes.
-    private weak var apiClient: TodosAPIClient?
+    private let send: (Data) async throws -> Data
 
-    init(
-        configuration: AppConfiguration,
-        authService: AuthService?,
-        apiClient: TodosAPIClient? = nil
-    ) {
+    init(configuration: AppConfiguration, apiClient: TodosAPIClient) {
         self.configuration = configuration
-        self.authService = authService
-        self.apiClient = apiClient
+        self.send = { body in
+            try await apiClient.sendRawData(
+                path: "api/ai/chat",
+                method: "POST",
+                body: body,
+                extraHeaders: ["Origin": "https://todus.app"]
+            )
+        }
+    }
+
+    /// Test seam for provider failures without a live AI call.
+    init(configuration: AppConfiguration, send: @escaping (Data) async throws -> Data) {
+        self.configuration = configuration
+        self.send = send
     }
 
     /// Fetches an AI-generated notification digest from the user's current data.
@@ -162,76 +166,37 @@ final class NotificationDigestService {
         }
         """
 
-        let payload = DigestChatRequest(
-            messages: [
-                DigestChatMessage(role: "system", content: systemPrompt),
-                DigestChatMessage(role: "user", content: "Generate my notification digest.")
-            ],
-            model: configuration.primaryModel,
-            stream: false
-        )
-
-        guard let body = try? JSONEncoder().encode(payload) else {
-            errorMessage = "Failed to encode request."
-            return
-        }
-
-        do {
-            let data: Data
-            if let apiClient {
-                // Preferred path: shared client handles 401 silent refresh, backoff retry,
-                // and default headers. `Origin` is added because the AI route enforces it.
-                data = try await apiClient.sendRawData(
-                    path: "api/ai/chat",
-                    method: "POST",
-                    body: body,
-                    extraHeaders: ["Origin": "https://todus.app"]
+        // Use the same configured cloud alternatives as the rest of the app.
+        // A 502 means this model's upstream request failed, not that the digest is empty.
+        var seenModels = Set<String>()
+        let models = configuration.preferredModels.filter { seenModels.insert($0).inserted }
+        for (index, model) in models.enumerated() {
+            do {
+                try Task.checkCancellation()
+                let payload = DigestChatRequest(
+                    messages: [
+                        DigestChatMessage(role: "system", content: systemPrompt),
+                        DigestChatMessage(role: "user", content: "Generate my notification digest.")
+                    ],
+                    model: model,
+                    stream: false,
+                    supportsGenerativeUI: false
                 )
-            } else {
-                // Legacy fallback for callers that haven't been wired through
-                // AppServices.apiClient yet. Mirrors the headers the API client adds so
-                // behavior stays equivalent — just without the refresh/retry pipeline.
-                let baseURL = configuration.effectiveBackendURL
-                let url = baseURL.appending(path: "api/ai/chat")
-
-                var request = URLRequest(url: url)
-                request.httpMethod = "POST"
-                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                request.setValue("https://todus.app", forHTTPHeaderField: "Origin")
-
-                request.setValue("application/json", forHTTPHeaderField: "Accept")
-                if request.value(forHTTPHeaderField: "User-Agent") == nil {
-                    let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Todus"
-                    let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-                    let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-                    let versionSegment = (appVersion?.isEmpty == false ? appVersion! : "unknown")
-                    let buildSegment = (build?.isEmpty == false ? " (build \(build!))" : "")
-                    request.setValue("\(appName)/\(versionSegment)\(buildSegment) iOS", forHTTPHeaderField: "User-Agent")
+                let body = try JSONEncoder().encode(payload)
+                let data = try await send(body)
+                items = try parseDigestResponse(data)
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                if Task.isCancelled { return }
+                if case APIError.httpError(let status, _) = error,
+                   status == 502, index < models.count - 1 {
+                    continue
                 }
-
-                if let token = authService?.bearerToken {
-                    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                }
-                if let sid = authService?.currentSessionId {
-                    request.setValue(sid, forHTTPHeaderField: "X-Todus-Session-Id")
-                }
-                request.httpBody = body
-
-                let (responseData, response) = try await URLSession.shared.data(for: request)
-
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    errorMessage = "Server error (\(statusCode))."
-                    return
-                }
-                data = responseData
+                errorMessage = error.localizedDescription
+                return
             }
-
-            // The non-streaming response returns a standard OpenAI chat completion JSON
-            let parsed = try parseDigestResponse(data)
-            items = parsed
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -250,14 +215,15 @@ final class NotificationDigestService {
 
         let completion = try JSONDecoder().decode(CompletionResponse.self, from: data)
         guard let content = completion.choices.first?.message.content else {
-            return []
+            throw APIError.invalidResponse
         }
 
         // Extract JSON array from the content — the AI might wrap it in markdown code fences
         let jsonString = extractJSON(from: content)
-        guard let jsonData = jsonString.data(using: .utf8) else { return [] }
-
-        return (try? JSONDecoder().decode([NotificationItem].self, from: jsonData)) ?? []
+        guard let jsonData = jsonString.data(using: .utf8) else {
+            throw APIError.invalidResponse
+        }
+        return try JSONDecoder().decode([NotificationItem].self, from: jsonData)
     }
 
     /// Strips optional markdown code fences around JSON content.
@@ -282,6 +248,7 @@ private struct DigestChatRequest: Encodable {
     let messages: [DigestChatMessage]
     let model: String
     let stream: Bool
+    let supportsGenerativeUI: Bool
 }
 
 private struct DigestChatMessage: Encodable {

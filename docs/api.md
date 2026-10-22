@@ -7,6 +7,16 @@
 - **Web:** tRPC client via `@trpc/tanstack-react-query` (`apps/web`).
 - **Native (iOS/macOS):** `POST /api/trpc/<mountKey>` with a Superjson-wrapped body and `Authorization: Bearer <token>` (token in Keychain). Client: `TodosAPIClient` (iOS) / `MacTodosAPIClient` (macOS).
 
+### iOS notification digest
+
+The notification sheet calls `POST /api/ai/chat` through `TodosAPIClient`, including
+its bearer refresh and session headers. It requests `stream: false` and
+`supportsGenerativeUI: false` because the result must be a JSON notification array.
+An HTTP 502 advances through `AppConfiguration.preferredModels`, once per distinct
+model. Authentication, credit and other HTTP errors stop the request. Invalid or
+missing completion content remains an error; only a valid empty array means there
+are no notifications.
+
 ## tRPC routers — **client mount keys** (source of truth: `src/trpc/index.ts`)
 
 These are the keys you call on the client (`trpc.<key>...`). 29 routers:
