@@ -16,8 +16,11 @@ Waiting on this deploy:
 - second-brain memory tool limit normalisation on `POST /api/ai/do/*`
 - every server change from the 2026-06-13 review passes 1–4
 
-- [ ] `bun deploy:backend` (from the repo root, with Cloudflare auth for the account that owns the Worker)
-- [ ] Confirm the deploy in the Cloudflare dashboard (Workers → deployment timestamp)
+- [x] `bun deploy:backend` (from the repo root, with Cloudflare auth for the account that owns the Worker)
+- [x] Confirm the deploy in the Cloudflare dashboard (Workers → deployment timestamp)
 - [ ] Smoke-test a send from iOS and confirm no duplicate arrives on retry
 
 Deploy the server **before** shipping a native build, not after.
+
+2026-10-23: deployed by the agent (version 3cb3e372, commit 185e0a18) after the native
+TestFlight build 4. The send smoke test on iOS is still open.

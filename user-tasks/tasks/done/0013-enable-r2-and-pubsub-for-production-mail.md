@@ -1,7 +1,7 @@
 ---
 id: 0013
 title: 'Enable R2 and a Pub/Sub service account so the mail server can deploy and push'
-status: open
+status: done
 priority: P0
 area: infra
 source: 'Server deploy attempt, 2026-10-22 (commit 9731490c)'
@@ -29,3 +29,9 @@ Last production deploy: 2026-07-24 (version `9b26f4b8-9311-4e3b-a2f8-b3a236fa18b
 `zero-email`; `threads` holds 5.3 GB of old cache). Owner decision the same day: no paid
 Cloudflare or Google service without a hard cap. The server deploy now waits for the budget
 guard (user task 0015).
+
+2026-10-23: done. With the budget guard live, the agent deployed the server from a clean
+worktree of commit 185e0a18 (`wrangler deploy --env production`, version 3cb3e372). `/health`
+returns 200, signed-out tRPC returns 401, and the old workers.dev address returns 404.
+`DISABLE_WORKFLOWS` stays `"true"` because there is no Pub/Sub. A signed-in check in the apps is
+still the owner's.
