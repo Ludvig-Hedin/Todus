@@ -162,7 +162,7 @@ Unified naming AND timing across platforms. Map ad-hoc durations to these tokens
 
 **Spacing tokens:** Web exposes `--space-xs/sm/md/lg/xl/2xl` matching the iOS/macOS 4/8/12/16/24/32px grid. Tailwind aliases use `--spacing-space-*`, such as `gap-space-xs` and `p-space-md`. The prefix prevents spacing values from overriding `max-w-sm` through `max-w-2xl` container widths (fixed 2026-09-06).
 
-iOS sheet navigation headers use the same solid `AppTheme.sheetBackground` surface as the sheet. Shared sheets bounce vertically only when content exceeds the viewport, leaving short content available for native pull-to-dismiss. EventKit details use their native system background for the header to match the system-rendered body, and add 16pt between the navigation bar and event title.
+iOS sheet navigation headers use the same solid `AppTheme.sheetBackground` surface as the sheet. Shared sheets bounce vertically only when content exceeds the viewport, leaving short content available for native pull-to-dismiss. EventKit details use their native grouped system background for the header to match the system-rendered body, and add 16pt between the navigation bar and event title.
 
 **Semantic surface aliases** (added 2026-05-24) — web exposes `--surface-primary` / `--surface-secondary` / `--surface-sheet` as aliases over the shadcn `--card` / `--accent` / `--popover` tokens. Use `bg-surface-primary` in new code for cross-platform clarity.
 

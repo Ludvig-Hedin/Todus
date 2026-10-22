@@ -74,7 +74,7 @@ private final class EKStoreHolder: @unchecked Sendable {
     let store = EKEventStore()
 }
 
-/// Shares the app's sheet surface while leaving EventKit's rows and actions intact.
+/// Matches the native event header to its grouped content without changing its rows or actions.
 final class AppEventViewController: EKEventViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -82,7 +82,7 @@ final class AppEventViewController: EKEventViewController {
 
         let appearance = UINavigationBarAppearance()
         appearance.configureWithOpaqueBackground()
-        appearance.backgroundColor = .systemBackground
+        appearance.backgroundColor = .systemGroupedBackground
         appearance.shadowColor = .clear
         navigationItem.standardAppearance = appearance
         navigationItem.scrollEdgeAppearance = appearance
@@ -91,13 +91,13 @@ final class AppEventViewController: EKEventViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .systemGroupedBackground
         configureScrollSurfaces(in: view)
     }
 
     private func configureScrollSurfaces(in view: UIView) {
         if let scrollView = view as? UIScrollView {
-            scrollView.backgroundColor = .systemBackground
+            scrollView.backgroundColor = .systemGroupedBackground
             // Short content must yield downward pans to the system sheet.
             // Content taller than the viewport still scrolls normally.
             scrollView.alwaysBounceVertical = false

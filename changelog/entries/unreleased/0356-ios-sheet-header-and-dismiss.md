@@ -7,9 +7,11 @@ tags: [ios, design]
 ---
 
 - Shared sheet navigation headers use the sheet background.
-- Short sheet content no longer forces vertical bounce, leaving downward pans available for native dismissal.
-- EventKit details from Calendar, Home and assistant cards add 16pt above the event title. The header now uses the native system background to match the EventKit body.
+- Short SwiftUI sheet content bounces only when it needs scrolling.
+- EventKit details from Calendar, Home and assistant cards add 16pt above the event title. Their header uses systemGroupedBackground to match the native event body in light and dark appearances.
 
-Static review and diff checks passed. Guarded iOS Simulator Debug build succeeded on 2026-10-23 (arm64 and x86_64). The built app was installed, but visual and gesture checks remain blocked because the only simulator is held by another agent session. The heavy lane was handed to the prepared 8pixel native owner after build completion. Build output at `/tmp/todus-local-ios-build` is retained for the pending screen check and under the owner instruction to preserve caches; Codex sheets owns the cleanup retry once verification and that hold are resolved.
+Local verification, 2026-10-23: guarded iOS Simulator Debug build succeeded for arm64 and x86_64. Home → Vintertid börjar → Event Details showed matching header/body fills in light and dark modes, plus the added title spacing. A 700ms downward pan from the short Notifications sheet content dismissed it back to Home.
 
-2026-10-23 simulator check: Home → Vintertid börjar → Event Details opened successfully. Added title spacing was visible. The first build still showed a darker body than the header, and a downward swipe from the empty body did not dismiss the sheet. Screenshot: `/tmp/todus-sheet-event-after.png`. Header source was corrected to the native system background after that observation; this correction is not built or verified yet. EventKit content is rendered across a remote view boundary, so its scroll behavior still requires investigation. Audit was returned to the native owner with Todus terminated and sessions empty.
+Remaining: the same pan from the native EventKit body did not dismiss it; the header pan did. Runtime inspection confirmed a remote extension view, no local UIScrollView, and nil contentScrollView(for: .top). No private API is used. Replacing the native detail screen with a Todus sheet awaits an owner decision in T3 thread f7212c9a-ccbc-46a9-a0dd-f3e2ead9f6f8; see backlog 0488. Temporary diagnostics were removed before the final successful build.
+
+Evidence: /tmp/todus-sheet-final-dark.png and /tmp/todus-sheet-final-light.png. Audit was returned to native owner 2586075f-3515-4e7a-b30e-6c8ca203933d with Todus terminated, sessions empty and dark appearance restored. Source and /tmp/todus-local-ios-build remain preserved under the explicit owner cache hold; Codex sheets owns the cleanup retry after that hold is released.
