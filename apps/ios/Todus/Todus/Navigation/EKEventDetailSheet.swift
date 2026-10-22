@@ -82,7 +82,7 @@ final class AppEventViewController: EKEventViewController {
 
         let appearance = UINavigationBarAppearance()
         appearance.configureWithOpaqueBackground()
-        appearance.backgroundColor = UIColor(AppTheme.sheetBackground)
+        appearance.backgroundColor = .systemBackground
         appearance.shadowColor = .clear
         navigationItem.standardAppearance = appearance
         navigationItem.scrollEdgeAppearance = appearance
@@ -91,13 +91,13 @@ final class AppEventViewController: EKEventViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        view.backgroundColor = UIColor(AppTheme.sheetBackground)
+        view.backgroundColor = .systemBackground
         configureScrollSurfaces(in: view)
     }
 
     private func configureScrollSurfaces(in view: UIView) {
         if let scrollView = view as? UIScrollView {
-            scrollView.backgroundColor = UIColor(AppTheme.sheetBackground)
+            scrollView.backgroundColor = .systemBackground
             // Short content must yield downward pans to the system sheet.
             // Content taller than the viewport still scrolls normally.
             scrollView.alwaysBounceVertical = false
