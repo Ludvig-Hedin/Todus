@@ -515,6 +515,10 @@
       ],
     },
     "production": {
+      // Only api.todus.app. workers.dev would bypass zone protections and the budget guard's
+      // domain cut; a deploy with the default re-enables it.
+      "workers_dev": false,
+      "preview_urls": false,
       "rules": [
         {
           "type": "Text",

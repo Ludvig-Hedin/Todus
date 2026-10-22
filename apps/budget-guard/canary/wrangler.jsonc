@@ -1,0 +1,17 @@
+// Test-only canary for the budget guard. Deployed during a guard test and deleted afterwards.
+{
+  "name": "budget-guard-canary",
+  "main": "index.ts",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": true,
+  "routes": [{ "pattern": "budget-guard-canary.todus.app", "custom_domain": true }],
+  "triggers": { "crons": ["*/30 * * * *"] },
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "RUNAWAY", "class_name": "Runaway" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Runaway"] }],
+  "queues": {
+    "producers": [{ "queue": "budget-guard-canary-queue", "binding": "CANARY_QUEUE" }],
+    "consumers": [{ "queue": "budget-guard-canary-queue" }]
+  }
+}

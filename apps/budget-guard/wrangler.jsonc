@@ -1,0 +1,38 @@
+// Cloudflare budget guard. See README.md. The top level is the real guard for the whole account.
+// `env.test` is a short-lived copy used to prove the kill switch against the canary Worker only.
+{
+  "$schema": "../server/node_modules/wrangler/config-schema.json",
+  "name": "todus-budget-guard",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  // No public URL at all: the guard is cron-only.
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": { "crons": ["* * * * *"] },
+  "kv_namespaces": [{ "binding": "STATE", "id": "4b0c88cdf5354e52a3f9599392b83608" }],
+  "vars": {
+    "ACCOUNT_ID": "7e953f5245e669d7d7045be1b97ea295",
+    "ALERT_FROM": "budget-guard@ludvighedin.com",
+    "ALERT_TO": "ludvighedin15@gmail.com"
+  },
+  // Free Email Routing binding; only verified addresses can receive.
+  "send_email": [{ "name": "ALERT", "destination_address": "ludvighedin15@gmail.com" }],
+  "observability": { "enabled": true },
+  "env": {
+    "test": {
+      "name": "todus-budget-guard-test",
+      "workers_dev": false,
+      "preview_urls": false,
+      "triggers": { "crons": ["* * * * *"] },
+      "kv_namespaces": [{ "binding": "STATE", "id": "225db1486d444278814252e77dc465ec" }],
+      "vars": {
+        "ACCOUNT_ID": "7e953f5245e669d7d7045be1b97ea295",
+        "ALERT_FROM": "budget-guard@ludvighedin.com",
+        "ALERT_TO": "ludvighedin15@gmail.com",
+        "KILL_ONLY": "budget-guard-canary"
+      },
+      "send_email": [{ "name": "ALERT", "destination_address": "ludvighedin15@gmail.com" }],
+      "observability": { "enabled": true }
+    }
+  }
+}

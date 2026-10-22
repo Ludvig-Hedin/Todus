@@ -19,6 +19,12 @@
 - **Worker name:** `todus-server-v1` (`apps/server/wrangler.jsonc`)
 - **Status:** Active
 
+### Cloudflare budget guard
+- **App:** `apps/budget-guard` (plain Worker, no package.json; see its README)
+- **Stack:** Cron Worker every minute: GraphQL Analytics usage check, kill switch, Email Routing alert
+- **Worker name:** `todus-budget-guard` (`apps/budget-guard/wrangler.jsonc`)
+- **Status:** Active — owner's hard cost cap for the whole Cloudflare account (2026-10-22)
+
 ### iPhone
 - **App:** `apps/ios/Todus`
 - **Stack:** Native SwiftUI (Xcode, Swift 6, iOS 18+)

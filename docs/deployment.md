@@ -23,6 +23,17 @@ bun deploy:backend               # wrangler deploy --env production
 - Worker `name: todus-server-v1`; `api.todus.app` (prod), `sapi.todus.app` (staging) — domains dashboard-attached.
 - No CI deploy job exists — backend + web deploys are **manual CLI**.
 
+## Cost cap (`apps/budget-guard`)
+
+The Cloudflare account has no native spending cap. `apps/budget-guard` is a cron Worker that
+switches every other Worker off before anything can bill (owner limit: 100 SEK a month, ideally
+nothing). Deploy it before any change that adds paid usage, and run
+`bun apps/budget-guard/scripts/report.ts` to see current usage. After a trip, restore with
+`bun apps/budget-guard/scripts/restore.ts`. Details and limits: [README](../apps/budget-guard/README.md).
+
+The server's production env has `workers_dev: false` and `preview_urls: false`, so
+`api.todus.app` is its only public address.
+
 ## Database migrations
 
 - Local/dev: `bun db:generate` → review → `bun db:migrate` (or `db:push`). See [database.md](database.md).
