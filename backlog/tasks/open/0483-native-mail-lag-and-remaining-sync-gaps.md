@@ -29,7 +29,7 @@ Follow-ups from the 2026-10-21 hunt that 0344 did not fix.
       below the messages on Mac and iOS (0346).
 - [x] Mac: detail pane `.transition(.opacity)` inside an HStack squeezes the reader
       pane on thread switch; hover state on the whole inbox re-renders every row.
-- [ ] iOS: Undo archive can flicker if a poll lands before the server re-adds INBOX;
+- [x] iOS: Undo archive can flicker if a poll lands before the server re-adds INBOX;
       failed markAsRead/star rollbacks re-insert archived rows.
 - [x] iOS: Gmail token expiry returns UNAUTHORIZED like an app session expiry and the
       banner signs the user out of the whole app (`trpc.ts:216`).
@@ -45,3 +45,5 @@ Follow-ups from the 2026-10-21 hunt that 0344 did not fix.
 2026-10-21: items marked [x] fixed in changelog 0345 (row reuse instead of summary
 rows; a real server preview snippet is still open).
 - [ ] Push queue `thread-queue-prod` has no `max_retries`/dead-letter queue.
+
+2026-10-22: iOS undo flicker and read/star rollback resurrection fixed in 0347.

@@ -97,8 +97,12 @@ struct MacEmailComposeView: View {
     private static let newComposeStorageKey = "new"
 
     /// Fresh external content must not inherit another draft's recipients, files, or send ID.
-    private static func storageKey(_ context: String, hasSeed: Bool) -> String {
-        hasSeed ? "\(context).seed.\(UUID().uuidString)" : context
+    /// The key is derived from the seed, so reopening the same forward or AI reply after
+    /// Cancel restores the edits instead of starting over under a new random key.
+    private static func storageKey(_ context: String, seed: String) -> String {
+        guard !seed.isEmpty else { return context }
+        let digest = SHA256.hash(data: Data(seed.utf8))
+        return "\(context).seed.\(digest.prefix(12).map { String(format: "%02x", $0) }.joined())"
     }
 
     private enum DraftLifecycle { case editing, sending, sent, discarded, closed }
@@ -141,9 +145,15 @@ struct MacEmailComposeView: View {
     }
 
     /// Reply to a message
-    init(replyTo message: EmailMessage, threadId: String, body: String = "", onClose: (() -> Void)? = nil) {
+    init(
+        replyTo message: EmailMessage,
+        threadId: String,
+        body: String = "",
+        ownedAddresses: Set<String> = [],
+        onClose: (() -> Void)? = nil
+    ) {
         var d = EmailDraft()
-        d.to = message.replyRecipients
+        d.to = Self.replyRecipients(for: message, ownedAddresses: ownedAddresses)
         d.subject = message.subject.hasPrefix("Re:") ? message.subject : "Re: \(message.subject)"
         d.body = body
         d.replyToThreadId = threadId
@@ -152,7 +162,19 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "Reply"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: Self.storageKey("reply.\(threadId).single", hasSeed: !body.isEmpty))
+        _draftStorageKey = State(initialValue: Self.storageKey("reply.\(threadId).single", seed: body))
+    }
+
+    /// Who a plain reply goes to. Replying to your own message (a follow-up, or from
+    /// Sent) goes to that message's recipients, like Gmail, instead of to yourself.
+    static func replyRecipients(for message: EmailMessage, ownedAddresses: Set<String>) -> [String] {
+        let owned = Set(ownedAddresses.map { $0.lowercased() })
+        let recipients = message.replyRecipients
+        guard !owned.isEmpty, recipients.allSatisfy({ owned.contains($0.lowercased()) }) else {
+            return recipients
+        }
+        let others = message.to.map(\.email).filter { !owned.contains($0.lowercased()) }
+        return others.isEmpty ? recipients : others
     }
 
     /// Reply all — To includes sender + original To; Cc holds other parties from Cc.
@@ -199,7 +221,7 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "Reply All"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: Self.storageKey("reply.\(threadId).all", hasSeed: !body.isEmpty))
+        _draftStorageKey = State(initialValue: Self.storageKey("reply.\(threadId).all", seed: body))
     }
 
     /// Forward — new subject/body; marks draft as forward for the mail API.
@@ -214,7 +236,7 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "Forward"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: Self.storageKey("forward.\(message.id)", hasSeed: true))
+        _draftStorageKey = State(initialValue: Self.storageKey("forward.\(message.id)", seed: ""))
     }
 
     private static func plainTextFromHTML(_ html: String) -> String {
@@ -230,7 +252,7 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "New Email"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: Self.storageKey(Self.newComposeStorageKey, hasSeed: !body.isEmpty))
+        _draftStorageKey = State(initialValue: Self.storageKey(Self.newComposeStorageKey, seed: body))
     }
 
     /// Optionally pre-filled from seed body (empty string = new email)
@@ -240,7 +262,7 @@ struct MacEmailComposeView: View {
         _draft = State(initialValue: d)
         navigationTitle = "New Email"
         onCloseHandler = onClose
-        _draftStorageKey = State(initialValue: Self.storageKey(Self.newComposeStorageKey, hasSeed: !seedBody.isEmpty))
+        _draftStorageKey = State(initialValue: Self.storageKey(Self.newComposeStorageKey, seed: seedBody))
     }
 
     /// Pre-filled from a mailto: URL — recipient, subject, and body are all optional.
@@ -253,7 +275,8 @@ struct MacEmailComposeView: View {
         navigationTitle = "New Email"
         onCloseHandler = onClose
         _draftStorageKey = State(initialValue: Self.storageKey(
-            Self.newComposeStorageKey, hasSeed: !to.isEmpty || !subject.isEmpty || !body.isEmpty
+            Self.newComposeStorageKey,
+            seed: [to, subject, body].allSatisfy(\.isEmpty) ? "" : [to, subject, body].joined(separator: "\u{1F}")
         ))
     }
 
@@ -796,11 +819,26 @@ struct MacEmailComposeView: View {
         // "a@x.com b@y.com" or "a@x.com; b@y.com" yields separate addresses
         // instead of one invalid mega-token that blocks send. Email addresses
         // never contain internal whitespace, so this is safe.
-        let separators = CharacterSet(charactersIn: ",;").union(.whitespacesAndNewlines)
-        return raw
-            .components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        // A pasted "Jane Doe <jane@x.com>" keeps only the address in brackets; split on
+        // whitespace, its display name blocked Send as "Not a valid email address: Jane".
+        var seen = Set<String>()
+        var result: [String] = []
+        for piece in raw.components(separatedBy: CharacterSet(charactersIn: ",;\n\t")) {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let tokens: [String]
+            if let lt = trimmed.firstIndex(of: "<"), let gt = trimmed.lastIndex(of: ">"), lt < gt {
+                tokens = [String(trimmed[trimmed.index(after: lt)..<gt])]
+            } else {
+                tokens = trimmed.components(separatedBy: .whitespaces)
+            }
+            for token in tokens {
+                let address = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !address.isEmpty, seen.insert(address.lowercased()).inserted else { continue }
+                result.append(address)
+            }
+        }
+        return result
     }
 
     private var subjectRow: some View {

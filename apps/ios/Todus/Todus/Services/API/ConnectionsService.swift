@@ -63,6 +63,15 @@ final class ConnectionsService {
     /// Whether the user has more than one connected account
     var hasMultipleConnections: Bool { connections.count > 1 }
 
+    /// Drops the signed-out user's accounts so the next user's composer can't offer or
+    /// send from them before its own list loads.
+    func resetForSignOut() {
+        connections = []
+        disconnectedIds = []
+        enabledConnectionIds = []
+        loadError = nil
+    }
+
     /// Whether all connections are currently enabled (visible)
     var isAllEnabled: Bool {
         connections.allSatisfy { enabledConnectionIds.contains($0.id) }

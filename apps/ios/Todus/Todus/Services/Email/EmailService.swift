@@ -23,6 +23,11 @@ final class EmailService {
     /// The query whose results are currently in `threads` (nil = no search). Same role as
     /// `loadedFolder` for the search → no-search transition.
     private(set) var loadedQuery: String?
+    /// Folder and search of the newest load request, set when it starts. A background
+    /// sync reload checks these, not `loadedFolder`, so it can't replace a search or
+    /// folder switch that is still loading.
+    private var requestedFolder: String?
+    private var requestedQuery: String?
     var isLoadingThreads = false
     /// True while a background reconciliation poll is running after a forceSync that
     /// returned empty. The inbox keeps showing the prior threads while this is true,
@@ -106,6 +111,9 @@ final class EmailService {
     private var recentLocalRemovals: [String: (folder: String, at: Date)] = [:]
     /// Read/unread changes the user just made, re-applied over refreshes that raced them.
     private var recentReadChanges: [String: (unread: Bool, at: Date)] = [:]
+    /// Threads the user just brought back (Undo archive). Kept in that folder's list
+    /// until the server has re-added the label, so a poll in between can't hide them.
+    private var recentLocalRestores: [String: (folder: String, thread: EmailThread, at: Date)] = [:]
     private static let localMutationWindow: TimeInterval = 60
 
     // MARK: - Cache keys
@@ -229,6 +237,8 @@ final class EmailService {
 
         loadGeneration &+= 1
         let myGen = loadGeneration
+        requestedFolder = folder
+        requestedQuery = query
 
         // An inbox refresh keeps the cursor for rows already paged in below the first page
         // until the request succeeds, so a failed refresh leaves pagination working and a
@@ -268,7 +278,7 @@ final class EmailService {
                               query: nil,
                               bypassCooldown: bypassSyncCooldown
                           ),
-                          self.loadedFolder == folder, self.loadedQuery == nil
+                          self.requestedFolder == folder, self.requestedQuery == nil
                     else { return }
                     await self.loadThreads(folder: folder, refresh: true)
                 }
@@ -727,6 +737,7 @@ final class EmailService {
 
     func resetForSignOut() {
         recentLocalRemovals = [:]
+        recentLocalRestores = [:]
         recentReadChanges = [:]
         resyncReconciliationTask?.cancel()
         resyncReconciliationTask = nil
@@ -1501,7 +1512,12 @@ final class EmailService {
     /// the send through that connection instead of the active default.
     /// `attachmentNames` are AttachmentService filenames uploaded inline as
     /// base64 (the server's `serializedFileSchema`).
-    func sendEmail(_ draft: EmailDraft, fromEmail: String? = nil, attachmentNames: [String] = []) async -> Bool {
+    func sendEmail(
+        _ draft: EmailDraft,
+        fromEmail: String? = nil,
+        attachmentNames: [String] = [],
+        clientSendId: String? = nil
+    ) async -> Bool {
         isSending = true
         errorMessage = nil
         defer { isSending = false }
@@ -1546,7 +1562,8 @@ final class EmailService {
                 fromEmail: fromEmail,
                 headers: headers.isEmpty ? nil : headers,
                 isForward: draft.isForward ? true : nil,
-                originalMessage: draft.isForward ? draft.originalMessage : nil
+                originalMessage: draft.isForward ? draft.originalMessage : nil,
+                clientSendId: clientSendId
             )
             let response: SendResponse = try await api.trpcMutation("mail.send", input: input)
             guard response.success else {
@@ -1707,8 +1724,15 @@ final class EmailService {
         let cutoff = Date().addingTimeInterval(-Self.localMutationWindow)
         recentLocalRemovals = recentLocalRemovals.filter { $0.value.at > cutoff }
         recentReadChanges = recentReadChanges.filter { $0.value.at > cutoff }
-        guard !recentLocalRemovals.isEmpty || !recentReadChanges.isEmpty else { return list }
-        return list.compactMap { t in
+        recentLocalRestores = recentLocalRestores.filter { $0.value.at > cutoff }
+        guard !recentLocalRemovals.isEmpty || !recentReadChanges.isEmpty || !recentLocalRestores.isEmpty
+        else { return list }
+        let listedIds = Set(list.map(\.id))
+        let restored = recentLocalRestores.values
+            .filter { $0.folder == folder && !listedIds.contains($0.thread.id) }
+            .map(\.thread)
+        let base = restored.isEmpty ? list : (list + restored).sorted { $0.date > $1.date }
+        return base.compactMap { t in
             if let removal = recentLocalRemovals[t.id], removal.folder == folder { return nil }
             guard let change = recentReadChanges[t.id], change.unread != t.unread else { return t }
             return EmailThread(
@@ -1725,7 +1749,10 @@ final class EmailService {
     private func recordLocalRemoval(ids: [String]) {
         let folder = loadedFolder ?? "inbox"
         let now = Date()
-        for id in ids { recentLocalRemovals[id] = (folder, now) }
+        for id in ids {
+            recentLocalRemovals[id] = (folder, now)
+            recentLocalRestores.removeValue(forKey: id)
+        }
     }
 
     /// Remembers a read/unread change so a refresh that raced it can't revert the dot.
@@ -1739,10 +1766,14 @@ final class EmailService {
     /// - If a snapshot's id is still in the list, the row is replaced in place.
     /// - If a snapshot was removed (archive/delete rollback), it's re-inserted
     ///   at a position consistent with the current list's date ordering.
-    private func restoreThreadSnapshots(_ snapshots: [EmailThread]) {
+    /// - `reinsertMissing: false` (read/star rollbacks) only reverts rows still listed,
+    ///   so a thread archived while the request ran doesn't come back.
+    private func restoreThreadSnapshots(_ snapshots: [EmailThread], reinsertMissing: Bool = true) {
         guard !snapshots.isEmpty else { return }
         // A restored row (rollback or undo) must not stay hidden by a recorded removal.
-        for snap in snapshots { recentLocalRemovals.removeValue(forKey: snap.id) }
+        if reinsertMissing {
+            for snap in snapshots { recentLocalRemovals.removeValue(forKey: snap.id) }
+        }
         let snapshotById = Dictionary(uniqueKeysWithValues: snapshots.map { ($0.id, $0) })
         var rebuilt: [EmailThread] = []
         rebuilt.reserveCapacity(threads.count + snapshots.count)
@@ -1755,7 +1786,7 @@ final class EmailService {
             }
             seen.insert(t.id)
         }
-        for snap in snapshots where !seen.contains(snap.id) {
+        for snap in snapshots where reinsertMissing && !seen.contains(snap.id) {
             let insertIndex = rebuilt.firstIndex { $0.date < snap.date } ?? rebuilt.endIndex
             rebuilt.insert(snap, at: insertIndex)
             seen.insert(snap.id)
@@ -1803,7 +1834,7 @@ final class EmailService {
             return true
         } catch {
             for id in ids { recentReadChanges.removeValue(forKey: id) }
-            restoreThreadSnapshots(snapshots)
+            restoreThreadSnapshots(snapshots, reinsertMissing: false)
             if !silent {
                 errorMessage = "Could not mark as read. Please try again."
             }
@@ -1832,7 +1863,7 @@ final class EmailService {
             return true
         } catch {
             for id in ids { recentReadChanges.removeValue(forKey: id) }
-            restoreThreadSnapshots(snapshots)
+            restoreThreadSnapshots(snapshots, reinsertMissing: false)
             errorMessage = "Could not mark as unread. Please try again."
             AppLogger.shared.log("[EmailService] markAsUnread error: \(error)")
             return false
@@ -1845,6 +1876,7 @@ final class EmailService {
     @discardableResult
     func archiveThreads(ids: [String]) async -> Bool {
         let snapshots = threads.filter { ids.contains($0.id) }
+        let folder = loadedFolder
         threads.removeAll { ids.contains($0.id) }
         recordLocalRemoval(ids: ids)
         do {
@@ -1852,7 +1884,8 @@ final class EmailService {
             return true
         } catch {
             for id in ids { recentLocalRemovals.removeValue(forKey: id) }
-            restoreThreadSnapshots(snapshots)
+            // Put rows back only into the folder they came from, not one opened since.
+            if loadedFolder == folder { restoreThreadSnapshots(snapshots) }
             errorMessage = "Could not archive. Please try again."
             AppLogger.shared.log("[EmailService] archiveThreads error: \(error)")
             return false
@@ -1868,8 +1901,12 @@ final class EmailService {
         guard !snapshots.isEmpty else { return true }
         restoreThreadSnapshots(snapshots)
         let ids = snapshots.map(\.id)
+        let folder = loadedFolder ?? "inbox"
+        let now = Date()
+        for snap in snapshots { recentLocalRestores[snap.id] = (folder, snap, now) }
         let success = await modifyLabels(threadIds: ids, add: ["INBOX"])
         if !success {
+            for id in ids { recentLocalRestores.removeValue(forKey: id) }
             threads.removeAll { ids.contains($0.id) }
             errorMessage = "Could not undo archive. Please try again."
         }
@@ -1881,6 +1918,7 @@ final class EmailService {
     @discardableResult
     func deleteThreads(ids: [String]) async -> Bool {
         let snapshots = threads.filter { ids.contains($0.id) }
+        let folder = loadedFolder
         threads.removeAll { ids.contains($0.id) }
         recordLocalRemoval(ids: ids)
         do {
@@ -1888,7 +1926,7 @@ final class EmailService {
             return true
         } catch {
             for id in ids { recentLocalRemovals.removeValue(forKey: id) }
-            restoreThreadSnapshots(snapshots)
+            if loadedFolder == folder { restoreThreadSnapshots(snapshots) }
             errorMessage = "Could not delete. Please try again."
             AppLogger.shared.log("[EmailService] deleteThreads error: \(error)")
             return false
@@ -1928,7 +1966,7 @@ final class EmailService {
             let _: SuccessResponse = try await api.trpcMutation("mail.toggleStar", input: IdsInput(ids: ids))
             return true
         } catch {
-            restoreThreadSnapshots(snapshots)
+            restoreThreadSnapshots(snapshots, reinsertMissing: false)
             errorMessage = "Could not update star. Please try again."
             AppLogger.shared.log("[EmailService] toggleStar error: \(error)")
             return false
@@ -2125,6 +2163,9 @@ private struct SendEmailInput: Encodable {
     /// Forward marker — server adds the quoted original via `originalMessage`.
     let isForward: Bool?
     let originalMessage: String?
+    /// Same for a retry of the same content, so a send that timed out after the server
+    /// delivered it cannot go out twice.
+    var clientSendId: String? = nil
 }
 
 private struct AssistantThreadInput: Encodable {

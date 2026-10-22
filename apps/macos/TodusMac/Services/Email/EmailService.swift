@@ -105,6 +105,9 @@ final class EmailService {
     }
     /// Identifies the accepted server result currently shown in `threads`.
     private(set) var displayedQuery: MailboxQuery?
+    /// Folder and search of the newest load request, set when it starts. The background
+    /// sync reload checks this, so it can't replace a search that is still loading.
+    private var latestRequestedQuery: MailboxQuery?
     /// Monotonically increases on every `loadThreads` invocation. Each call captures the
     /// generation locally and only writes the folder cache / live `threads` on its way out
     /// if it's still the latest. The live `threads` write was already guarded by
@@ -174,6 +177,10 @@ final class EmailService {
     /// Clears all cached email state on sign-out so the next session starts fresh.
     func resetForSignOut() {
         knownInboxDatesForAlerts = nil
+        latestRequestedQuery = nil
+        // The next account must not be offered this account's labels for Move to….
+        userLabels = []
+        lastLabelsLoadAt = nil
         loadGeneration &+= 1
         displayedQuery = nil
         recentLocalRemovals = [:]
@@ -443,6 +450,7 @@ final class EmailService {
         // against the foreground refresh and burning quota.
         let requestedQuery = MailboxQuery(folder: folder, query: query)
         if !refresh && (nextPageToken == nil || displayedQuery != requestedQuery) { return }
+        latestRequestedQuery = requestedQuery
 
         // Guard against a folder-switch race: a refresh dispatched for a folder the user
         // already navigated away from must not blow away the cursor that belongs to the
@@ -635,7 +643,7 @@ final class EmailService {
                 Task { [weak self] in
                     guard let self,
                           await self.triggerServerSync(folder: folder, bypassCooldown: bypassSyncCooldown),
-                          self.currentFolder == folder, self.displayedQuery?.query == nil
+                          self.latestRequestedQuery == MailboxQuery(folder: folder, query: nil)
                     else { return }
                     await self.loadThreads(folder: folder, refresh: true, bypassSyncCooldown: bypassSyncCooldown)
                 }
@@ -705,11 +713,6 @@ final class EmailService {
         var hasFailures: Bool { !failedIds.isEmpty }
     }
 
-    /// Merges freshly-enriched `survivors` with the `prior` set, keeping the prior
-    /// `EmailThread` for any id in `failedIds` (its `mail.get` failed this pass). Survivors
-    /// win on id collisions so updated rows reflect the latest fetch. Result is sorted
-    /// newest-first to preserve the inbox's display ordering. Prevents a transient per-item
-    /// failure from dropping that thread out of the cached/displayed set.
     /// Re-applies removals and read changes the user made within the last minute. A
     /// refresh that was already in flight would otherwise bring an archived thread back
     /// or restore its unread dot a moment after the action.
@@ -835,6 +838,11 @@ final class EmailService {
         )
     }
 
+    /// Merges freshly-enriched `survivors` with the `prior` set, keeping the prior
+    /// `EmailThread` for any id in `failedIds` (its `mail.get` failed this pass). Survivors
+    /// win on id collisions so updated rows reflect the latest fetch. Result is sorted
+    /// newest-first to preserve the inbox's display ordering. Prevents a transient per-item
+    /// failure from dropping that thread out of the cached/displayed set.
     private static func mergeSurvivors(
         into prior: [EmailThread],
         survivors: [EmailThread],
@@ -1641,35 +1649,42 @@ final class EmailService {
     }
 
     /// Restore previously removed threads on optimistic-action rollback,
-    /// preserving original date order.
-    private func restoreThreadSnapshot(_ snapshot: [EmailThread]) {
+    /// preserving original date order. Rows go back to the folder they came from; the
+    /// visible list only gets them while that folder is still shown, and never twice.
+    private func restoreThreadSnapshot(_ snapshot: [EmailThread], folder: String) {
         for thread in snapshot { recentLocalRemovals.removeValue(forKey: thread.id) }
         guard !snapshot.isEmpty else { return }
-        threads.append(contentsOf: snapshot)
-        threads.sort { $0.date > $1.date }
-        var cache = cachedThreadsByFolder[currentFolder] ?? []
-        cache.append(contentsOf: snapshot)
+        if currentFolder == folder {
+            let listed = Set(threads.map(\.id))
+            threads.append(contentsOf: snapshot.filter { !listed.contains($0.id) })
+            threads.sort { $0.date > $1.date }
+        }
+        var cache = cachedThreadsByFolder[folder] ?? []
+        let cached = Set(cache.map(\.id))
+        cache.append(contentsOf: snapshot.filter { !cached.contains($0.id) })
         cache.sort { $0.date > $1.date }
-        cachedThreadsByFolder[currentFolder] = cache
+        cachedThreadsByFolder[folder] = cache
     }
 
     func archiveThreads(ids: [String]) async {
+        let folder = currentFolder
         let snapshot = removeThreads(ids: ids)
         do {
             let _: EmailEmptyResponse = try await api.trpcMutation("mail.bulkArchive", input: IdsInput(ids: ids))
         } catch {
-            restoreThreadSnapshot(snapshot)
+            restoreThreadSnapshot(snapshot, folder: folder)
             errorMessage = "Could not archive. Please try again."
             AppLogger.shared.log("[EmailService] archiveThreads error: \(error)")
         }
     }
 
     func deleteThreads(ids: [String]) async {
+        let folder = currentFolder
         let snapshot = removeThreads(ids: ids)
         do {
             let _: EmailEmptyResponse = try await api.trpcMutation("mail.bulkDelete", input: IdsInput(ids: ids))
         } catch {
-            restoreThreadSnapshot(snapshot)
+            restoreThreadSnapshot(snapshot, folder: folder)
             errorMessage = "Could not delete. Please try again."
             AppLogger.shared.log("[EmailService] deleteThreads error: \(error)")
         }
@@ -1715,6 +1730,7 @@ final class EmailService {
         let removeLabel = Self.systemLabel(forFolder: folder)
         // Only physically remove the rows when the move takes them out of the current
         // mailbox (i.e. we're removing the folder's system label). Otherwise just tag.
+        let listFolder = currentFolder
         let snapshot: [EmailThread] = removeLabel != nil ? removeThreads(ids: ids) : []
 
         do {
@@ -1727,7 +1743,7 @@ final class EmailService {
                 )
             )
         } catch {
-            if removeLabel != nil { restoreThreadSnapshot(snapshot) }
+            if removeLabel != nil { restoreThreadSnapshot(snapshot, folder: listFolder) }
             errorMessage = "Could not move. Please try again."
             AppLogger.shared.log("[EmailService] move error: \(error)")
         }

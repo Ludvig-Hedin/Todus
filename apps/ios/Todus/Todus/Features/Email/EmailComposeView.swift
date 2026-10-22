@@ -2,6 +2,7 @@ import SwiftUI
 import SwiftData
 import PhotosUI
 import UIKit
+import CryptoKit
 
 /// Email compose sheet — supports new email and reply.
 struct EmailComposeView: View {
@@ -10,6 +11,8 @@ struct EmailComposeView: View {
     @Query(sort: \TaskRecord.createdAt, order: .reverse) private var allTasks: [TaskRecord]
 
     @State private var draft: EmailDraft
+    /// One per compose screen; combined with a content hash into the send key.
+    @State private var sendSessionKey = UUID().uuidString
     @State private var bodyMentions: [RichInputMentionRef] = []
     @State private var eventMentions: [RichInputMentionRef] = []
     /// Attachment filenames carried over from CreateSheet. Surfaced in the
@@ -96,7 +99,14 @@ struct EmailComposeView: View {
     ) {
         let replyAddresses = Self.tokenizeRecipients(message.replyTo ?? "")
             .filter { $0.contains("@") }
-        let toAddresses = replyAddresses.isEmpty ? [message.from.email] : replyAddresses
+        var toAddresses = replyAddresses.isEmpty ? [message.from.email] : replyAddresses
+        // Replying to your own message (a follow-up, or from Sent) goes to that message's
+        // recipients, like Gmail, instead of to yourself.
+        let owned = Set(ownedAddresses.map { $0.lowercased() })
+        if !owned.isEmpty, toAddresses.allSatisfy({ owned.contains($0.lowercased()) }) {
+            let others = message.to.map(\.email).filter { !owned.contains($0.lowercased()) }
+            if !others.isEmpty { toAddresses = others }
+        }
         var ccAddresses: [String] = []
         if replyAll {
             let normalizedOwned = Set(ownedAddresses.map { $0.lowercased() })
@@ -269,6 +279,16 @@ struct EmailComposeView: View {
         }
     }
 
+    /// Send key: a retry of the same content after a timeout reuses it, so the server
+    /// can't deliver twice, while an edited resend gets a new key.
+    private func contentSendID(fromEmail: String?) -> String {
+        let parts = draft.to + ["|"] + draft.cc + ["|"] + draft.bcc
+            + ["|", draft.subject, draft.body, fromEmail ?? ""] + seededAttachmentNames
+        let digest = SHA256.hash(data: Data(parts.joined(separator: "\u{1F}").utf8))
+        let short = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "\(sendSessionKey)-\(short)"
+    }
+
     /// Send button action, split out of `body` with the toolbar so the type checker
     /// can finish.
     private func performSend() async {
@@ -309,7 +329,8 @@ struct EmailComposeView: View {
         let success = await emailService.sendEmail(
             draft,
             fromEmail: fromEmail,
-            attachmentNames: seededAttachmentNames
+            attachmentNames: seededAttachmentNames,
+            clientSendId: contentSendID(fromEmail: fromEmail)
         )
         if success {
             autosaveFinished = true

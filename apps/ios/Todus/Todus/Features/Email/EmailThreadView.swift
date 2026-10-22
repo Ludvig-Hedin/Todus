@@ -123,7 +123,12 @@ struct EmailThreadView: View {
     private func composeSheetView(for lastMessage: EmailMessage) -> some View {
         switch composeMode {
         case .reply:
-            EmailComposeView(replyTo: lastMessage, threadId: threadId, body: assistantDraftSeed)
+            EmailComposeView(
+                replyTo: lastMessage,
+                threadId: threadId,
+                body: assistantDraftSeed,
+                ownedAddresses: ownedReplyAddresses()
+            )
         case .replyAll:
             EmailComposeView(
                 replyTo: lastMessage,

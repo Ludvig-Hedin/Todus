@@ -301,7 +301,12 @@ struct MacEmailThreadView: View {
                 Group {
                     switch composeMode {
                     case .reply:
-                        MacEmailComposeView(replyTo: composeMessage, threadId: threadId, body: assistantDraftSeed)
+                        MacEmailComposeView(
+                            replyTo: composeMessage,
+                            threadId: threadId,
+                            body: assistantDraftSeed,
+                            ownedAddresses: ownedAddressesForReplyAll()
+                        )
                     case .replyAll:
                         // Pass the signed-in user's addresses so reply-all doesn't
                         // CC the user themselves. Covers both the active mailbox

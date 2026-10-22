@@ -888,6 +888,7 @@ final class AppServices {
         folderSyncService.clearQueue()
         captureService.resetForSignOut()
         emailService.resetForSignOut()
+        connectionsService.resetForSignOut()
         aiChatService.resetForSignOut()
         clearProfileScopedPreferences()
         // Compose drafts live in UserDefaults under `email_compose_autosave_v1.*`.
