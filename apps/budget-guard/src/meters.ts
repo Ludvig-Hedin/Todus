@@ -1,7 +1,7 @@
 // Pure cost model for the Cloudflare budget guard. No I/O here so it can be unit tested.
 //
-// Prices and included amounts are the Workers Paid plan list prices (USD). They are only
-// used to decide when to trip, so every rounding choice errs towards tripping early.
+// Prices and included amounts are the Workers Paid plan list prices (USD). plan.ts says which
+// of them apply to the account's plan.
 
 export type MeterKey =
   | 'workers_requests'
@@ -96,111 +96,43 @@ export const LOG_EVENTS_PER_REQUEST = 10;
 
 export type Usage = Partial<Record<MeterKey, number>>;
 
-export interface GuardConfig {
-  /** Trip when any monthly meter reaches this share of its included amount. */
-  quotaTripFraction: number;
-  /** Trip when stored data reaches this share of its free amount. */
-  levelTripFraction: number;
-  /** Trip when the estimated charge above the plan reaches this many USD. */
-  tripOverageUsd: number;
-  /** Trip when one trailing hour uses this share of a monthly allowance. */
-  hourlyBurstFraction: number;
-  /** Trip when Workers AI neurons in one trailing hour exceed this. */
-  aiHourlyNeuronLimit: number;
-  /** Trip after this many consecutive hard failures (bad token, changed schema). */
-  failTripCount: number;
-}
-
-export const DEFAULT_CONFIG: GuardConfig = {
-  quotaTripFraction: 0.8,
-  levelTripFraction: 0.95,
-  tripOverageUsd: 0.5,
-  hourlyBurstFraction: 0.01,
-  aiHourlyNeuronLimit: 20_000,
-  failTripCount: 5,
-};
-
 export interface Snapshot {
+  /** When the usage was read. */
+  at: string;
   /** Usage over the trailing 31 days (covers any billing period that started in that time). */
   window: Usage;
-  /** Usage in the current and previous clock hour (one to two hours). */
+  /** Usage since 00:00 UTC today, when the Free daily allowances reset. */
+  day: Usage;
+  /** Usage in the current and previous clock hour. */
   hour: Usage;
+  /** Real length of the `hour` span in hours (between 1 and 2), for rates. */
+  hourSpan: number;
   /** Workers AI neurons per UTC day over the trailing 31 days. */
   aiNeuronsByDay: number[];
-  /** Workers AI neurons over the trailing hour. */
+  /** Workers AI neurons since 00:00 UTC today. */
+  aiNeuronsToday: number;
+  /** Workers AI neurons in the `hour` span. */
   aiNeuronsHour: number;
 }
 
-export interface Decision {
-  trip: boolean;
-  reasons: string[];
-  overageUsd: number;
-  worstFraction: { key: string; fraction: number };
-}
-
-export function overageUsd(snapshot: Snapshot): number {
+/**
+ * Estimated charge above the plan over the trailing 31 days. `billable` limits the sum to the
+ * meters that can bill on the account's plan (on Free: R2 only).
+ */
+export function overageUsd(snapshot: Snapshot, billable?: (key: MeterKey) => boolean, aiBillable = true): number {
   let total = 0;
   for (const key of Object.keys(METERS) as MeterKey[]) {
+    if (billable && !billable(key)) continue;
     const spec = METERS[key];
     const value = snapshot.window[key] ?? 0;
     total += Math.max(0, value - spec.included) * spec.pricePerUnit;
   }
-  for (const neurons of snapshot.aiNeuronsByDay) {
-    total += Math.max(0, neurons - AI_DAILY_FREE_NEURONS) * AI_PRICE_PER_NEURON;
+  if (aiBillable) {
+    for (const neurons of snapshot.aiNeuronsByDay) {
+      total += Math.max(0, neurons - AI_DAILY_FREE_NEURONS) * AI_PRICE_PER_NEURON;
+    }
   }
   return total;
-}
-
-export function decide(snapshot: Snapshot, config: GuardConfig = DEFAULT_CONFIG): Decision {
-  const reasons: string[] = [];
-  let worst = { key: 'none', fraction: 0 };
-
-  for (const key of Object.keys(METERS) as MeterKey[]) {
-    const spec = METERS[key];
-    const value = snapshot.window[key] ?? 0;
-    if (!Number.isFinite(value) || value < 0) {
-      reasons.push(`${key}: unreadable value ${value}`);
-      continue;
-    }
-    const fraction = value / spec.included;
-    if (fraction > worst.fraction) worst = { key, fraction };
-    if (spec.derived) continue;
-    if (spec.level) {
-      if (fraction >= config.levelTripFraction) reasons.push(`${key}: ${pct(fraction)} of the free amount`);
-      continue;
-    }
-    if (fraction >= config.quotaTripFraction) {
-      reasons.push(`${key}: ${pct(fraction)} of the monthly allowance`);
-    }
-    const hourValue = snapshot.hour[key] ?? 0;
-    if (!Number.isFinite(hourValue) || hourValue < 0) {
-      reasons.push(`${key}: unreadable hourly value ${hourValue}`);
-    } else if (hourValue >= spec.included * config.hourlyBurstFraction) {
-      reasons.push(`${key}: ${pct(hourValue / spec.included)} of the monthly allowance in one hour`);
-    }
-  }
-
-  const aiToday = snapshot.aiNeuronsByDay.length ? Math.max(...snapshot.aiNeuronsByDay) : 0;
-  const aiFraction = aiToday / AI_DAILY_FREE_NEURONS;
-  if (aiFraction > worst.fraction) worst = { key: 'workers_ai_neurons_day', fraction: aiFraction };
-  if (!Number.isFinite(snapshot.aiNeuronsHour) || snapshot.aiNeuronsHour < 0) {
-    reasons.push(`workers_ai: unreadable hourly value ${snapshot.aiNeuronsHour}`);
-  } else if (snapshot.aiNeuronsHour >= config.aiHourlyNeuronLimit) {
-    reasons.push(`workers_ai: ${snapshot.aiNeuronsHour} neurons in one hour`);
-  }
-
-  const overage = overageUsd(snapshot);
-  if (!Number.isFinite(overage)) {
-    reasons.push('estimated overage is not a number');
-  } else if (overage >= config.tripOverageUsd) {
-    reasons.push(`estimated charge above the plan is $${overage.toFixed(2)}`);
-  }
-
-  return { trip: reasons.length > 0, reasons, overageUsd: overage, worstFraction: worst };
-}
-
-function pct(fraction: number): string {
-  return `${(fraction * 100).toFixed(1)}%`;
 }
 
 // R2 operation classes. Anything not listed as Class B or free is billed as Class A,

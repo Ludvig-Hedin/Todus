@@ -6,15 +6,18 @@ import { stubSource } from '../src/stub';
 const config = new Function(`return (${readFileSync(join(import.meta.dir, '../wrangler.jsonc'), 'utf8')})`)();
 
 describe('wrangler config', () => {
-  test('the real guard has no kill scope, no public URL and runs every minute', () => {
-    expect(config.vars.KILL_ONLY).toBeUndefined();
+  test('the real guard only monitors, has no public URL and runs every 15 minutes', () => {
+    expect(config.vars.ENFORCEMENT).toBe('off');
+    expect(config.vars.ENFORCEMENT_ALLOWLIST).toBe('');
+    expect(config.vars.ENFORCEMENT_STUB).toBe('off');
+    expect(config.vars.PLAN).toBe('free');
     expect(config.workers_dev).toBe(false);
     expect(config.preview_urls).toBe(false);
-    expect(config.triggers.crons).toEqual(['* * * * *']);
+    expect(config.triggers.crons).toEqual(['*/15 * * * *']);
   });
 
-  test('the test guard is scoped to the canary', () => {
-    expect(config.env.test.vars.KILL_ONLY).toBe('budget-guard-canary');
+  test('the test guard can only reach the canary', () => {
+    expect(config.env.test.vars.ENFORCEMENT_ALLOWLIST).toBe('budget-guard-canary');
   });
 });
 

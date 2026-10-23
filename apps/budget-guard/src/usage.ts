@@ -74,24 +74,66 @@ export class UsageReadError extends Error {
   }
 }
 
-async function gql(fetchFn: Fetch, token: string, accountId: string, body: string): Promise<Record<string, any>> {
-  const res = await fetchFn(GRAPHQL_URL, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      query: `query ($a: String!) { viewer { accounts(filter: { accountTag: $a }) { ${body} } } }`,
-      variables: { a: accountId },
-    }),
-  });
-  if (!res.ok) throw new UsageReadError(`GraphQL HTTP ${res.status}`, res.status === 429 || res.status >= 500);
-  const json = (await res.json()) as any;
-  if (json.errors?.length) {
-    const message = json.errors.map((e: any) => e.message).join('; ');
-    throw new UsageReadError(`GraphQL: ${message}`, /rate limit/i.test(message));
+export interface ReadOptions {
+  /** Attempts per query for errors that usually clear (429, 5xx, timeouts, network). */
+  attempts?: number;
+  /** Abort one HTTP request after this long. */
+  timeoutMs?: number;
+  /** Injected in tests so retries do not wait. */
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function gqlOnce(fetchFn: Fetch, token: string, accountId: string, body: string, timeoutMs: number): Promise<Record<string, any>> {
+  let res: Response;
+  try {
+    res = await fetchFn(GRAPHQL_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: `query ($a: String!) { viewer { accounts(filter: { accountTag: $a }) { ${body} } } }`,
+        variables: { a: accountId },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    // Timeouts and network failures.
+    throw new UsageReadError(`GraphQL request failed: ${(error as Error).message}`, true);
   }
-  const account = json.data?.viewer?.accounts?.[0];
-  if (!account) throw new UsageReadError('GraphQL: account missing from response');
+  if (!res.ok) throw new UsageReadError(`GraphQL HTTP ${res.status}`, res.status === 429 || res.status >= 500);
+  let json: any;
+  try {
+    json = await res.json();
+  } catch {
+    throw new UsageReadError('GraphQL: response was not JSON', true);
+  }
+  if (json?.errors?.length) {
+    const message = json.errors.map((e: any) => e?.message).join('; ');
+    throw new UsageReadError(`GraphQL: ${message}`, /rate limit|timeout|try again/i.test(message));
+  }
+  const account = json?.data?.viewer?.accounts?.[0];
+  if (!account || typeof account !== 'object') throw new UsageReadError('GraphQL: account missing from response');
   return account;
+}
+
+/** One query with bounded exponential backoff and jitter for transient errors. */
+async function gql(fetchFn: Fetch, token: string, accountId: string, body: string, opts: ReadOptions): Promise<Record<string, any>> {
+  const attempts = Math.max(1, opts.attempts ?? 3);
+  const sleep = opts.sleep ?? defaultSleep;
+  const random = opts.random ?? Math.random;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await gqlOnce(fetchFn, token, accountId, body, opts.timeoutMs ?? 20_000);
+    } catch (error) {
+      const transient = error instanceof UsageReadError && error.transient;
+      if (!transient || attempt >= attempts) throw error;
+      // 1 s, 3 s, ... plus up to 50% jitter. Two queries times three attempts stay well inside
+      // the 50 outgoing requests a Free invocation may make.
+      await sleep(1000 * 3 ** (attempt - 1) * (1 + random() * 0.5));
+    }
+  }
 }
 
 function num(value: unknown, what: string): number {
@@ -117,15 +159,20 @@ function rowsOf(account: Record<string, any>, alias: string): any[] {
 
 export interface Sums {
   window: Usage;
+  day: Usage;
   recent: Usage;
+  recentHours: number;
   aiNeuronsByDay: number[];
+  aiNeuronsToday: number;
   aiNeuronsRecent: number;
 }
 
 /** Turns hour-grouped rows into 31-day totals plus totals for the most recent hours. */
 export function parseSums(account: Record<string, any>, now: Date): Sums {
   const window: Usage = {};
+  const day: Usage = {};
   const recent: Usage = {};
+  const dayFrom = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   const recentFrom = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours()) -
     (RECENT_HOURS - 1) * 3_600_000;
 
@@ -134,12 +181,18 @@ export function parseSums(account: Record<string, any>, now: Date): Sums {
     // A row without a readable hour counts as recent, so it can only make the guard stricter.
     return !Number.isFinite(t) || t >= recentFrom;
   };
+  const isToday = (row: any) => {
+    const t = Date.parse(row.dimensions?.[H] ?? '');
+    // Same rule: an unreadable hour is counted, never dropped.
+    return !Number.isFinite(t) || t >= dayFrom;
+  };
   const add = (row: any, key: MeterKey, value: number) => {
     window[key] = (window[key] ?? 0) + value;
+    if (isToday(row)) day[key] = (day[key] ?? 0) + value;
     if (isRecent(row)) recent[key] = (recent[key] ?? 0) + value;
   };
 
-  // The guard's own cron runs every minute, so the account always has Worker invocations in
+  // The guard's own cron runs every 15 minutes, so the account always has Worker invocations in
   // the last hours. None at all means analytics are stale or broken, not that usage is zero.
   const freshFrom = recentFrom - 2 * 3_600_000;
   if (!rowsOf(account, 'w').some((row) => Date.parse(row.dimensions?.[H] ?? '') >= freshFrom)) {
@@ -195,14 +248,17 @@ export function parseSums(account: Record<string, any>, now: Date): Sums {
 
   const byDay = new Map<string, number>();
   let aiNeuronsRecent = 0;
+  let aiNeuronsToday = 0;
   for (const row of rowsOf(account, 'ai')) {
     const neurons = num(row.sum?.totalNeurons, 'ai neurons');
     const day = String(row.dimensions?.[H] ?? '').slice(0, 10) || 'unknown';
     byDay.set(day, (byDay.get(day) ?? 0) + neurons);
     if (isRecent(row)) aiNeuronsRecent += neurons;
+    if (isToday(row)) aiNeuronsToday += neurons;
   }
 
-  return { window, recent, aiNeuronsByDay: [...byDay.values()], aiNeuronsRecent };
+  const recentHours = Math.min(RECENT_HOURS, Math.max(1, (now.getTime() - recentFrom) / 3_600_000));
+  return { window, day, recent, recentHours, aiNeuronsByDay: [...byDay.values()], aiNeuronsToday, aiNeuronsRecent };
 }
 
 /** Sum the newest sample per key, so each bucket / namespace / index is counted once. */
@@ -238,20 +294,31 @@ export function parseLevels(account: Record<string, any>): Usage {
   };
 }
 
-export async function readSnapshot(fetchFn: Fetch, token: string, accountId: string, now = new Date()): Promise<Snapshot> {
+export async function readSnapshot(
+  fetchFn: Fetch,
+  token: string,
+  accountId: string,
+  now = new Date(),
+  opts: ReadOptions = {},
+): Promise<Snapshot> {
   const windowStart = new Date(now.getTime() - WINDOW_DAYS * 86_400_000);
   const dayStart = new Date(now.getTime() - 86_400_000);
 
   const [sumsAccount, levelsAccount] = await Promise.all([
-    gql(fetchFn, token, accountId, inline(SUMS, windowStart, now)),
-    gql(fetchFn, token, accountId, inline(LEVELS, dayStart, now)),
+    gql(fetchFn, token, accountId, inline(SUMS, windowStart, now), opts),
+    gql(fetchFn, token, accountId, inline(LEVELS, dayStart, now), opts),
   ]);
 
   const sums = parseSums(sumsAccount, now);
+  const levels = parseLevels(levelsAccount);
   return {
-    window: { ...sums.window, ...parseLevels(levelsAccount) },
+    at: now.toISOString(),
+    window: { ...sums.window, ...levels },
+    day: { ...sums.day, ...levels },
     hour: sums.recent,
+    hourSpan: sums.recentHours,
     aiNeuronsByDay: sums.aiNeuronsByDay,
+    aiNeuronsToday: sums.aiNeuronsToday,
     aiNeuronsHour: sums.aiNeuronsRecent,
   };
 }

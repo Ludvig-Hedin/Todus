@@ -1,4 +1,5 @@
-// The kill switch, in two phases.
+// Enforcement actions, in two phases. Only ever called for an explicit list of approved,
+// unprotected Workers (see policy.ts); an empty list does nothing.
 //  1. Close every way in: Workers Custom Domains, zone routes, workers.dev and preview URLs,
 //     cron triggers and queue delivery. Requests that never reach a Worker are not billed.
 //  2. Swap every Worker's code for a stub (see stub.ts). That also stops what is already running
@@ -8,6 +9,7 @@
 //
 // Pages Functions are not touched: Cloudflare has no API that switches them off (see README).
 
+import { isProtected } from './policy';
 import { STUB_TAG, stubSource, stubUpload } from './stub';
 
 const API = 'https://api.cloudflare.com/client/v4';
@@ -70,15 +72,15 @@ export function mergeSaved(a: Partial<SavedState>, b: Partial<SavedState>): Save
   return out;
 }
 
-/** Scripts the guard never touches: itself and any other copy of the guard. */
-export const isGuardScript = (name: string) => name.startsWith('todus-budget-guard');
-
 /** Thrown when a run has used its share of outgoing requests; the next run carries on. */
 export class BudgetSpent extends Error {}
 
+/** Thrown when restore data could not be stored and verified. Nothing is cut after it. */
+export class RestoreUnavailable extends Error {}
+
 /**
  * Workers Free allows 50 outgoing requests per invocation (Paid: 10,000). The guard stops short
- * of the limit and finishes the job over the next runs, one minute apart.
+ * of the limit and finishes the job over the next runs.
  */
 export const DEFAULT_REQUEST_BUDGET = 45;
 
@@ -153,38 +155,44 @@ export interface KillResult {
   errors: string[];
   /** True when the request budget ran out; the next run continues where this one stopped. */
   unfinished: boolean;
+  /** True when restore data could not be stored, so the run stopped before cutting more. */
+  aborted: boolean;
+}
+
+export interface KillOptions {
+  /** Rotating start for the unit list, so a small request budget still reaches every unit. */
+  offset?: number;
+  /** Replace code with the stub. Last resort; needs its own owner approval. */
+  swap?: boolean;
 }
 
 /**
- * Finds what is still reachable or running, stores the restore data via `persist` before each
- * cut, then cuts it. Safe to repeat: once everything is cut, a run changes nothing.
- *
- * Custom domains, the biggest way in, are always handled first. Everything else is a list of
- * small units visited from a rotating start (`offset`), so with a small request budget every unit
- * is still reached within a few runs.
+ * Cuts what is still reachable for the given Workers. Stores and verifies the restore data via
+ * `persist` before every cut and stops if that fails. Safe to repeat: once everything is cut,
+ * a run changes nothing. Protected Workers are skipped even if they are listed.
  */
 export async function killAll(
   api: CloudflareApi,
   persist: (saved: SavedState) => Promise<void>,
-  /** Test deployments only: limit the kill to these scripts. Production leaves this empty. */
-  only: string[] = [],
-  offset = 0,
+  targets: string[],
+  opts: KillOptions = {},
 ): Promise<KillResult> {
   const a = api.accountId;
   const errors: string[] = [];
   const actions: string[] = [];
   let saved = emptySaved();
-  const inScope = (script: string | undefined): script is string =>
-    !!script && !isGuardScript(script) && (only.length === 0 || only.includes(script));
+  const allowed = new Set(targets.filter((t) => !isProtected(t)));
+  if (allowed.size === 0) return { saved, actions, errors, unfinished: false, aborted: false };
+  const inScope = (script: string | undefined): script is string => !!script && allowed.has(script) && !isProtected(script);
 
-  /** Stores restore data before a cut. Stopping the spend matters more than an easy restore. */
+  /** Stores restore data before a cut. Without it there is no cut. */
   const record = async (patch: Partial<SavedState>) => {
     saved = mergeSaved(saved, patch);
     try {
       await persist(saved);
     } catch (error) {
       errors.push(`save restore data: ${(error as Error).message}`);
-      console.log(JSON.stringify({ budgetGuard: 'unsaved-restore-data', saved }));
+      throw new RestoreUnavailable((error as Error).message);
     }
   };
   const cut = async (what: string, run: () => Promise<unknown>) => {
@@ -208,6 +216,7 @@ export async function killAll(
   };
 
   let unfinished = false;
+  let aborted = false;
   try {
     const domains = (await read('list custom domains', () => api.list<any>(`/accounts/${a}/workers/domains`))) ?? [];
     for (const d of domains) {
@@ -219,7 +228,6 @@ export async function killAll(
     }
 
     const listed = (await read('list scripts', () => api.list<any>(`/accounts/${a}/workers/scripts`))) ?? [];
-    if (listed.length === 0 && !errors.some((e) => e.startsWith('list scripts'))) errors.push('list scripts: none returned');
     const scripts = listed.map((x) => String(x.id)).filter(inScope).sort();
 
     const ingress: Array<() => Promise<void>> = [];
@@ -249,7 +257,8 @@ export async function killAll(
       for (const q of queues) {
         if (q.settings?.delivery_paused) continue;
         const consumers: string[] = (q.consumers ?? []).map((c: any) => c.script ?? c.service).filter(Boolean);
-        if (only.length > 0 && !consumers.some((c) => only.includes(c))) continue;
+        // Pausing a queue affects every consumer, so only when all of them are targets.
+        if (consumers.length === 0 || !consumers.every((c) => inScope(c))) continue;
         await record({ queues: { [q.queue_id]: q.queue_name } });
         await cut(`pause queue ${q.queue_name}`, () =>
           api.call('PATCH', `/accounts/${a}/queues/${q.queue_id}`, {
@@ -281,7 +290,7 @@ export async function killAll(
       };
       return classLists;
     };
-    const swaps: Array<() => Promise<void>> = scripts.map((name) => async () => {
+    const swaps: Array<() => Promise<void>> = (opts.swap ? scripts : []).map((name) => async () => {
       const deployments = await read(`read deployment ${name}`, () =>
         api.call<any>('GET', `/accounts/${a}/workers/scripts/${name}/deployments`),
       );
@@ -321,12 +330,13 @@ export async function killAll(
     // One rotating list, so no unit can be starved when the budget is small. Either kind of
     // unit stops billing on its own: a cut way in, or code that only answers 503.
     const units = [...ingress, ...swaps];
-    const start = units.length ? offset % units.length : 0;
+    const start = units.length ? (opts.offset ?? 0) % units.length : 0;
     for (let i = 0; i < units.length; i++) await units[(start + i) % units.length]();
   } catch (error) {
-    if (!(error instanceof BudgetSpent)) throw error;
-    unfinished = true;
+    if (error instanceof RestoreUnavailable) aborted = true;
+    else if (error instanceof BudgetSpent) unfinished = true;
+    else throw error;
   }
 
-  return { saved, actions, errors, unfinished };
+  return { saved, actions, errors, unfinished, aborted };
 }
