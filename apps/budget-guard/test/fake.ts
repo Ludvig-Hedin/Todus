@@ -148,4 +148,7 @@ export class MemoryKV {
     this.writes++;
     this.data.set(key, value);
   }
+  async delete(key: string) {
+    this.data.delete(key);
+  }
 }

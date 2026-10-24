@@ -117,6 +117,13 @@ describe('monitoring', () => {
     expect(subjects()).toEqual(['Budget guard test alert']);
   });
 
+  test('a test deployment without a scope refuses to cut anything', async () => {
+    const env = enforcing({ ALLOW_TEST_OVERRIDES: 'on' });
+    const cf = fakeCloudflare(usage(25.5));
+    await confirmRuns(env, cf.fetchFn);
+    expect(mutations(cf.calls)).toEqual([]);
+  });
+
   test('test-only overrides are ignored by the real guard', async () => {
     const env = enforcing();
     env.STATE.data.set('overrides', JSON.stringify({ forceUsd: 30 }));
@@ -324,6 +331,27 @@ describe('enforcement', () => {
     await run(env, cf.fetchFn);
     await Promise.all([run(env, cf.fetchFn, later(5)), run(env, cf.fetchFn, later(5))]);
     expect(cf.calls.filter((c) => c.startsWith('DELETE /accounts/acc/workers/domains')).length).toBe(1);
+  });
+
+  test('runs one minute apart confirm through KV after four minutes', async () => {
+    const cf = fakeCloudflare(usage(18.5));
+    const env = enforcing();
+    for (let m = 0; m < 4; m++) await run(env, cf.fetchFn, later(m));
+    expect(mutations(cf.calls)).toEqual([]);
+    await run(env, cf.fetchFn, later(4));
+    expect(cf.world.domains.map((d) => d.hostname)).toEqual(['api.todus.app']);
+  });
+
+  test('each run releases its lock, so the next run one minute later can escalate', async () => {
+    const cf = fakeCloudflare(usage(18.5));
+    const env = enforcing({ ENFORCEMENT_STUB: 'on' });
+    for (let m = 0; m <= 4; m++) await run(env, cf.fetchFn, later(m));
+    expect(env.STATE.data.has(LOCK_KEY)).toBe(false);
+    cf.world.uploads.length = 0;
+    const high = fakeCloudflare(usage(25.5));
+    Object.assign(high.world, cf.world);
+    for (let m = 5; m <= 9; m++) await run(env, high.fetchFn, later(m));
+    expect(high.world.uploads.map((u) => u.split(':')[0]).sort()).toEqual([GAME, SERVER].sort());
   });
 
   test('a held lock makes a run skip', async () => {

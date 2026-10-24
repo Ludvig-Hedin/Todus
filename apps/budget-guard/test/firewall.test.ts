@@ -89,6 +89,24 @@ describe('dollar stages', () => {
     expect(Object.keys(l)).not.toContain('todus-budget-guard');
   });
 
+  test('readings one minute apart confirm once the stage has lasted four minutes', () => {
+    let t: Trackers = {};
+    const acting: number[] = [];
+    for (let m = 0; m <= 5; m++) {
+      const d = decide(snap({ workers_requests: requestsFor(18) }, {}, at(m)), emptyAttr(), inv, cfg, t, null);
+      acting.push(d.actingStage);
+      t = d.trackers;
+    }
+    expect(acting).toEqual([0, 0, 0, 0, 3, 3]);
+  });
+
+  test('a dip below the stage restarts the confirmation clock', () => {
+    let t = decide(snap({ workers_requests: requestsFor(18) }, {}, at(0)), emptyAttr(), inv, cfg, {}, null).trackers;
+    t = decide(snap({ workers_requests: requestsFor(9) }, {}, at(3)), emptyAttr(), inv, cfg, t, null).trackers;
+    const d = decide(snap({ workers_requests: requestsFor(18) }, {}, at(5)), emptyAttr(), inv, cfg, t, null);
+    expect(d.actingStage).toBe(0);
+  });
+
   test('a single reading does not act unless growth is extreme', () => {
     const d = decide(snap({ workers_requests: requestsFor(18) }), emptyAttr(), inv, cfg, {}, null);
     expect(d.targets).toEqual({});
@@ -177,6 +195,16 @@ describe('targeting the source', () => {
     expect(first.anomalies.map((a) => a.worker)).toEqual(['ox']);
     const second = decide(snap({ workers_requests: 3_000_000 }, { workers_requests: 2_000_000 }, at(5)), attr, inv, cfg, first.trackers, null);
     expect(levels(second).ox).toBe('ingress');
+  });
+
+  test('a flood on an important app alone only pauses its background jobs, even after hours', () => {
+    const wb = Array.from({ length: 14 }, (_, i) => ({ sum: { requests: 2400 }, dimensions: { scriptName: 'weblab-publisher', date: `2026-10-${String(15 + i).padStart(2, '0')}` } }));
+    const attr = attrWith({ wb, wr: [{ sum: { requests: 2_000_000, cpuTimeUs: 0 }, dimensions: { scriptName: 'weblab-publisher' } }] });
+    let t = decide(snap({ workers_requests: 3_000_000 }, { workers_requests: 2_000_000 }, at(0)), attr, inv, cfg, {}, null).trackers;
+    let d = decide(snap({ workers_requests: 3_000_000 }, { workers_requests: 2_000_000 }, at(5)), attr, inv, cfg, t, null);
+    expect(levels(d)['weblab-publisher']).toBe('background');
+    d = decide(snap({ workers_requests: 3_000_000 }, { workers_requests: 2_000_000 }, at(300)), attr, inv, cfg, d.trackers, null);
+    expect(levels(d)['weblab-publisher']).toBe('background');
   });
 
   test('a small spike (1 to 10 requests) is not an anomaly', () => {

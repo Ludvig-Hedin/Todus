@@ -106,7 +106,7 @@ archived under `archive/`, never deleted. Local backups: `~/Programming/personal
 ## Commands
 
 ```bash
-bun test --cwd apps/budget-guard                      # 89 tests, mocks only
+bun test --cwd apps/budget-guard                      # 95 tests, mocks only
 bun apps/budget-guard/scripts/report.ts               # estimate, drivers, inventory, enforcement
 bun apps/budget-guard/scripts/apply-limits.ts --apply # native limits where Cloudflare allows
 bun apps/budget-guard/scripts/watchdog.ts             # one watchdog check

@@ -31,3 +31,13 @@ table-tennis. The server's 10 s CPU cap is in config for its next deploy. The `s
 Worker was deleted on request. Fixed on the way: a log-events estimate ten times too high,
 alert flapping around 50%, state wiped by a failed KV read, and restore data that could record
 a stub as real code (review findings on 0357).
+
+Live test, 2026-10-24, on a throwaway canary Worker only (a scoped test copy of the guard with a
+faked bill): $15.50 paused its cron and queue, $18.50 detached its domain and workers.dev
+link, $25.50 swapped in the stub, and the owner-style restore brought everything back with no
+re-cut afterwards. Other Workers were untouched. Cost: a few hundred requests, well under
+$0.01. The test found and fixed three bugs: confirmation clocks were not saved between runs,
+the enforcement lock was never released (blocking the next 10 minutes), and the domain detach
+failed on an empty API response. The security review's two points are fixed: a test copy
+without a scope refuses to act, and traffic alone only pauses an important app's background
+jobs. 95 tests pass.

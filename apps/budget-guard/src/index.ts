@@ -30,6 +30,7 @@ import { readAll, type ReadOptions } from './usage';
 export interface KV {
   get(key: string): Promise<string | null>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete?(key: string): Promise<void>;
 }
 
 /** Cloudflare Email Routing `send_email` binding. Optional so tests can run without it. */
@@ -197,7 +198,9 @@ export async function loadOverrides(kv: KV, env: Env): Promise<Overrides> {
     const v = Number(o[key]);
     if (Number.isFinite(v) && v > 0 && v < thresholds[key]) thresholds[key] = v;
   }
-  const forceUsd = env.ALLOW_TEST_OVERRIDES === 'on' && Number.isFinite(Number(o.forceUsd)) ? Number(o.forceUsd) : undefined;
+  // Fake bills only on a scoped test deployment, never where enforcement could reach everything.
+  const testing = env.ALLOW_TEST_OVERRIDES === 'on' && parseList(env.SCOPE_ONLY).length > 0;
+  const forceUsd = testing && Number.isFinite(Number(o.forceUsd)) ? Number(o.forceUsd) : undefined;
   return { thresholds, testAlert: o.testAlert === true ? raw : null, forceUsd };
 }
 
@@ -262,7 +265,16 @@ export interface RunOptions {
 
 /** Fields that change every run and alone are not worth a KV write. */
 const volatile = (s: MonitorState) =>
-  JSON.stringify({ ...s, lastAttemptAt: undefined, lastSuccessAt: undefined, lastReading: undefined, writtenAt: undefined, trackers: { ...s.trackers, last: undefined } });
+  JSON.stringify({
+    ...s,
+    lastAttemptAt: undefined,
+    lastSuccessAt: undefined,
+    lastReading: undefined,
+    writtenAt: undefined,
+    // The confirmation clocks (stageSince, offenderSince) must persist; only the reading time
+    // and its raw stage numbers change every run.
+    trackers: { ...s.trackers, last: s.trackers.last ? { ...s.trackers.last, at: undefined, stage: undefined, velocityStage: undefined } : undefined },
+  });
 
 async function loadInventory(env: Env, fetchFn: typeof fetch, now: Date): Promise<Inventory | null> {
   const { value } = await readJson<Inventory>(env.STATE, INVENTORY_KEY);
@@ -514,6 +526,8 @@ async function enforce(env: Env, fetchFn: typeof fetch, state: MonitorState, d: 
 
   if (Object.keys(targets).length === 0) return;
   if (!on) return log('enforcement-decision', { act: false, why: 'enforcement is off', targets });
+  // Fail closed: a deployment with test switches must be scoped, or it acts on nothing.
+  if (env.ALLOW_TEST_OVERRIDES === 'on' && scope.length === 0) return log('enforcement-decision', { act: false, why: 'test deployment without SCOPE_ONLY' });
 
   const enfRead = await readJson<EnforcementState>(env.STATE, ENFORCEMENT_KEY);
   if (!enfRead.ok) return log('enforcement-decision', { act: false, why: 'enforcement state unreadable' });
@@ -542,9 +556,10 @@ async function enforce(env: Env, fetchFn: typeof fetch, state: MonitorState, d: 
       stubAllowed: env.ENFORCEMENT_STUB === 'on',
     });
   } catch (error) {
-    if (error instanceof BudgetSpent) return;
+    if (error instanceof BudgetSpent) return releaseLock(env.STATE, runId);
     result = { actions: [], errors: [`enforcement failed: ${(error as Error).message}`], aborted: true };
   }
+  await releaseLock(env.STATE, runId);
   for (const a of result.actions) log('enforcement-action', { action: a, ok: true });
   for (const e of result.errors) log('enforcement-action', { error: e, ok: false });
 
@@ -579,6 +594,16 @@ async function enforce(env: Env, fetchFn: typeof fetch, state: MonitorState, d: 
       ],
       now,
     );
+  }
+}
+
+/** Releases the lock if it is still ours. The TTL only covers a run that crashed. */
+async function releaseLock(kv: KV, runId: string) {
+  try {
+    const held = JSON.parse((await kv.get(LOCK_KEY)) ?? '{}');
+    if (held.runId === runId) await kv.delete?.(LOCK_KEY);
+  } catch {
+    /* expires on its own */
   }
 }
 

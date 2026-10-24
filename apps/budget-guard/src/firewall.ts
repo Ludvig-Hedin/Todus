@@ -238,8 +238,19 @@ export interface Anomaly {
 }
 
 export interface Trackers {
-  /** The previous successful reading, for confirmation. */
-  last?: { at: string; periodStart: string; stage: StageIndex; velocityStage: StageIndex; offenders: string[] };
+  /** The previous successful reading. */
+  last?: {
+    at: string;
+    periodStart: string;
+    stage: StageIndex;
+    velocityStage: StageIndex;
+    offenders: string[];
+    /** Since when the estimate has been at or above each stage, without a break. */
+    stageSince?: Record<string, string>;
+    velocitySince?: Record<string, string>;
+    /** Since when each Worker has been a cost driver, without a break. */
+    offenderSince?: Record<string, string>;
+  };
   /** Current targeted cut level per Worker and when it was set, for step-by-step escalation. */
   offenderLevels?: Record<string, { level: CutLevel; at: string }>;
 }
@@ -312,14 +323,25 @@ export function decide(
   const extreme = est.usdPerHour >= cfg.extremeUsdPerHour;
 
   const prev = trackers.last && trackers.last.periodStart === est.periodStart ? trackers.last : undefined;
-  const confirmedPrev = prev && now.getTime() - Date.parse(prev.at) >= CONFIRM_MS ? prev : undefined;
-  // A stage acts once two readings agree, or at once when cost grows at an extreme rate.
+  const iso = now.toISOString();
+  /** Keeps "since" times for every level reached now; drops the rest (a break restarts the clock). */
+  const since = (old: Record<string, string> | undefined, level: number) => {
+    const out: Record<string, string> = {};
+    for (let k = 1; k <= level; k++) out[k] = old?.[k] ?? iso;
+    return out;
+  };
+  const confirmedLevel = (map: Record<string, string>) => {
+    let best = 0;
+    for (const [k, t] of Object.entries(map)) if (now.getTime() - Date.parse(t) >= CONFIRM_MS) best = Math.max(best, Number(k));
+    return best;
+  };
+  const stageSince = since(prev?.stageSince, stage);
+  const velocitySince = since(prev?.velocitySince, velocityStage);
+  // A stage acts once it has lasted CONFIRM_MS across readings, or at once when cost grows at
+  // an extreme rate. Elapsed time, not run counts, so late or duplicate runs change nothing.
   let actingStage: StageIndex = extreme
     ? (Math.max(stage, velocityStage) as StageIndex)
-    : (Math.max(
-        Math.min(stage, confirmedPrev?.stage ?? 0),
-        Math.min(velocityStage, confirmedPrev?.velocityStage ?? 0),
-      ) as StageIndex);
+    : (Math.max(confirmedLevel(stageSince), confirmedLevel(velocitySince)) as StageIndex);
   const approvedStage = approval && approval.periodStart === est.periodStart ? approval.approvedStage : -1;
   const pending: string[] = [];
   if (Math.max(stage, velocityStage) > actingStage) pending.push(`stage ${STAGES[Math.max(stage, velocityStage)].name} waits for a second reading`);
@@ -386,21 +408,23 @@ export function decide(
   // Targeted cuts: offenders first, regardless of priority, escalating one step per confirmed
   // reading. Anomalies count as offenders once their projected cost reaches $5.
   const offenderLevels: Record<string, { level: CutLevel; at: string }> = {};
-  const candidates = new Map<string, { extreme: boolean; reason: string }>();
+  const candidates = new Map<string, { extreme: boolean; reason: string; anomalyOnly: boolean }>();
   for (const o of offenders) {
     const c = candidates.get(o.worker);
-    candidates.set(o.worker, { extreme: (c?.extreme ?? false) || o.extreme, reason: c ? `${c.reason}; ${o.reason}` : o.reason });
+    candidates.set(o.worker, { extreme: (c?.extreme ?? false) || o.extreme, reason: c ? `${c.reason}; ${o.reason}` : o.reason, anomalyOnly: false });
   }
   for (const a of anomalies) {
     if (a.projectedUsd < 5 || candidates.has(a.worker)) continue;
-    candidates.set(a.worker, { extreme: false, reason: `anomaly: ${Math.round(a.requestsPerHour)} requests an hour vs ${Math.round(a.baselinePerHour)} usual, about $${a.projectedUsd.toFixed(2)} by period end` });
+    candidates.set(a.worker, { extreme: false, anomalyOnly: true, reason: `anomaly: ${Math.round(a.requestsPerHour)} requests an hour vs ${Math.round(a.baselinePerHour)} usual, about $${a.projectedUsd.toFixed(2)} by period end` });
   }
+  const offenderSince: Record<string, string> = {};
+  for (const w of candidates.keys()) offenderSince[w] = prev?.offenderSince?.[w] ?? iso;
   for (const [worker, c] of candidates) {
     const info = inventory.workers[worker];
     if (!info || info.priority === 4) continue;
     const exempt = approval?.exemptUntil?.[worker];
     if (exempt && Date.parse(exempt) > now.getTime()) continue;
-    const seenBefore = confirmedPrev?.offenders.includes(worker) ?? false;
+    const seenBefore = now.getTime() - Date.parse(offenderSince[worker]) >= CONFIRM_MS;
     const tracked = trackers.offenderLevels?.[worker];
     const current = tracked && !(approval && Date.parse(approval.at) > Date.parse(tracked.at)) ? tracked : undefined;
     const first: CutLevel = info.priority === 3 ? (c.extreme ? 'ingress' : 'background') : 'ingress';
@@ -409,7 +433,10 @@ export function decide(
       continue;
     }
     const escalate = current && now.getTime() - Date.parse(current.at) >= ESCALATE_AFTER_MS;
-    const level = !current ? first : escalate ? nextLevel(current.level, first) : current.level;
+    let level = !current ? first : escalate ? nextLevel(current.level, first) : current.level;
+    // Traffic alone (no service over budget) must not let anyone take an important app offline:
+    // for priority 3 an anomaly only pauses background jobs. Budgets and dollar stages still apply.
+    if (c.anomalyOnly && info.priority === 3) level = 'background';
     offenderLevels[worker] = { level, at: !current || level !== current.level ? now.toISOString() : current.at };
     raise(targets, worker, level, `offender: ${c.reason}`);
   }
@@ -433,7 +460,7 @@ export function decide(
     targets,
     pending,
     trackers: {
-      last: { at: snapshot.at, periodStart: est.periodStart, stage, velocityStage, offenders: [...candidates.keys()] },
+      last: { at: snapshot.at, periodStart: est.periodStart, stage, velocityStage, offenders: [...candidates.keys()], stageSince, velocitySince, offenderSince },
       offenderLevels,
     },
   };
