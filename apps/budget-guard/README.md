@@ -1,133 +1,147 @@
-# Cloudflare budget guard
+# Cloudflare budget guard and cost firewall
 
-A cron Worker (`todus-budget-guard`, every 15 minutes) that watches the whole Cloudflare
-account's usage and emails the owner before anything gets expensive or runs out.
+A cron Worker (`todus-budget-guard`, every 5 minutes) that estimates the whole Cloudflare
+account's bill, finds what drives it, and cuts it before it gets expensive. A second watchdog
+runs on the owner's Mac, outside Cloudflare.
 
-**Owner decision, 2026-10-24** (supersedes "switch everything off rather than pay" from
-2026-10-22): a budget guard must never become a bigger risk than the costs it prevents.
-Monitoring never changes anything. Enforcement is off, its allowlist is empty, and the code
-swap is off. Each needs the owner's explicit approval before it changes.
+**Owner decisions, 2026-10-24**
 
-## Incident that led here (2026-10-23)
+- Workers Paid ($5/month) bought on 2026-10-24. Target: at most **$25 per billing month in
+  total**, including the $5. Financial safety comes before availability.
+- A monitoring failure must never cause a shutdown. Missing data is never zero.
+- `sajt-status` (status.snabbsajt.com) was deleted on request; it was no longer needed.
 
-The old guard tripped at 18:06 UTC on a burst of 15,651 Durable Objects requests in one hour
-from the `table-tennis` and `air-hockey` games. That was 1.4% of the *Paid* monthly
-allowance; on Workers Free Durable Objects cannot bill at all (100,000 requests a day, then
-requests fail). It then detached every custom domain and route, turned off workers.dev links
-and crons, and replaced the code of all 23 other Workers with a 503 stub, including
-todus.app, api.todus.app, the Weblab publisher and the status page. Production was down for
-about 5½ hours until it was restored on 2026-10-23 23:30 UTC.
+**This is not a guarantee.** Cloudflare offers no hard spending cap (budget alerts are
+informational only). Every dollar figure here is an *estimate* from usage analytics: the billing
+API is not readable with the available token. See "What can still go over $25".
 
-While tripped, it re-saved restore data for three queues it could never pause (their 4-day
-retention is invalid on Free) every minute. That made 686 KV writes in the guard's own
-namespace that day, out of 1,000 free, which caused Cloudflare's "50% of daily KV" email.
-All other KV use on the account is under 100 operations a day.
+## Layers
 
-## What can cost money
+| Layer | What | Where | State |
+|---|---|---|---|
+| 1. Runaway limits | Native `cpu_ms` and `subrequests` per Worker (`policy.ts` `LIMITS_BY_PRIORITY`) | `scripts/apply-limits.ts` | Applied to 5 Workers; the other 18 refuse settings edits until their next deploy (see below) |
+| 1. Runaway limits | Queue consumers: max 3 retries, 30 s retry delay, max 10 concurrent | Cloudflare API + `apps/server/wrangler.jsonc` | Live on all 3 production queues |
+| 1. Runaway limits | Server CPU cap 10 s (observed max 433 ms) | `apps/server/wrangler.jsonc` | In config; takes effect at the next server deploy |
+| 1. Runaway limits | AI provider spend guard in the server (`AISpendGuard`) | `apps/server` | Existing |
+| 2. Service budgets | Overage budget per service (USD per period, `firewall.ts`) | guard | Live, alert only until enforcement is on |
+| 3. Anomalies | Worker requests ≥ 50,000/h and ≥ 20× its 14-day baseline, with ≥ $2 projected | guard | Live, alert only |
+| 4. Dollar stages | $10 / $15 / $18 / $20 / $22 / $25, plus one-hour projection | guard | Live, alert only |
+| 5. Emergency shutdown | Background → traffic → code swap, by priority | guard | **Implemented, OFF** |
+| Independent watchdog | Mac launchd job; heartbeat check, own estimate, macOS notifications | `scripts/watchdog.ts` | Installed, notify only |
 
-Verified 2026-10-24 on developers.cloudflare.com. The account is on **Workers Free**:
+### Service budgets (overage above included amounts, per period)
 
-| Product | Free allowance | Over the allowance |
+workers $4, durable_objects $4, r2 $3, kv $2, d1 $2, ai $2, queues $1, workflows $1,
+vectorize $0.50, browser $0.50, containers $0. Total $20 on top of the $5 fee.
+Override with the `SERVICE_BUDGETS` var (JSON); raising one needs the owner.
+
+## Dollar stages
+
+The estimate is the $5 fee plus overage so far this billing period (24th to 24th, UTC).
+A stage acts once two readings at least 4 minutes apart agree. If cost grows by **$1 or more
+an hour**, it acts on the first reading, at the stage it would reach within the hour.
+
+| Estimate | Stage | Cuts |
 |---|---|---|
-| Workers requests | 100,000 / day | requests fail |
-| KV | 100,000 reads, 1,000 writes / deletes / lists a day, 1 GB | operations fail |
-| Durable Objects (SQLite) | 100,000 requests, 13,000 GB-s, 5M rows read, 100,000 written a day, 5 GB | operations fail |
-| D1 | 5M rows read, 100,000 written a day, 5 GB | queries fail |
-| Queues | 10,000 operations a day, 24 h retention | fails |
-| Workers AI | 10,000 neurons a day | fails |
-| Workflows | 3,000 steps a day | fails |
-| **R2** | **10 GB-month, 1M Class A, 10M Class B a month** | **bills** |
+| $10 | warning | email only |
+| $15 | restrict | priority 1–2: crons and queues paused |
+| $18 | stop non-essential | priority 1–2: also domains, routes, workers.dev |
+| $20 | emergency | priority 1–2: code swap; priority 3: crons and queues paused |
+| $22 | comprehensive | priority 3: also domains, routes, workers.dev |
+| $25 | ceiling | priority 3: code swap. Everything controllable is stopped |
 
-Daily allowances reset at 00:00 UTC. On Free, **R2 is the only thing that can bill**. Setting
-`PLAN` to `paid` switches the guard to the Paid monthly model in `src/meters.ts`.
+**Targeted first.** When a service passes its budget (or grows ≥ $1/h), the Workers driving at
+least 20% of it are cut regardless of priority: priority 1–2 lose traffic at once, priority 3
+first loses crons and queues. A cut that has held 2 hours while the Worker still drives the
+cost escalates one step (background → traffic → code swap).
 
-## Monitoring
+The code swap (`stub.ts`) is the only way to stop Durable Object alarms, open WebSockets and
+Workflow runs. It needs `ENFORCEMENT_STUB` "on" as a separate approval. A queue consumer is
+swapped only after its queues are paused, so messages are not used up by retries.
 
-Every run reads account-wide usage from the GraphQL Analytics API (two requests, 19 datasets),
-validates it and grades each meter against the plan:
+## Priorities (`src/policy.ts`)
 
-| Level | Share of the free amount |
-|---|---|
-| info | 50% |
-| warning | 75%, or a daily meter on course to run out before 00:00 UTC at the current rate |
-| critical | 90% |
-| enforce | 95% of a meter that **bills**, or an estimated charge of $0.50 |
+1. Games and experiments: air-hockey, bolt, chess, color-clash, gravity-arena, hangd,
+   hoop-rush, ludo, mind-games, ox, ritkaos, salvo, table-tennis, zero.
+2. Non-essential: ludvig-games, little-links, skills-ludvighedin.
+3. Important: todus, todus-production, todus-server-v1, todus-server-v1-production,
+   todus-server-v1-staging, weblab-publisher.
+4. The guard. Never cut.
 
-Daily meters are measured since 00:00 UTC, monthly ones over the trailing 31 days, storage as
-the latest level. A projection can raise a warning but never anything higher.
+Any Worker not listed counts as priority 1 and triggers a daily email
+(currently: `8pixel-status-scheduler`).
 
-Alerts go by email (Email Routing, free). One email per run at most. A higher level is sent at
-once, the same level at most once a day, and one "back to normal" line when a meter falls
-below 50% (for daily meters, usually right after 00:00 UTC).
+## Monitoring health is separate
 
 When usage cannot be read (API error, 429, timeout, network, malformed or missing data, bad
-numbers, stale analytics, corrupt KV state) the guard:
+numbers, rows without numbers, stale analytics, corrupt KV state) the guard retries with backoff
+and jitter, marks itself degraded, emails **URGENT** after 30 minutes and on recovery, and cuts
+nothing. The native CPU and queue limits keep working regardless.
 
-1. retries inside the run with backoff and jitter (1 s, 3 s) for errors that usually clear,
-2. marks itself **degraded**, keeps the last valid snapshot, and backs off between runs
-   (15 min doubling up to 2 hours),
-3. emails once after an hour of failures and once when it recovers,
-4. **changes nothing**. Missing data is never read as zero or as a breach.
+## Notifications
 
-KV use: two reads per run (state and overrides), and a write only when something changes or
-once an hour as a heartbeat. About 200 reads and 30 writes a day.
+- Email (Email Routing) before a confirmed stage acts, and after every run that cut something.
+  The after-email includes the full restore record as a backup copy.
+- Stage, offender and anomaly notices are deduplicated per period / day; included-amount
+  alerts per meter with a 24 h cooldown and hysteresis.
+- The watchdog adds macOS notifications from outside Cloudflare.
 
-## Enforcement (off)
+## Restore (owner only)
 
-Runs only when all of these hold:
+```bash
+bun apps/budget-guard/scripts/restore.ts --yes                 # all, priority 3 first, health-checked
+bun apps/budget-guard/scripts/restore.ts --yes --only chess,ox # just these
+```
 
-- `ENFORCEMENT` is `"on"`,
-- this run read usage successfully and the snapshot is under 30 minutes old,
-- a meter that bills is at the enforce level, confirmed by a second reading at least 10
-  minutes later (or a manual `forceTrip` override),
-- the Worker is in `ENFORCEMENT_ALLOWLIST` and is not protected,
-- it holds the enforcement lock,
-- its restore data was stored in KV and read back before the cut.
+It records an approval first: this period, only a **higher** stage acts again, and restored
+Workers are exempt from targeted cuts for 6 hours. Then it restores in priority order (3, 2, 1),
+checks each group's domain answers below HTTP 500, and stops at the first unhealthy group.
+Code is redeployed only where every live version is the stub; newer deploys are kept.
+Nothing is restored automatically, not even at the next billing period.
 
-It then detaches the Worker's custom domains and routes, turns off workers.dev links and crons,
-and pauses queues whose consumers are all in scope. Replacing code with the stub also needs
-`ENFORCEMENT_STUB` `"on"`. It stays in force until `scripts/restore.ts` is run.
-
-**Protected Workers** are never touched, even if allowlisted (`src/policy.ts`):
-todus-production, todus-server-v1-production, todus-server-v1-staging, todus-server-v1,
-todus, zero, sajt-status, weblab-publisher, todus-budget-guard, ludvig-games,
-skills-ludvighedin, little-links, and every name starting with `todus`, `weblab`, `sajt` or
-`zero`.
-
-Candidate allowlist, **not approved**: air-hockey, bolt, chess, color-clash, gravity-arena,
-hangd, hoop-rush, ludo, ox, ritkaos, salvo, table-tennis. None of them binds R2, so on Free
-cutting them would save no money. The only billing risk, the `threads` R2 bucket, belongs to
-the protected Todus server.
+Restore data: `enforcement/saved` (merged, read back before every cut) plus a versioned copy
+under `enforcement/saved-history/<time>` and a copy in the after-cut email. Restored records are
+archived under `archive/`, never deleted. Local backups: `~/Programming/personal/mail-cf-backups/`.
 
 ## Commands
 
 ```bash
-bun test --cwd apps/budget-guard                     # unit and scenario tests
-bun apps/budget-guard/scripts/report.ts              # status, live usage, protection, enforcement
-bun apps/budget-guard/scripts/restore.ts             # put back what enforcement cut
-cd apps/budget-guard && npx wrangler deploy --env="" # deploy the guard
+bun test --cwd apps/budget-guard                      # 89 tests, mocks only
+bun apps/budget-guard/scripts/report.ts               # estimate, drivers, inventory, enforcement
+bun apps/budget-guard/scripts/apply-limits.ts --apply # native limits where Cloudflare allows
+bun apps/budget-guard/scripts/watchdog.ts             # one watchdog check
+apps/budget-guard/scripts/install-watchdog.sh         # (re)install the launchd job
+cd apps/budget-guard && npx wrangler deploy --env=""  # deploy the guard
 ```
 
-Overrides in KV key `overrides` (namespace `4b0c88cdf5354e52a3f9599392b83608`) can only
-tighten thresholds. `{"testAlert": true, "n": 1}` sends one test email per distinct value.
+Turning enforcement on (owner approval): set `ENFORCEMENT` to `"on"` in `wrangler.jsonc` and
+deploy. The code swap additionally needs `ENFORCEMENT_STUB` `"on"`.
 
-Restore data lives under `enforcement/saved` (and `saved` from the old guard). It is never
-deleted: `restore.ts` copies each record to `archive/...` and reads it back before clearing it.
+`env.test` plus `canary/` prove the whole chain on the throwaway `budget-guard-canary` Worker:
+`SCOPE_ONLY` limits every cut to it, and `overrides.forceUsd` (honoured only there) fakes a bill.
+Delete both after a test.
 
-`env.test` and `canary/` prove enforcement and restore against the throwaway
-`budget-guard-canary` Worker only. Delete both deployed copies after a test.
+## What can still go over $25
 
-## Known limits
-
-- R2 S3 API keys reach R2 without a Worker, so no Worker cut can stop that usage.
-- Analytics lag: about 70 s for requests and R2, about 20 minutes for Durable Objects.
-- KV has no compare-and-set. The enforcement lock is best effort; every cut is idempotent.
-  Two runs at the same moment could send the same alert twice.
-- The old guard left a stub as the newest *uploaded* version of 22 Workers; the real version
-  is deployed. A `wrangler deploy` from source replaces both. Prefer that over dashboard or
-  `secret put` edits until each Worker has been redeployed once.
+- **Detection lag.** The guard runs every 5 minutes on analytics that lag 1–20 minutes. A flood
+  of 100,000 requests a second costs about $110 an hour in requests alone, so tens of dollars can
+  accrue before a cut lands. Only a native zone rate-limit rule or Cloudflare's own DDoS
+  mitigation acts faster.
+- **Enforcement is off** until the owner approves it. Until then the guard only emails.
+- **18 Workers refuse settings edits** because the 2026-10-23 stub is their newest uploaded
+  version. They run with Cloudflare's default 30 s CPU limit until redeployed from source.
+- **R2 S3 API and dashboard access** bypass Workers; no Worker cut stops them. Storage keeps
+  billing while data exists (now about 5.3 GB of the 10 GB included).
+- **Durable Object alarms, WebSockets and Workflows** keep running after a traffic cut unless
+  the code swap is approved.
+- **Workers Logs** has no analytics dataset; the estimate assumes one event per request.
+  Pricing changes on 2026-12-01.
+- **Fixed items outside usage**: VAT, currency conversion, domain renewals, any other
+  subscription added later.
+- **The token** lacks billing, audit-log and notification scopes, so Cloudflare's own billed
+  total and budget alerts cannot be read or configured automatically.
 
 ## Token
 
-Secret `CF_API_TOKEN`, an account-owned API token with Account Analytics Read, Workers Scripts
-Edit, Queues Edit, Workers Routes Edit and Zone Read. Monitoring needs only Analytics Read.
+Secret `CF_API_TOKEN`: Account Analytics Read, Workers Scripts Edit, Queues Edit, Workers
+Routes Edit, Zone Read. The watchdog uses the Mac's Wrangler login.

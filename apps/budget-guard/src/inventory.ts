@@ -1,0 +1,107 @@
+// Inventory: every Worker on the account, what it is bound to, and whether it is protected by
+// a CPU limit. Rebuilt once a day (and when missing). Read-only: it never changes anything.
+
+import type { CloudflareApi } from './actions';
+import { policyFor, type Priority } from './policy';
+
+export interface WorkerInfo {
+  name: string;
+  priority: Priority;
+  registered: boolean;
+  kv: string[];
+  d1: string[];
+  r2: string[];
+  doNamespaces: string[];
+  queuesConsumed: string[];
+  workflows: string[];
+  ai: boolean;
+  browser: boolean;
+  vectorize: boolean;
+  /** Per-invocation CPU limit of the deployed version, if any. */
+  cpuLimitMs?: number;
+  /** False when the newest uploaded version is not the deployed one (e.g. a leftover stub). */
+  latestIsDeployed?: boolean;
+}
+
+export interface Inventory {
+  builtAt: string;
+  workers: Record<string, WorkerInfo>;
+  /** Problems found while building; the inventory is still usable. */
+  errors: string[];
+}
+
+export const INVENTORY_MAX_AGE_MS = 24 * 3_600_000;
+
+export async function buildInventory(api: CloudflareApi, now: Date): Promise<Inventory> {
+  const a = api.accountId;
+  const errors: string[] = [];
+  const safe = async <T>(what: string, fn: () => Promise<T>): Promise<T | undefined> => {
+    try {
+      return await fn();
+    } catch (error) {
+      errors.push(`${what}: ${(error as Error).message}`);
+      return undefined;
+    }
+  };
+  const scripts = (await api.list<any>(`/accounts/${a}/workers/scripts`)).map((s) => String(s.id));
+  const namespaces = (await safe('durable objects', () => api.list<any>(`/accounts/${a}/workers/durable_objects/namespaces`))) ?? [];
+  const workflows = (await safe('workflows', () => api.list<any>(`/accounts/${a}/workflows`))) ?? [];
+  const queues = (await safe('queues', () => api.list<any>(`/accounts/${a}/queues`))) ?? [];
+
+  const workers: Record<string, WorkerInfo> = {};
+  for (const name of scripts) {
+    const policy = policyFor(name);
+    const info: WorkerInfo = {
+      name,
+      priority: policy.priority,
+      registered: policy.registered,
+      kv: [],
+      d1: [],
+      r2: [],
+      doNamespaces: namespaces.filter((n) => n.script === name).map((n) => String(n.id)),
+      queuesConsumed: queues
+        .filter((q) => (q.consumers ?? []).some((c: any) => (c.script ?? c.service) === name))
+        .map((q) => String(q.queue_id)),
+      workflows: workflows.filter((w) => w.script_name === name).map((w) => String(w.name)),
+      ai: false,
+      browser: false,
+      vectorize: false,
+    };
+    const dep = await safe(`deployment ${name}`, () => api.call<any>('GET', `/accounts/${a}/workers/scripts/${name}/deployments`));
+    const live = dep?.deployments?.[0]?.versions?.[0]?.version_id;
+    if (live) {
+      const v = await safe(`version ${name}`, () => api.call<any>('GET', `/accounts/${a}/workers/scripts/${name}/versions/${live}`));
+      for (const b of v?.resources?.bindings ?? []) {
+        if (b.type === 'kv_namespace' && b.namespace_id) info.kv.push(String(b.namespace_id));
+        if (b.type === 'd1') info.d1.push(String(b.database_id ?? b.id));
+        if (b.type === 'r2_bucket' && b.bucket_name) info.r2.push(String(b.bucket_name));
+        if (b.type === 'ai') info.ai = true;
+        if (b.type === 'browser' || b.type === 'browser_rendering') info.browser = true;
+        if (b.type === 'vectorize') info.vectorize = true;
+        if (b.type === 'workflow' && b.workflow_name && !info.workflows.includes(b.workflow_name)) info.workflows.push(String(b.workflow_name));
+      }
+      const cpu = Number(v?.resources?.script_runtime?.limits?.cpu_ms ?? v?.resources?.limits?.cpu_ms);
+      if (Number.isFinite(cpu) && cpu > 0) info.cpuLimitMs = cpu;
+      const latest = await safe(`versions ${name}`, () => api.call<any>('GET', `/accounts/${a}/workers/scripts/${name}/versions?per_page=1`));
+      const latestId = latest?.items?.[0]?.id;
+      if (latestId) info.latestIsDeployed = latestId === live;
+    }
+    workers[name] = info;
+  }
+  return { builtAt: now.toISOString(), workers, errors };
+}
+
+export interface InventoryFindings {
+  unregistered: string[];
+  noCpuLimit: string[];
+  settingsLocked: string[];
+}
+
+export function inventoryFindings(inv: Inventory): InventoryFindings {
+  const all = Object.values(inv.workers);
+  return {
+    unregistered: all.filter((w) => !w.registered).map((w) => w.name).sort(),
+    noCpuLimit: all.filter((w) => w.priority < 4 && !w.cpuLimitMs).map((w) => w.name).sort(),
+    settingsLocked: all.filter((w) => w.latestIsDeployed === false).map((w) => w.name).sort(),
+  };
+}

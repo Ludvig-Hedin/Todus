@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
 
-// The Workers email module does not exist under bun; capture messages instead.
 const sent: Array<{ raw: string }> = [];
 mock.module('cloudflare:email', () => ({
   EmailMessage: class {
@@ -13,482 +12,397 @@ mock.module('cloudflare:email', () => ({
 }));
 
 import { CloudflareApi } from '../src/actions';
-import { DEGRADED_ALERT_AFTER_MS, LOCK_KEY, runCheck, SAVED_KEY, STATE_KEY, type Env, type MonitorState } from '../src/index';
+import {
+  APPROVAL_KEY,
+  DEGRADED_ALERT_AFTER_MS,
+  ENFORCEMENT_KEY,
+  INVENTORY_KEY,
+  LOCK_KEY,
+  runCheck,
+  SAVED_HISTORY_PREFIX,
+  SAVED_KEY,
+  STATE_KEY,
+  type Env,
+  type MonitorState,
+} from '../src/index';
 import { restoreAll } from '../src/restore';
-import { parseSums } from '../src/usage';
+import { fakeCloudflare, GAME, hourRow, MemoryKV, quietUsage, SERVER, type Mode } from './fake';
 
-class MemoryKV {
-  data = new Map<string, string>();
-  failGet = false;
-  failPut = false;
-  failPutKey?: string;
-  reads = 0;
-  writes = 0;
-  async get(key: string) {
-    this.reads++;
-    if (this.failGet) throw new Error('kv down');
-    return this.data.get(key) ?? null;
-  }
-  async put(key: string, value: string) {
-    if (this.failPut || key === this.failPutKey) throw new Error('kv down');
-    this.writes++;
-    this.data.set(key, value);
-  }
-}
-
-const NOW = new Date('2026-10-23T12:05:00Z');
+const NOW = new Date('2026-10-30T12:05:00Z');
 const later = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
-const hourRow = (iso: string, sum: Record<string, number>, extra: Record<string, string> = {}) => ({ sum, dimensions: { datetimeHour: iso, ...extra } });
+const hourOf = (d: Date) => new Date(Math.floor(d.getTime() / 3_600_000) * 3_600_000).toISOString();
+/** R2 Class A operations that make the estimated period total `usd` (fixed $5 included). */
+const r2For = (usd: number) => 1_000_000 + (usd - 5) / 4.5e-6;
 
-// One recent invocation, like the guard's own cron run, so analytics look fresh.
-const quiet = () => ({
-  w: [hourRow('2026-10-23T12:00:00Z', { requests: 4, cpuTimeUs: 0 })],
-  pf: [], doi: [], dop: [], kv: [], r2: [], q: [], vq: [], d1: [], wf: [], br: [], ct: [], ai: [],
-  r2s: [], kvs: [], dos: [], dosql: [], vs: [], d1s: [],
-});
-/** R2 Class A at 96% of the monthly free amount: the one thing that can bill on Free. */
-const r2Burn = () => ({ r2: [hourRow('2026-10-23T11:00:00Z', { requests: 960_000 }, { actionType: 'PutObject' })] });
-
-type Mode = { graphqlError?: string; httpStatus?: number; throws?: boolean; malformed?: boolean; failRest?: (method: string, path: string) => boolean };
-
-/** Fake Cloudflare with one protected Worker (the server) and one game. */
-function fakeCloudflare(usage: Record<string, unknown> = {}, mode: Mode = {}) {
-  const calls: string[] = [];
-  let graphqlCalls = 0;
-  const world = {
-    domains: [
-      { id: 'd1', hostname: 'api.todus.app', service: 'todus-server-v1-production', zone_id: 'z1', environment: 'production' },
-      { id: 'd2', hostname: 'chess.ludvighedin.com', service: 'chess', zone_id: 'z2', environment: 'production' },
-    ],
-    routes: [{ id: 'r1', pattern: 'todus.app/*', script: 'todus-server-v1-production' }],
-    subdomain: { 'todus-server-v1-production': { enabled: true, previews_enabled: true }, chess: { enabled: true, previews_enabled: false } } as Record<string, any>,
-    schedules: { 'todus-server-v1-production': [{ cron: '0 * * * *' }], chess: [{ cron: '*/30 * * * *' }] } as Record<string, any[]>,
-    queues: [
-      { queue_id: 'q1', queue_name: 'thread-queue-prod', settings: { delivery_paused: false }, consumers: [{ script: 'todus-server-v1-production' }] },
-      { queue_id: 'q2', queue_name: 'chess-moves', settings: { delivery_paused: false }, consumers: [{ script: 'chess' }] },
-    ],
-    deployed: { 'todus-server-v1-production': { id: 'v-server', stub: false }, chess: { id: 'v-chess', stub: false } } as Record<string, { id: string; stub: boolean }>,
-    uploads: [] as string[],
+/** Usage worth `usd` this period, spent days ago, plus a quiet current hour (fresh analytics). */
+function usage(usd = 5, extra: Record<string, unknown[]> = {}, at = () => NOW) {
+  return () => {
+    const u: Record<string, unknown> = quietUsage(hourOf(at()));
+    if (usd > 5) u.r2 = [hourRow('2026-10-25T10:00:00Z', { requests: r2For(usd) }, { actionType: 'PutObject' })];
+    return { ...u, ...extra };
   };
-  const ok = (result: unknown) => new Response(JSON.stringify({ success: true, result, result_info: { total_pages: 1 } }), { status: 200 });
-  const fetchFn = async function (this: unknown, url: string, init?: RequestInit) {
-    if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
-    const method = init?.method ?? 'GET';
-    const path = String(url).replace('https://api.cloudflare.com/client/v4', '').replace(/[?&]page=.*$/, '');
-    if (path === '/graphql') {
-      graphqlCalls++;
-      if (mode.throws) throw new Error('The operation timed out');
-      if (mode.httpStatus) return new Response('nope', { status: mode.httpStatus });
-      if (mode.malformed) return new Response('<html>oops</html>', { status: 200 });
-      if (mode.graphqlError) return new Response(JSON.stringify({ errors: [{ message: mode.graphqlError }] }));
-      return new Response(JSON.stringify({ data: { viewer: { accounts: [{ ...quiet(), ...usage }] } } }));
-    }
-    calls.push(`${method} ${path}`);
-    if (mode.failRest?.(method, path)) return new Response(JSON.stringify({ success: false, errors: [{ code: 1, message: 'boom' }] }), { status: 500 });
-    let m: RegExpMatchArray | null;
-    if (path === '/accounts/acc/workers/domains' && method === 'GET') return ok(world.domains);
-    if (path === '/accounts/acc/workers/domains' && method === 'PUT') {
-      const d = JSON.parse(String(init?.body));
-      world.domains.push({ id: `d-${d.hostname}`, ...d });
-      return ok(d);
-    }
-    if ((m = path.match(/^\/accounts\/acc\/workers\/domains\/(.+)$/)) && method === 'DELETE') {
-      world.domains = world.domains.filter((d) => d.id !== m![1]);
-      return ok(null);
-    }
-    if (path === '/zones?account.id=acc') return ok([{ id: 'z1', name: 'todus.app' }]);
-    if (path === '/zones/z1/workers/routes' && method === 'GET') return ok(world.routes);
-    if (path === '/zones/z1/workers/routes' && method === 'POST') {
-      world.routes.push({ id: 'r-new', ...JSON.parse(String(init?.body)) });
-      return ok({});
-    }
-    if ((m = path.match(/^\/zones\/z1\/workers\/routes\/(.+)$/)) && method === 'DELETE') {
-      world.routes = world.routes.filter((r) => r.id !== m![1]);
-      return ok(null);
-    }
-    if (path === '/accounts/acc/workers/scripts' && method === 'GET') {
-      return ok([{ id: 'todus-server-v1-production' }, { id: 'chess' }, { id: 'todus-budget-guard' }]);
-    }
-    if ((m = path.match(/^\/accounts\/acc\/workers\/scripts\/([^/]+)\/subdomain$/))) {
-      if (method === 'POST') world.subdomain[m[1]] = JSON.parse(String(init?.body));
-      return ok(world.subdomain[m[1]] ?? { enabled: false, previews_enabled: false });
-    }
-    if ((m = path.match(/^\/accounts\/acc\/workers\/scripts\/([^/]+)\/schedules$/))) {
-      if (method === 'PUT') world.schedules[m[1]] = JSON.parse(String(init?.body));
-      return ok({ schedules: world.schedules[m[1]] ?? [] });
-    }
-    if (path === '/accounts/acc/workers/durable_objects/namespaces') return ok([{ script: 'chess', class: 'Room' }]);
-    if (path === '/accounts/acc/workflows') return ok([]);
-    if ((m = path.match(/^\/accounts\/acc\/workers\/scripts\/([^/]+)\/deployments$/))) {
-      if (method === 'POST') {
-        world.deployed[m[1]] = { id: JSON.parse(String(init?.body)).versions[0].version_id, stub: false };
-        return ok({});
-      }
-      return ok({ deployments: [{ versions: [{ version_id: world.deployed[m[1]].id, percentage: 100 }] }] });
-    }
-    if ((m = path.match(/^\/accounts\/acc\/workers\/scripts\/([^/]+)\/settings$/))) return ok({ bindings: [] });
-    if ((m = path.match(/^\/accounts\/acc\/workers\/scripts\/([^/]+)\/versions\/(.+)$/))) {
-      return ok({ annotations: world.deployed[m[1]]?.stub ? { 'workers/tag': 'budget-guard-stub' } : {} });
-    }
-    if ((m = path.match(/^\/accounts\/acc\/workers\/scripts\/([^/]+)$/)) && method === 'PUT') {
-      const form = init?.body as FormData;
-      world.uploads.push(`${m[1]}:${await (form.get('stub.mjs') as Blob).text()}`);
-      world.deployed[m[1]] = { id: `v-stub-${m[1]}`, stub: true };
-      return ok({});
-    }
-    if (path === '/accounts/acc/queues' && method === 'GET') return ok(world.queues);
-    if ((m = path.match(/^\/accounts\/acc\/queues\/(.+)$/))) {
-      const q = world.queues.find((x) => x.queue_id === m![1])!;
-      if (method === 'PATCH') q.settings = JSON.parse(String(init?.body)).settings;
-      return ok(q);
-    }
-    return new Response(JSON.stringify({ success: false, errors: [{ code: 1, message: `unexpected ${method} ${path}` }] }), { status: 404 });
-  } as unknown as typeof fetch;
-  return { fetchFn, calls, world, graphqlCalls: () => graphqlCalls };
 }
 
 const ALERT = { send: async (m: any) => void sent.push(m) };
 const makeEnv = (vars: Partial<Env> = {}, kv = new MemoryKV()): Env & { STATE: MemoryKV } =>
-  ({ STATE: kv, CF_API_TOKEN: 't', ACCOUNT_ID: 'acc', ALERT, ALERT_FROM: 'g@x.com', ALERT_TO: 'o@x.com', ...vars }) as any;
-const enforcing = (allowlist = 'chess', extra: Partial<Env> = {}) => makeEnv({ ENFORCEMENT: 'on', ENFORCEMENT_ALLOWLIST: allowlist, ...extra });
+  ({ STATE: kv, CF_API_TOKEN: 't', ACCOUNT_ID: 'acc', PLAN: 'paid', ALERT, ALERT_FROM: 'g@x.com', ALERT_TO: 'o@x.com', ...vars }) as any;
+const enforcing = (extra: Partial<Env> = {}) => makeEnv({ ENFORCEMENT: 'on', ...extra });
 const noWait = { read: { sleep: async () => undefined, random: () => 0 } };
 const run = (env: Env, f: typeof fetch, at = NOW) => runCheck(env, f, at, noWait);
 const mutations = (calls: string[]) => calls.filter((c) => !c.startsWith('GET '));
-const subjects = () => sent.map((m) => m.raw.match(/^Subject: (.*)$/m)?.[1]);
+const subjects = () => sent.map((m) => m.raw.match(/^Subject: (.*)$/m)?.[1] ?? '');
+/** Two runs five minutes apart, the usual confirmation. */
+async function confirmRuns(env: Env, f: typeof fetch) {
+  await run(env, f, NOW);
+  return run(env, f, later(5));
+}
 
 beforeEach(() => {
   sent.length = 0;
 });
 
 describe('monitoring', () => {
-  test('normal usage: ok, no REST calls, nothing changed', async () => {
-    const cf = fakeCloudflare();
+  test('normal usage: estimate is the fixed fee, nothing is changed', async () => {
+    const cf = fakeCloudflare(usage());
     const state = await run(makeEnv(), cf.fetchFn);
     expect(state.status).toBe('ok');
-    expect(cf.calls).toEqual([]);
+    expect(state.lastReading?.totalUsd).toBe(5);
+    expect(mutations(cf.calls)).toEqual([]);
     expect(sent).toEqual([]);
   });
 
-  test('approaching a limit sends one alert and repeats nothing on the next run', async () => {
-    const cf = fakeCloudflare({ kv: [hourRow('2026-10-23T09:00:00Z', { requests: 800 }, { actionType: 'write' })] });
+  test('the inventory is built once and reused for a day', async () => {
+    const cf = fakeCloudflare(usage());
     const env = makeEnv();
     await run(env, cf.fetchFn);
-    expect(subjects()).toEqual(['Budget guard WARNING: KV writes per day at 80.0%']);
-    await run(env, cf.fetchFn, later(15));
-    expect(sent.length).toBe(1);
+    const afterFirst = cf.calls.length;
+    for (let i = 1; i < 10; i++) await run(env, cf.fetchFn, later(i * 5));
+    expect(cf.calls.length).toBe(afterFirst);
+    expect(JSON.parse(env.STATE.data.get(INVENTORY_KEY)!).workers[SERVER].d1).toEqual(['db-server']);
   });
 
-  test('duplicate cron execution does not send the alert twice', async () => {
-    const cf = fakeCloudflare({ kv: [hourRow('2026-10-23T09:00:00Z', { requests: 800 }, { actionType: 'write' })] });
+  test('a quiet hour writes KV only for the heartbeat', async () => {
+    const cf = fakeCloudflare(usage());
     const env = makeEnv();
     await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn);
-    expect(sent.length).toBe(1);
+    const writes = env.STATE.writes;
+    for (let i = 1; i < 12; i++) await run(env, cf.fetchFn, later(i * 5));
+    expect(env.STATE.writes - writes).toBe(1); // heartbeat at 30 minutes... and nothing else
   });
 
-  test('a quiet day writes KV at most once an hour', async () => {
-    const cf = fakeCloudflare();
+  test('$10 sends one warning with the estimate, and repeats nothing', async () => {
+    const cf = fakeCloudflare(usage(10.5));
     const env = makeEnv();
-    for (let i = 0; i < 8; i++) await run(env, cf.fetchFn, later(i * 15));
-    expect(env.STATE.writes).toBe(2); // first run and the hourly heartbeat
-    expect(env.STATE.reads).toBe(16); // state and overrides per run
+    await confirmRuns(env, cf.fetchFn);
+    await run(env, cf.fetchFn, later(10));
+    const warnings = subjects().filter((s) => s.includes('WARNING: about $10.50'));
+    expect(warnings).toHaveLength(1);
+    expect(mutations(cf.calls)).toEqual([]);
+  });
+
+  test('duplicate cron execution does not repeat alerts', async () => {
+    const cf = fakeCloudflare(usage(10.5));
+    const env = makeEnv();
+    await run(env, cf.fetchFn);
+    await run(env, cf.fetchFn);
+    expect(subjects().filter((s) => s.includes('WARNING'))).toHaveLength(1);
   });
 
   test('test alert is sent once per overrides value', async () => {
     const env = makeEnv();
     env.STATE.data.set('overrides', JSON.stringify({ testAlert: true, n: 1 }));
-    await run(env, fakeCloudflare().fetchFn);
-    await run(env, fakeCloudflare().fetchFn, later(15));
+    const cf = fakeCloudflare(usage());
+    await run(env, cf.fetchFn);
+    await run(env, cf.fetchFn, later(5));
     expect(subjects()).toEqual(['Budget guard test alert']);
   });
 
-  test('parseSums splits today, the recent hours and the month', () => {
-    const s = parseSums(
-      {
-        ...quiet(),
-        w: [
-          hourRow('2026-10-01T10:00:00Z', { requests: 1000, cpuTimeUs: 0 }),
-          hourRow('2026-10-23T01:00:00Z', { requests: 10, cpuTimeUs: 0 }),
-          hourRow('2026-10-23T12:00:00Z', { requests: 5, cpuTimeUs: 0 }),
-        ],
-      },
-      NOW,
-    );
-    expect(s.window.workers_requests).toBe(1015);
-    expect(s.day.workers_requests).toBe(15);
-    expect(s.recent.workers_requests).toBe(5);
-    expect(s.recentHours).toBeCloseTo(1 + 5 / 60, 5);
+  test('test-only overrides are ignored by the real guard', async () => {
+    const env = enforcing();
+    env.STATE.data.set('overrides', JSON.stringify({ forceUsd: 30 }));
+    const cf = fakeCloudflare(usage());
+    const state = await confirmRuns(env, cf.fetchFn);
+    expect(state.lastReading?.totalUsd).toBe(5);
+    expect(mutations(cf.calls)).toEqual([]);
   });
 });
 
-// The most important property: no failure to read usage can ever switch anything off.
+// The key property: no failure to read usage can ever cut anything.
 describe('monitoring failures never cause a shutdown', () => {
-  const failures: Array<[string, Record<string, unknown>, Mode]> = [
+  const failures: Array<[string, Record<string, unknown[] | unknown>, Mode]> = [
     ['HTTP 429', {}, { httpStatus: 429 }],
     ['HTTP 500', {}, { httpStatus: 500 }],
     ['network timeout', {}, { throws: true }],
     ['GraphQL error', {}, { graphqlError: 'Authentication error' }],
-    ['rate limit message', {}, { graphqlError: 'Rate limiter budget depleted. Please try again after 5 minutes.' }],
     ['malformed response', {}, { malformed: true }],
     ['missing dataset', { r2: undefined }, {}],
+    ['missing attribution dataset', { wr: undefined }, {}],
     ['unexpected schema', { kv: 'not a list' }, {}],
-    ['bad number', { kv: [hourRow('2026-10-23T12:00:00Z', { requests: -5 }, { actionType: 'read' })] }, {}],
-    ['stale analytics', { w: [hourRow('2026-10-20T10:00:00Z', { requests: 5 })] }, {}],
-    ['incomplete analytics (full page)', { w: Array.from({ length: 1000 }, () => hourRow('2026-10-23T12:00:00Z', { requests: 1 })) }, {}],
+    ['rows without numbers', { d1: [{ dimensions: { datetimeHour: '2026-10-30T12:00:00Z' } }] }, {}],
+    ['negative number', { kv: [hourRow('2026-10-30T12:00:00Z', { requests: -5 }, { actionType: 'read' })] }, {}],
+    ['stale analytics', { w: [hourRow('2026-10-27T10:00:00Z', { requests: 5 })] }, {}],
+    ['incomplete analytics', { w: Array.from({ length: 1000 }, () => hourRow('2026-10-30T12:00:00Z', { requests: 1 })) }, {}],
   ];
-  for (const [name, usage, mode] of failures) {
-    test(`${name}: degraded, enforcement never runs`, async () => {
-      const cf = fakeCloudflare({ ...r2Burn(), ...usage }, mode);
-      const env = enforcing('chess', { ENFORCEMENT_STUB: 'on' });
-      env.STATE.data.set('overrides', JSON.stringify({ forceTrip: true }));
-      for (let i = 0; i < 12; i++) {
-        const state = await run(env, cf.fetchFn, later(i * 15));
-        expect(state.status).toBe('degraded');
-      }
-      expect(cf.calls).toEqual([]);
+  for (const [name, extra, mode] of failures) {
+    test(`${name}: degraded, never a cut, even with the bill at $30 and the stub allowed`, async () => {
+      const base = usage(30);
+      const cf = fakeCloudflare(() => ({ ...base(), ...(extra as object) }), mode);
+      const env = enforcing({ ENFORCEMENT_STUB: 'on' });
+      for (let i = 0; i < 24; i++) expect((await run(env, cf.fetchFn, later(i * 5))).status).toBe('degraded');
+      expect(mutations(cf.calls)).toEqual([]);
       expect(cf.world.domains).toHaveLength(2);
     });
   }
 
-  test('transient errors are retried inside a run with backoff', async () => {
-    const cf = fakeCloudflare({}, { httpStatus: 503 });
+  test('transient errors retry within the run with exponential backoff and jitter', async () => {
+    const cf = fakeCloudflare(usage(), { httpStatus: 503 });
     const waits: number[] = [];
     await runCheck(makeEnv(), cf.fetchFn, NOW, { read: { sleep: async (ms) => void waits.push(ms), random: () => 0.5 } });
-    expect(cf.graphqlCalls()).toBe(6); // two queries, three attempts each
-    expect(waits).toEqual([1250, 1250, 3750, 3750]);
+    expect(cf.graphqlCalls()).toBe(9); // three queries, three attempts each
+    expect(waits.sort((a, b) => a - b)).toEqual([1250, 1250, 1250, 3750, 3750, 3750]);
   });
 
-  test('non-transient errors are not retried', async () => {
-    const cf = fakeCloudflare({}, { graphqlError: 'Authentication error' });
-    await run(makeEnv(), cf.fetchFn);
-    expect(cf.graphqlCalls()).toBe(2);
-  });
-
-  test('a day-long outage: backoff, one warning after an hour, one recovery, nothing cut', async () => {
-    const bad = fakeCloudflare(r2Burn(), { httpStatus: 500 });
+  test('an outage: backoff between runs, one urgent email after 30 minutes, one recovery', async () => {
+    const bad = fakeCloudflare(usage(30), { httpStatus: 500 });
     const env = enforcing();
     let reads = 0;
-    for (let i = 0; i < 96; i++) {
+    for (let i = 0; i < 288; i++) {
       const before = bad.graphqlCalls();
-      await run(env, bad.fetchFn, later(i * 15));
+      await run(env, bad.fetchFn, later(i * 5));
       if (bad.graphqlCalls() > before) reads++;
     }
-    expect(reads).toBeLessThan(20); // backoff skips most runs
-    expect(subjects()).toEqual(['Budget guard: cannot read usage']);
-    expect(bad.calls).toEqual([]);
-    const back = later(96 * 15 + 200);
-    const hour = new Date(Math.floor(back.getTime() / 3_600_000) * 3_600_000).toISOString();
-    const good = fakeCloudflare({ w: [hourRow(hour, { requests: 4, cpuTimeUs: 0 })] });
-    const state = await run(env, good.fetchFn, back);
+    expect(reads).toBeLessThan(40);
+    expect(subjects()).toEqual(['Budget guard URGENT: cannot read usage']);
+    expect(mutations(bad.calls)).toEqual([]);
+    const back = later(288 * 5 + 70);
+    const state = await run(env, fakeCloudflare(usage(5, {}, () => back)).fetchFn, back);
     expect(state.status).toBe('ok');
     expect(subjects()).toContain('Budget guard: monitoring works again');
   });
 
-  test('missed cron runs: the degraded warning follows real elapsed time, not run counts', async () => {
+  test('missed cron runs: the urgent email follows real elapsed time', async () => {
     const env = makeEnv();
-    const bad = fakeCloudflare({}, { httpStatus: 500 });
+    const bad = fakeCloudflare(usage(), { httpStatus: 500 });
     await run(env, bad.fetchFn, NOW);
-    // The next run happens late, after a long gap with no runs at all.
     await run(env, bad.fetchFn, new Date(NOW.getTime() + DEGRADED_ALERT_AFTER_MS + 60_000));
-    expect(subjects()).toEqual(['Budget guard: cannot read usage']);
+    expect(subjects()).toEqual(['Budget guard URGENT: cannot read usage']);
   });
 
-  test('the last valid snapshot is kept through failures', async () => {
+  test('the last valid reading is kept through failures', async () => {
     const env = makeEnv();
-    await run(env, fakeCloudflare().fetchFn, NOW);
-    const state = await run(env, fakeCloudflare({}, { httpStatus: 500 }).fetchFn, later(15));
-    expect(state.lastSnapshot?.at).toBe(NOW.toISOString());
-    const stored: MonitorState = JSON.parse(env.STATE.data.get(STATE_KEY)!);
-    expect(stored.lastSnapshot?.at).toBe(NOW.toISOString());
+    await run(env, fakeCloudflare(usage()).fetchFn, NOW);
+    const state = await run(env, fakeCloudflare(usage(), { httpStatus: 500 }).fetchFn, later(5));
+    expect(state.lastReading?.at).toBe(NOW.toISOString());
   });
 
-  test('corrupt stored state starts over without any action', async () => {
+  test('corrupt monitoring state starts over and cuts nothing', async () => {
     const env = enforcing();
     env.STATE.data.set(STATE_KEY, '{not json');
-    const cf = fakeCloudflare();
+    const cf = fakeCloudflare(usage(19));
     const state = await run(env, cf.fetchFn);
     expect(state.recoveredFromCorruptState).toBeDefined();
-    expect(cf.calls).toEqual([]);
+    expect(mutations(cf.calls)).toEqual([]); // a fresh state has no earlier reading to confirm with
   });
 
-  test('corrupt overrides are ignored, never read as a trip', async () => {
+  test('a failed state read is never written back over the stored state', async () => {
+    const env = makeEnv();
+    env.STATE.data.set(STATE_KEY, JSON.stringify({ v: 3, status: 'ok', consecutiveFailures: 0, alerts: { x: 1 }, notices: {}, trackers: {} }));
+    const realGet = env.STATE.get.bind(env.STATE);
+    env.STATE.get = async (key: string) => {
+      if (key === STATE_KEY) throw new Error('kv down');
+      return realGet(key);
+    };
+    await run(env, fakeCloudflare(usage()).fetchFn);
+    expect(JSON.parse(env.STATE.data.get(STATE_KEY)!).alerts).toEqual({ x: 1 });
+  });
+
+  test('corrupt overrides are ignored', async () => {
     const env = enforcing();
     env.STATE.data.set('overrides', 'garbage');
-    const cf = fakeCloudflare();
-    await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn, later(15));
-    expect(cf.calls).toEqual([]);
+    const cf = fakeCloudflare(usage());
+    await confirmRuns(env, cf.fetchFn);
+    expect(mutations(cf.calls)).toEqual([]);
   });
 
-  test('broken KV still monitors and never cuts', async () => {
-    const kv = new MemoryKV();
-    kv.failGet = true;
-    kv.failPut = true;
-    const cf = fakeCloudflare(r2Burn());
+  test('a missing inventory means no cut decisions at all', async () => {
+    const cf = fakeCloudflare(usage(30), { failRest: (m, p) => p === '/accounts/acc/workers/scripts' });
     const env = enforcing();
-    env.STATE = kv as any;
-    await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn, later(15));
+    await confirmRuns(env, cf.fetchFn);
     expect(mutations(cf.calls)).toEqual([]);
   });
 });
 
 describe('enforcement', () => {
-  test('off by default: a real billable breach alerts but changes nothing', async () => {
-    const cf = fakeCloudflare(r2Burn());
-    const env = makeEnv();
-    await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn, later(15));
-    expect(cf.calls).toEqual([]);
-    expect(subjects()[0]).toContain('CRITICAL: R2 Class A operations');
-  });
-
-  test('a daily free quota far over never enforces, even with enforcement on', async () => {
-    const cf = fakeCloudflare({ doi: [hourRow('2026-10-23T11:00:00Z', { requests: 500_000 })] });
-    const env = enforcing();
-    await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn, later(15));
-    expect(cf.calls).toEqual([]);
-  });
-
-  test('empty allowlist: nothing is touched', async () => {
-    const cf = fakeCloudflare(r2Burn());
-    const env = enforcing('');
-    await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn, later(15));
-    expect(cf.calls).toEqual([]);
-  });
-
-  test('needs a second reading at least 10 minutes later before acting', async () => {
-    const cf = fakeCloudflare(r2Burn());
-    const env = enforcing();
-    await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn, later(5));
+  test('off: the emergency email says what it would cut, nothing changes', async () => {
+    const cf = fakeCloudflare(usage(20.5));
+    await confirmRuns(makeEnv(), cf.fetchFn);
     expect(mutations(cf.calls)).toEqual([]);
-    await run(env, cf.fetchFn, later(15));
-    expect(cf.world.domains.map((d) => d.hostname)).toEqual(['api.todus.app']);
+    const email = sent.filter((m) => m.raw.includes('EMERGENCY')).at(-1)!.raw;
+    expect(email).toContain('Enforcement is OFF. It would cut:');
+    expect(email).toContain('chess (stub)');
+    expect(email).toContain(`${SERVER} (background)`);
   });
 
-  test('a protected Worker accidentally allowlisted is never touched', async () => {
-    const cf = fakeCloudflare(r2Burn());
-    const env = enforcing('todus-server-v1-production, chess, todus-budget-guard', { ENFORCEMENT_STUB: 'on' });
-    await run(env, cf.fetchFn);
-    const state = await run(env, cf.fetchFn, later(15));
-    expect(state.enforcement.refused).toEqual(['todus-budget-guard', 'todus-server-v1-production']);
-    expect(cf.world.domains.map((d) => d.hostname)).toEqual(['api.todus.app']);
-    expect(cf.world.routes).toHaveLength(1);
-    expect(cf.world.subdomain['todus-server-v1-production']).toEqual({ enabled: true, previews_enabled: true });
-    expect(cf.world.schedules['todus-server-v1-production']).toHaveLength(1);
-    expect(cf.world.queues[0].settings.delivery_paused).toBe(false);
-    expect(cf.world.deployed['todus-server-v1-production'].stub).toBe(false);
-    expect(cf.calls.some((c) => c.includes('todus-server-v1-production') && !c.startsWith('GET'))).toBe(false);
-    expect(cf.calls.some((c) => c.includes('todus-budget-guard'))).toBe(false);
-  });
-
-  test('cuts the allowlisted game, stores verified restore data, and swaps no code unless approved', async () => {
-    const cf = fakeCloudflare(r2Burn());
-    const env = enforcing();
-    await run(env, cf.fetchFn);
-    const state = await run(env, cf.fetchFn, later(15));
-    expect(state.enforcement.active).toBe(true);
-    expect(cf.world.subdomain.chess).toEqual({ enabled: false, previews_enabled: false });
-    expect(cf.world.schedules.chess).toEqual([]);
+  test('$15: the game loses its cron and queue, keeps its traffic; the server is untouched', async () => {
+    const cf = fakeCloudflare(usage(15.5));
+    await confirmRuns(enforcing(), cf.fetchFn);
+    expect(cf.world.schedules[GAME]).toEqual([]);
     expect(cf.world.queues[1].settings.delivery_paused).toBe(true);
-    expect(cf.world.uploads).toEqual([]);
-    const saved = JSON.parse(env.STATE.data.get(SAVED_KEY)!);
-    expect(saved.domains[0].hostname).toBe('chess.ludvighedin.com');
-    expect(saved.schedules.chess).toEqual(['*/30 * * * *']);
-    expect(subjects()).toContain('Budget guard switched Workers off');
+    expect(cf.world.domains.map((d) => d.hostname)).toContain('chess.ludvighedin.com');
+    expect(cf.world.schedules[SERVER]).toHaveLength(1);
+    expect(mutations(cf.calls).some((c) => c.includes(SERVER))).toBe(false);
   });
 
-  test('the stub swap needs its own switch', async () => {
-    const cf = fakeCloudflare(r2Burn());
-    const env = enforcing('chess', { ENFORCEMENT_STUB: 'on' });
-    await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn, later(15));
-    expect(cf.world.uploads).toHaveLength(1);
-    expect(cf.world.uploads[0]).toStartWith('chess:');
-    expect(cf.world.uploads[0]).toContain('export class Room extends DurableObject');
+  test('$18: the game is off the internet, the owner hears before and after', async () => {
+    const cf = fakeCloudflare(usage(18.5));
+    const env = enforcing();
+    await confirmRuns(env, cf.fetchFn);
+    expect(cf.world.domains.map((d) => d.hostname)).toEqual(['api.todus.app']);
+    expect(cf.world.subdomain[GAME]).toEqual({ enabled: false, previews_enabled: false });
+    const s = subjects();
+    expect(s.findIndex((x) => x.includes('WARNING'))).toBeLessThan(s.findIndex((x) => x.startsWith('Budget guard cut')));
+    expect(sent.at(-1)!.raw).toContain('Restore record (backup copy):');
+    expect(JSON.parse(env.STATE.data.get(ENFORCEMENT_KEY)!).cuts[GAME].level).toBe('ingress');
+  });
+
+  test('$22: the server loses its traffic too; the guard is never touched', async () => {
+    const cf = fakeCloudflare(usage(22.5));
+    await confirmRuns(enforcing(), cf.fetchFn);
+    expect(cf.world.domains).toEqual([]);
+    expect(cf.world.routes).toEqual([]);
+    expect(cf.calls.some((c) => c.includes('todus-budget-guard') && !c.startsWith('GET'))).toBe(false);
+  });
+
+  test('$25 with the code swap approved: queues pause first, then the stub goes in', async () => {
+    const cf = fakeCloudflare(usage(25.5));
+    const env = enforcing({ ENFORCEMENT_STUB: 'on' });
+    await confirmRuns(env, cf.fetchFn);
+    expect(cf.world.queues.every((q) => q.settings.delivery_paused)).toBe(true);
+    expect(cf.world.uploads.map((u) => u.split(':')[0]).sort()).toEqual([GAME, SERVER].sort());
+    expect(cf.world.patches.every((p) => p === JSON.stringify({ settings: { delivery_paused: true } }))).toBe(true);
+    expect(cf.world.deployed['todus-budget-guard'].stub).toBe(false);
+    const saved = JSON.parse(env.STATE.data.get(SAVED_KEY)!);
+    expect(saved.versions[SERVER]).toEqual([{ version_id: 'v-server', percentage: 100 }]);
+    expect([...env.STATE.data.keys()].some((k) => k.startsWith(SAVED_HISTORY_PREFIX))).toBe(true);
+  });
+
+  test('$25 without the swap approved: traffic is cut, code stays', async () => {
+    const cf = fakeCloudflare(usage(25.5));
+    await confirmRuns(enforcing(), cf.fetchFn);
+    expect(cf.world.uploads).toEqual([]);
+    expect(cf.world.domains).toEqual([]);
+  });
+
+  test('extreme growth acts on the first reading', async () => {
+    // 20M requests in the current hour: about $6 an hour.
+    const cf = fakeCloudflare(usage(17, { wr: [{ sum: { requests: 20_000_000, cpuTimeUs: 0 }, dimensions: { scriptName: GAME } }] }));
+    const base = cf.fetchFn;
+    const env = enforcing();
+    const f = fakeCloudflare(() => {
+      const u: any = usage(17)();
+      u.w.push(hourRow(hourOf(NOW), { requests: 20_000_000, cpuTimeUs: 0 }));
+      u.wr = [{ sum: { requests: 20_000_000, cpuTimeUs: 0 }, dimensions: { scriptName: GAME } }];
+      return u;
+    });
+    void base;
+    await run(env, f.fetchFn);
+    expect(f.world.domains.map((d) => d.hostname)).not.toContain('chess.ludvighedin.com');
   });
 
   test('no restore data, no cut', async () => {
-    const cf = fakeCloudflare(r2Burn());
+    const cf = fakeCloudflare(usage(18.5));
     const env = enforcing();
     env.STATE.failPutKey = SAVED_KEY;
-    await run(env, cf.fetchFn);
-    const state = await run(env, cf.fetchFn, later(15));
+    await confirmRuns(env, cf.fetchFn);
     expect(mutations(cf.calls)).toEqual([]);
-    expect(state.enforcement.lastErrors?.[0]).toContain('save restore data');
-    expect(subjects()).toContain('Budget guard: enforcement had errors');
+    expect(subjects()).toContain('Budget guard: cuts made, some failed');
   });
 
-  test('concurrent runs: only one acts', async () => {
-    const cf = fakeCloudflare(r2Burn());
+  test('concurrent runs: only one cuts', async () => {
+    const cf = fakeCloudflare(usage(18.5));
     const env = enforcing();
     await run(env, cf.fetchFn);
-    await Promise.all([run(env, cf.fetchFn, later(15)), run(env, cf.fetchFn, later(15))]);
+    await Promise.all([run(env, cf.fetchFn, later(5)), run(env, cf.fetchFn, later(5))]);
     expect(cf.calls.filter((c) => c.startsWith('DELETE /accounts/acc/workers/domains')).length).toBe(1);
   });
 
-  test('a held lock makes a later run skip', async () => {
-    const cf = fakeCloudflare(r2Burn());
+  test('a held lock makes a run skip', async () => {
+    const cf = fakeCloudflare(usage(18.5));
     const env = enforcing();
     await run(env, cf.fetchFn);
-    env.STATE.data.set(LOCK_KEY, JSON.stringify({ runId: 'other', at: later(14).toISOString() }));
-    await run(env, cf.fetchFn, later(15));
+    env.STATE.data.set(LOCK_KEY, JSON.stringify({ runId: 'other', at: later(4).toISOString() }));
+    await run(env, cf.fetchFn, later(5));
     expect(mutations(cf.calls)).toEqual([]);
   });
 
-  test('partial failure: the rest is still cut, errors are reported, protected untouched', async () => {
-    const cf = fakeCloudflare(r2Burn(), { failRest: (method, path) => method === 'DELETE' && path.includes('/domains/') });
+  test('a failed cut is reported, the rest still happens', async () => {
+    const cf = fakeCloudflare(usage(18.5), { failRest: (m, p) => m === 'DELETE' && p.includes('/domains/') });
     const env = enforcing();
-    await run(env, cf.fetchFn);
-    const state = await run(env, cf.fetchFn, later(15));
-    expect(state.enforcement.lastErrors?.[0]).toContain('detach chess.ludvighedin.com');
-    expect(cf.world.schedules.chess).toEqual([]);
-    expect(cf.world.subdomain['todus-server-v1-production'].enabled).toBe(true);
-    expect(subjects()).toContain('Budget guard: enforcement had errors');
+    await confirmRuns(env, cf.fetchFn);
+    expect(cf.world.subdomain[GAME].enabled).toBe(false);
+    expect(subjects()).toContain('Budget guard: cuts made, some failed');
+  });
+
+  test('an owner-approved restore is not undone at the same stage', async () => {
+    const cf = fakeCloudflare(usage(18.5));
+    const env = enforcing();
+    env.STATE.data.set(APPROVAL_KEY, JSON.stringify({ at: NOW.toISOString(), periodStart: '2026-10-24T00:00:00.000Z', approvedStage: 3 }));
+    await confirmRuns(env, cf.fetchFn);
+    expect(mutations(cf.calls)).toEqual([]);
   });
 });
 
 describe('restore', () => {
-  async function cutChess(swap = true) {
-    const cf = fakeCloudflare(r2Burn());
-    const env = enforcing('chess', { ENFORCEMENT_STUB: swap ? 'on' : 'off' });
-    await run(env, cf.fetchFn);
-    await run(env, cf.fetchFn, later(15));
+  async function cutAll() {
+    const cf = fakeCloudflare(usage(25.5));
+    const env = enforcing({ ENFORCEMENT_STUB: 'on' });
+    await confirmRuns(env, cf.fetchFn);
     return { cf, saved: JSON.parse(env.STATE.data.get(SAVED_KEY)!) };
   }
 
-  test('puts everything back, and a second run changes nothing', async () => {
-    const { cf, saved } = await cutChess();
+  test('restores code, traffic, crons and queues, and a rerun changes nothing', async () => {
+    const { cf, saved } = await cutAll();
     const api = new CloudflareApi(cf.fetchFn, 't', 'acc', 1000);
     const result = await restoreAll(api, saved);
     expect(result.errors).toEqual([]);
     expect(cf.world.domains.map((d) => d.hostname).sort()).toEqual(['api.todus.app', 'chess.ludvighedin.com']);
-    expect(cf.world.subdomain.chess).toEqual({ enabled: true, previews_enabled: false });
-    expect(cf.world.schedules.chess).toEqual([{ cron: '*/30 * * * *' }]);
-    expect(cf.world.queues[1].settings.delivery_paused).toBe(false);
-    expect(cf.world.deployed.chess).toEqual({ id: 'v-chess', stub: false });
+    expect(cf.world.routes).toHaveLength(1);
+    expect(cf.world.deployed[SERVER]).toEqual({ id: 'v-server', stub: false });
+    expect(cf.world.queues.every((q) => !q.settings.delivery_paused)).toBe(true);
+    expect(cf.world.schedules[GAME]).toEqual([{ cron: '*/30 * * * *' }]);
     const again = await restoreAll(api, saved);
-    expect(again.skipped).toContain('domain chess.ludvighedin.com');
-    expect(again.skipped).toContain('code chess');
+    expect(again.errors).toEqual([]);
+    expect(again.skipped).toContain(`code ${SERVER}`);
   });
 
-  test('keeps code someone redeployed after the cut', async () => {
-    const { cf, saved } = await cutChess();
-    cf.world.deployed.chess = { id: 'v-newer', stub: false };
-    const result = await restoreAll(new CloudflareApi(cf.fetchFn, 't', 'acc', 1000), saved);
-    expect(result.skipped).toContain('code chess');
-    expect(cf.world.deployed.chess.id).toBe('v-newer');
+  test('partial restore: only the chosen Workers come back', async () => {
+    const { cf, saved } = await cutAll();
+    await restoreAll(new CloudflareApi(cf.fetchFn, 't', 'acc', 1000), saved, [SERVER]);
+    expect(cf.world.domains.map((d) => d.hostname)).toEqual(['api.todus.app']);
+    expect(cf.world.deployed[GAME].stub).toBe(true);
   });
 
-  test('a failing step is reported and the other steps still run', async () => {
-    const { cf, saved } = await cutChess(false);
-    const broken = fakeCloudflare({}, { failRest: (method, path) => method === 'PUT' && path === '/accounts/acc/workers/domains' });
+  test('code redeployed after the cut is kept', async () => {
+    const { cf, saved } = await cutAll();
+    cf.world.deployed[GAME] = { id: 'v-newer', stub: false };
+    await restoreAll(new CloudflareApi(cf.fetchFn, 't', 'acc', 1000), saved);
+    expect(cf.world.deployed[GAME].id).toBe('v-newer');
+  });
+
+  test('a failing step is reported and the others still run', async () => {
+    const { cf, saved } = await cutAll();
+    const broken = fakeCloudflare(usage(), { failRest: (m, p) => m === 'PUT' && p === '/accounts/acc/workers/domains' });
     Object.assign(broken.world, cf.world);
     const result = await restoreAll(new CloudflareApi(broken.fetchFn, 't', 'acc', 1000), saved);
-    expect(result.errors[0]).toContain('domain chess.ludvighedin.com');
-    expect(broken.world.schedules.chess).toEqual([{ cron: '*/30 * * * *' }]);
+    expect(result.errors.some((e) => e.includes('chess.ludvighedin.com'))).toBe(true);
+    expect(broken.world.schedules[GAME]).toEqual([{ cron: '*/30 * * * *' }]);
+  });
+
+  test('missing backups: an empty record restores nothing and reports nothing broken', async () => {
+    const cf = fakeCloudflare(usage());
+    const result = await restoreAll(new CloudflareApi(cf.fetchFn, 't', 'acc', 1000), { domains: [], routes: [], subdomains: {}, schedules: {}, queues: {}, versions: {} });
+    expect(result).toEqual({ restored: [], skipped: [], errors: [] });
   });
 });
+
+void (null as unknown as MonitorState);

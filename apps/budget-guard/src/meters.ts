@@ -87,12 +87,84 @@ export const METERS: Record<MeterKey, MeterSpec> = {
   containers_vcpu_s: { label: 'Containers vCPU seconds', included: 375 * 60, pricePerUnit: 0.00002 },
 };
 
+export type Service = 'workers' | 'durable_objects' | 'kv' | 'd1' | 'r2' | 'queues' | 'workflows' | 'ai' | 'vectorize' | 'browser' | 'containers';
+
+export const SERVICE_OF: Record<MeterKey, Service> = {
+  workers_requests: 'workers',
+  workers_cpu_ms: 'workers',
+  workers_logs_events: 'workers',
+  do_requests: 'durable_objects',
+  do_duration_gbs: 'durable_objects',
+  do_rows_read: 'durable_objects',
+  do_rows_written: 'durable_objects',
+  do_kv_read_units: 'durable_objects',
+  do_kv_write_units: 'durable_objects',
+  do_kv_deletes: 'durable_objects',
+  do_sql_storage_gb: 'durable_objects',
+  do_kv_storage_gb: 'durable_objects',
+  kv_reads: 'kv',
+  kv_writes: 'kv',
+  kv_deletes: 'kv',
+  kv_lists: 'kv',
+  kv_storage_gb: 'kv',
+  queue_ops: 'queues',
+  r2_class_a: 'r2',
+  r2_class_b: 'r2',
+  r2_storage_gb: 'r2',
+  vectorize_queried_dims: 'vectorize',
+  vectorize_stored_dims: 'vectorize',
+  d1_rows_read: 'd1',
+  d1_rows_written: 'd1',
+  d1_storage_gb: 'd1',
+  workflows_cpu_ms: 'workflows',
+  workflows_steps: 'workflows',
+  browser_hours: 'browser',
+  containers_vcpu_s: 'containers',
+};
+
+export interface Cost {
+  total: number;
+  byService: Partial<Record<Service, number>>;
+}
+
+/**
+ * Charge above the included amounts for a usage total. `billable` limits it to the meters that
+ * bill on the account's plan. Workers AI is billed per UTC day above its daily allowance.
+ */
+export function costOf(usage: Usage, aiNeuronsByDay: number[], billable: (key: MeterKey) => boolean, aiBillable: boolean): Cost {
+  const byService: Partial<Record<Service, number>> = {};
+  let total = 0;
+  for (const key of Object.keys(METERS) as MeterKey[]) {
+    if (!billable(key)) continue;
+    const spec = METERS[key];
+    const charge = Math.max(0, (usage[key] ?? 0) - spec.included) * spec.pricePerUnit;
+    if (charge > 0) {
+      byService[SERVICE_OF[key]] = (byService[SERVICE_OF[key]] ?? 0) + charge;
+      total += charge;
+    }
+  }
+  if (aiBillable) {
+    for (const neurons of aiNeuronsByDay) {
+      const charge = Math.max(0, neurons - AI_DAILY_FREE_NEURONS) * AI_PRICE_PER_NEURON;
+      if (charge > 0) {
+        byService.ai = (byService.ai ?? 0) + charge;
+        total += charge;
+      }
+    }
+  }
+  return { total, byService };
+}
+
 /** Workers AI is the only daily allowance: 10,000 neurons per UTC day, then $0.011 / 1,000. */
 export const AI_DAILY_FREE_NEURONS = 10_000;
 export const AI_PRICE_PER_NEURON = 0.011 / 1000;
 
-/** Estimate of log events per invocation (one invocation log plus console lines). */
-export const LOG_EVENTS_PER_REQUEST = 10;
+/**
+ * Estimate of billable Workers Logs events per request: the invocation log itself. There is no
+ * analytics dataset for log events; console lines add more on Workers with logs enabled. A
+ * higher guess (10 was used before) made ordinary traffic look like a three-figure bill.
+ */
+export const LOG_EVENTS_PER_REQUEST = 1;
 
 export type Usage = Partial<Record<MeterKey, number>>;
 

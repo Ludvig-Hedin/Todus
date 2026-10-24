@@ -16,10 +16,9 @@ const empty = (at = AT): Snapshot => ({
 const find = (s: Snapshot, key: string, plan: 'free' | 'paid' = 'free') => assess(s, plan).findings.find((f) => f.key === key)!;
 
 describe('assess on Workers Free', () => {
-  test('quiet account is ok and never enforcement eligible', () => {
+  test('quiet account is ok', () => {
     const a = assess(empty(), 'free');
     expect(a.level).toBe('ok');
-    expect(a.enforceReasons).toEqual([]);
   });
 
   test('daily allowances step through info, warning and critical', () => {
@@ -32,14 +31,13 @@ describe('assess on Workers Free', () => {
     expect(find(s, 'kv_writes').level).toBe('critical');
   });
 
-  test('a daily allowance that cannot bill never makes enforcement eligible, even far over', () => {
+  test('far over a daily allowance is critical, never more', () => {
     const s = empty();
     s.day.do_requests = 500_000;
     s.day.kv_writes = 5_000;
     s.day.workers_requests = 10_000_000;
     const a = assess(s, 'free');
     expect(a.level).toBe('critical');
-    expect(a.enforceReasons).toEqual([]);
   });
 
   test('daily allowances read today, not the trailing month', () => {
@@ -49,40 +47,13 @@ describe('assess on Workers Free', () => {
     expect(find(s, 'kv_writes').level).toBe('ok');
   });
 
-  test('R2 bills on Free, so 95% of a monthly amount is enforcement eligible', () => {
-    const s = empty();
-    s.window.r2_class_a = 940_000;
-    expect(find(s, 'r2_class_a').level).toBe('critical');
-    s.window.r2_class_a = 950_000;
-    const a = assess(s, 'free');
-    expect(find(s, 'r2_class_a').level).toBe('enforce');
-    expect(a.enforceReasons.length).toBe(1);
-  });
-
-  test('a fast rate raises a projection warning, never critical or enforce', () => {
+  test('a fast rate raises a projection warning, never critical', () => {
     const s = empty();
     s.day.kv_writes = 100; // 10% so far
     s.hour.kv_writes = 200; // 100 an hour, 12 hours left
     const f = find(s, 'kv_writes');
     expect(f.projectedFraction).toBeCloseTo(1.3, 5);
     expect(f.level).toBe('warning');
-  });
-
-  test('any estimated charge warns; $0.50 makes enforcement eligible', () => {
-    const s = empty();
-    s.window.r2_class_a = 1_010_000; // 10k over at $4.50 per million = $0.045
-    expect(find(s, 'overage_usd').level).toBe('warning');
-    s.window.r2_class_a = 1_200_000; // $0.90
-    expect(find(s, 'overage_usd').level).toBe('enforce');
-  });
-
-  test('Workers AI does not bill on Free', () => {
-    const s = empty();
-    s.aiNeuronsByDay = [1_000_000];
-    s.aiNeuronsToday = 1_000_000;
-    const a = assess(s, 'free');
-    expect(a.overageUsd).toBe(0);
-    expect(a.enforceReasons).toEqual([]);
   });
 
   test('a bad number throws instead of reading as zero or as a breach', () => {
@@ -97,16 +68,10 @@ describe('assess on Workers Free', () => {
 });
 
 describe('assess on Workers Paid', () => {
-  test('monthly meters bill and reach enforcement at 95%', () => {
+  test('monthly included amounts are graded period-to-date', () => {
     const s = empty();
     s.window.workers_requests = 9_600_000;
-    expect(find(s, 'workers_requests', 'paid').level).toBe('enforce');
-  });
-
-  test('Workers AI overage counts per day', () => {
-    const s = empty();
-    s.aiNeuronsByDay = [10_000 + 46_000];
-    expect(assess(s, 'paid').overageUsd).toBeCloseTo(0.506, 3);
+    expect(find(s, 'workers_requests', 'paid').level).toBe('critical');
   });
 });
 
@@ -143,6 +108,31 @@ describe('alert deduplication', () => {
     const dip = planAlerts(withKv(800), first.next, at(0.25));
     expect(dip.raised).toEqual([]);
     const back = planAlerts(withKv(920), dip.next, at(0.5));
+    expect(back.raised).toEqual([]);
+  });
+
+  test('a projection-only warning that flaps does not send an email every run', () => {
+    const flap = (n: number, when: number) => {
+      const s = empty(at(when).toISOString());
+      s.day.kv_writes = 100;
+      s.hour.kv_writes = n;
+      return assess(s, 'free');
+    };
+    let memory = {};
+    let sentCount = 0;
+    for (let i = 0; i < 12; i++) {
+      const p = planAlerts(flap(i % 2 ? 0 : 200, i * 0.25), memory, at(i * 0.25));
+      sentCount += p.raised.length + p.recovered.length;
+      memory = p.next;
+    }
+    expect(sentCount).toBe(1);
+  });
+
+  test('a reported meter dipping just under 50% is not called recovered', () => {
+    const first = planAlerts(withKv(600), {}, at(0));
+    const dip = planAlerts(withKv(450), first.next, at(1));
+    expect(dip.recovered).toEqual([]);
+    const back = planAlerts(withKv(600), dip.next, at(2));
     expect(back.raised).toEqual([]);
   });
 

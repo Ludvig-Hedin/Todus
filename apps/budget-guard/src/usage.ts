@@ -143,9 +143,16 @@ function num(value: unknown, what: string): number {
   return n;
 }
 
+// Hoisted so LIMITS can include the attribution query, which is declared further down.
+function ATTR_LIMITS() {
+  return `
+  wr: x(limit: 1000  wm: x(limit: 1000  wb: x(limit: 5000  dor: x(limit: 1000  dom: x(limit: 1000  dpr: x(limit: 1000
+  kvr: x(limit: 1000  d1r: x(limit: 1000  r2r: x(limit: 1000  qr: x(limit: 1000  wfr: x(limit: 1000`;
+}
+
 /** Row limit per alias, read from the query text. A full page means rows were cut off. */
 const LIMITS: Record<string, number> = Object.fromEntries(
-  [...(SUMS + LEVELS).matchAll(/(\w+):\s*\w+\(limit:\s*(\d+)/g)].map((m) => [m[1], Number(m[2])]),
+  [...(SUMS + LEVELS + ATTR_LIMITS()).matchAll(/(\w+):\s*\w+\(limit:\s*(\d+)/g)].map((m) => [m[1], Number(m[2])]),
 );
 
 function rowsOf(account: Record<string, any>, alias: string): any[] {
@@ -153,6 +160,10 @@ function rowsOf(account: Record<string, any>, alias: string): any[] {
   if (!Array.isArray(rows)) throw new UsageReadError(`GraphQL: ${alias} missing`);
   if (rows.length >= (LIMITS[alias] ?? Infinity)) {
     throw new UsageReadError(`GraphQL: ${alias} hit its ${LIMITS[alias]} row limit, totals would be too low`);
+  }
+  // A row without its numbers is a schema change, never zero usage.
+  if (rows.some((r) => !r || typeof r !== 'object' || (typeof r.sum !== 'object' && typeof r.max !== 'object') || !r.dimensions)) {
+    throw new UsageReadError(`GraphQL: ${alias} rows have an unexpected shape`);
   }
   return rows;
 }
@@ -294,24 +305,140 @@ export function parseLevels(account: Record<string, any>): Usage {
   };
 }
 
+// Attribution: the same usage split by resource, for the recent hours (r) and the billing period
+// so far (m). Resources are mapped to Workers through the inventory (inventory.ts).
+export const ATTR = `
+  wr: workersInvocationsAdaptive(limit: 1000, filter: $r) { sum { requests cpuTimeUs } dimensions { scriptName } }
+  wm: workersInvocationsAdaptive(limit: 1000, filter: $m) { sum { requests cpuTimeUs } dimensions { scriptName } }
+  wb: workersInvocationsAdaptive(limit: 5000, filter: $b) { sum { requests } dimensions { scriptName date } }
+  dor: durableObjectsInvocationsAdaptiveGroups(limit: 1000, filter: $r) { sum { requests } dimensions { scriptName } }
+  dom: durableObjectsInvocationsAdaptiveGroups(limit: 1000, filter: $m) { sum { requests } dimensions { scriptName } }
+  dpr: durableObjectsPeriodicGroups(limit: 1000, filter: $r) { sum { duration rowsRead rowsWritten storageWriteUnits } dimensions { namespaceId } }
+  kvr: kvOperationsAdaptiveGroups(limit: 1000, filter: $r) { sum { requests } dimensions { namespaceId actionType } }
+  d1r: d1AnalyticsAdaptiveGroups(limit: 1000, filter: $r) { sum { rowsRead rowsWritten } dimensions { databaseId } }
+  r2r: r2OperationsAdaptiveGroups(limit: 1000, filter: $r) { sum { requests } dimensions { bucketName actionType } }
+  qr: queueMessageOperationsAdaptiveGroups(limit: 1000, filter: $r) { sum { billableOperations } dimensions { queueId } }
+  wfr: workflowsAdaptiveGroups(limit: 1000, filter: $r) { sum { cpuTime stepCount } dimensions { workflowName } }
+`;
+
+/** Usage of one resource kind in the recent hours, keyed by resource id. */
+export interface Attribution {
+  /** Recent-hours usage per Worker script, from datasets that name the script. */
+  scripts: Record<string, Usage>;
+  /** Period-to-date requests per script. */
+  scriptsPeriod: Record<string, { requests: number; cpuMs: number }>;
+  /** Requests per script per UTC day over the baseline window, oldest first. */
+  dailyRequests: Record<string, Record<string, number>>;
+  kvNamespaces: Record<string, Usage>;
+  doNamespaces: Record<string, Usage>;
+  d1Databases: Record<string, Usage>;
+  r2Buckets: Record<string, Usage>;
+  queues: Record<string, Usage>;
+  workflows: Record<string, Usage>;
+}
+
+export const BASELINE_DAYS = 14;
+
+export function parseAttribution(account: Record<string, any>): Attribution {
+  const bump = (map: Record<string, Usage>, id: unknown, key: MeterKey, value: number) => {
+    const k = String(id ?? '');
+    map[k] ??= {};
+    map[k][key] = (map[k][key] ?? 0) + value;
+  };
+  const out: Attribution = {
+    scripts: {},
+    scriptsPeriod: {},
+    dailyRequests: {},
+    kvNamespaces: {},
+    doNamespaces: {},
+    d1Databases: {},
+    r2Buckets: {},
+    queues: {},
+    workflows: {},
+  };
+  for (const row of rowsOf(account, 'wr')) {
+    bump(out.scripts, row.dimensions.scriptName, 'workers_requests', num(row.sum.requests, 'requests'));
+    bump(out.scripts, row.dimensions.scriptName, 'workers_cpu_ms', num(row.sum.cpuTimeUs, 'cpu') / 1000);
+  }
+  for (const row of rowsOf(account, 'wm')) {
+    const k = String(row.dimensions.scriptName ?? '');
+    const p = (out.scriptsPeriod[k] ??= { requests: 0, cpuMs: 0 });
+    p.requests += num(row.sum.requests, 'requests');
+    p.cpuMs += num(row.sum.cpuTimeUs, 'cpu') / 1000;
+  }
+  for (const row of rowsOf(account, 'wb')) {
+    const k = String(row.dimensions.scriptName ?? '');
+    (out.dailyRequests[k] ??= {})[String(row.dimensions.date)] = num(row.sum.requests, 'requests');
+  }
+  for (const row of rowsOf(account, 'dor')) bump(out.scripts, row.dimensions.scriptName, 'do_requests', num(row.sum.requests, 'do'));
+  for (const row of rowsOf(account, 'dom')) {
+    const k = String(row.dimensions.scriptName ?? '');
+    (out.scriptsPeriod[k] ??= { requests: 0, cpuMs: 0 });
+  }
+  for (const row of rowsOf(account, 'dpr')) {
+    bump(out.doNamespaces, row.dimensions.namespaceId, 'do_duration_gbs', num(row.sum.duration, 'do duration'));
+    bump(out.doNamespaces, row.dimensions.namespaceId, 'do_rows_read', num(row.sum.rowsRead, 'do rows'));
+    bump(out.doNamespaces, row.dimensions.namespaceId, 'do_rows_written', num(row.sum.rowsWritten, 'do rows'));
+    bump(out.doNamespaces, row.dimensions.namespaceId, 'do_kv_write_units', num(row.sum.storageWriteUnits, 'do units'));
+  }
+  for (const row of rowsOf(account, 'kvr')) {
+    bump(out.kvNamespaces, row.dimensions.namespaceId, kvMeter(String(row.dimensions.actionType ?? '')), num(row.sum.requests, 'kv'));
+  }
+  for (const row of rowsOf(account, 'd1r')) {
+    bump(out.d1Databases, row.dimensions.databaseId, 'd1_rows_read', num(row.sum.rowsRead, 'd1'));
+    bump(out.d1Databases, row.dimensions.databaseId, 'd1_rows_written', num(row.sum.rowsWritten, 'd1'));
+  }
+  for (const row of rowsOf(account, 'r2r')) {
+    const cls = r2Class(String(row.dimensions.actionType ?? ''));
+    if (cls !== 'free') bump(out.r2Buckets, row.dimensions.bucketName, cls === 'a' ? 'r2_class_a' : 'r2_class_b', num(row.sum.requests, 'r2'));
+  }
+  for (const row of rowsOf(account, 'qr')) bump(out.queues, row.dimensions.queueId, 'queue_ops', num(row.sum.billableOperations, 'q'));
+  for (const row of rowsOf(account, 'wfr')) {
+    bump(out.workflows, row.dimensions.workflowName, 'workflows_cpu_ms', num(row.sum.cpuTime, 'wf') / 1000);
+    bump(out.workflows, row.dimensions.workflowName, 'workflows_steps', num(row.sum.stepCount, 'wf'));
+  }
+  return out;
+}
+
+export interface FullRead {
+  snapshot: Snapshot;
+  attribution: Attribution;
+}
+
 export async function readSnapshot(
   fetchFn: Fetch,
   token: string,
   accountId: string,
   now = new Date(),
-  opts: ReadOptions = {},
+  opts: ReadOptions & { windowStart?: Date } = {},
 ): Promise<Snapshot> {
-  const windowStart = new Date(now.getTime() - WINDOW_DAYS * 86_400_000);
-  const dayStart = new Date(now.getTime() - 86_400_000);
+  return (await readAll(fetchFn, token, accountId, now, { ...opts, attribution: false })).snapshot;
+}
 
-  const [sumsAccount, levelsAccount] = await Promise.all([
+/** Usage totals plus attribution. Three GraphQL requests, 30 dataset reads. */
+export async function readAll(
+  fetchFn: Fetch,
+  token: string,
+  accountId: string,
+  now = new Date(),
+  opts: ReadOptions & { windowStart?: Date; attribution?: boolean } = {},
+): Promise<FullRead> {
+  const windowStart = opts.windowStart ?? new Date(now.getTime() - WINDOW_DAYS * 86_400_000);
+  const dayStart = new Date(now.getTime() - 86_400_000);
+  const recentFrom = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours()) - (RECENT_HOURS - 1) * 3_600_000);
+  const baselineFrom = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - BASELINE_DAYS * 86_400_000);
+  const f = (from: Date) => `{ datetime_geq: "${from.toISOString()}", datetime_leq: "${now.toISOString()}" }`;
+  const attrBody = ATTR.replaceAll('$r', f(recentFrom)).replaceAll('$m', f(windowStart)).replaceAll('$b', f(baselineFrom));
+
+  const [sumsAccount, levelsAccount, attrAccount] = await Promise.all([
     gql(fetchFn, token, accountId, inline(SUMS, windowStart, now), opts),
     gql(fetchFn, token, accountId, inline(LEVELS, dayStart, now), opts),
+    opts.attribution === false ? Promise.resolve(null) : gql(fetchFn, token, accountId, attrBody, opts),
   ]);
 
   const sums = parseSums(sumsAccount, now);
   const levels = parseLevels(levelsAccount);
-  return {
+  const snapshot: Snapshot = {
     at: now.toISOString(),
     window: { ...sums.window, ...levels },
     day: { ...sums.day, ...levels },
@@ -321,4 +448,7 @@ export async function readSnapshot(
     aiNeuronsToday: sums.aiNeuronsToday,
     aiNeuronsHour: sums.aiNeuronsRecent,
   };
+  return { snapshot, attribution: attrAccount ? parseAttribution(attrAccount) : parseAttribution(EMPTY_ATTR) };
 }
+
+const EMPTY_ATTR = { wr: [], wm: [], wb: [], dor: [], dom: [], dpr: [], kvr: [], d1r: [], r2r: [], qr: [], wfr: [] };

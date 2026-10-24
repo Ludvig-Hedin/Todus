@@ -527,6 +527,11 @@
       // domain cut; a deploy with the default re-enables it.
       "workers_dev": false,
       "preview_urls": false,
+      // Cost firewall, 2026-10-24: per-invocation CPU cap. Observed max over 7 days: 433 ms.
+      // Default is 30 s; 10 s keeps a runaway invocation from costing more than ~$0.0002.
+      "limits": {
+        "cpu_ms": 10000,
+      },
       "rules": [
         {
           "type": "Text",
@@ -635,15 +640,29 @@
             "binding": "send_email_queue",
           },
         ],
+        // Cost firewall, 2026-10-24: bounded retries and concurrency so a failing job cannot
+        // turn into a retry storm. Applied live through the API on the same day.
         "consumers": [
           {
             "queue": "subscribe-queue-prod",
+            "max_batch_size": 10,
+            "max_retries": 3,
+            "retry_delay": 30,
+            "max_concurrency": 10,
           },
           {
             "queue": "thread-queue-prod",
+            "max_batch_size": 10,
+            "max_retries": 3,
+            "retry_delay": 30,
+            "max_concurrency": 10,
           },
           {
             "queue": "send-email-queue-prod",
+            "max_batch_size": 10,
+            "max_retries": 3,
+            "retry_delay": 30,
+            "max_concurrency": 10,
           },
         ],
       },

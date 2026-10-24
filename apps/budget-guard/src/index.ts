@@ -1,27 +1,38 @@
-// Cloudflare budget guard. See README.md.
+// Cloudflare budget guard and cost firewall. See README.md.
 //
-// Two separate phases, owner decision 2026-10-24:
-//  1. Monitoring (every run): read usage, validate it, assess it against the plan's allowances,
-//     log, and email deduplicated alerts. It never changes anything on the account. When usage
-//     cannot be read it marks itself degraded, backs off and warns. A monitoring failure is never
-//     a reason to switch anything off.
-//  2. Enforcement (only when ENFORCEMENT is "on"): runs only after a confirmed, freshly read,
-//     usage-based trigger on a meter that can actually bill, and only against Workers on the
-//     explicit allowlist that are not protected (policy.ts). Restore data is stored and verified
-//     before every cut. Replacing code with the stub needs ENFORCEMENT_STUB "on" as well.
+// Owner decisions, 2026-10-24:
+//  - Monitoring and monitoring-health alerts are separate from usage-triggered enforcement.
+//    A failure to read usage never causes a cut. Missing data is never zero.
+//  - Target: at most $25 a billing month in total (Workers Paid $5 included). Enforcement cuts
+//    the Workers that drive the cost first, then cuts by priority as the estimated total passes
+//    $15, $18, $20, $22 and $25 (firewall.ts). Restore needs the owner (scripts/restore.ts).
+//  - Enforcement only acts when ENFORCEMENT is "on"; the code swap also needs ENFORCEMENT_STUB.
 
-import { BudgetSpent, CloudflareApi, DEFAULT_REQUEST_BUDGET, killAll, mergeSaved, type SavedState } from './actions';
+import { BudgetSpent, CloudflareApi, DEFAULT_REQUEST_BUDGET, killAll, mergeSaved, type CutLevel, type SavedState } from './actions';
+import {
+  decide,
+  DEFAULT_FIREWALL,
+  DEFAULT_SERVICE_BUDGETS,
+  periodStart,
+  STAGES,
+  type Approval,
+  type Decision,
+  type FirewallConfig,
+  type StageIndex,
+  type Trackers,
+} from './firewall';
+import { buildInventory, INVENTORY_MAX_AGE_MS, inventoryFindings, type Inventory } from './inventory';
 import { assess, DEFAULT_THRESHOLDS, pct, planAlerts, rank, type AlertMemory, type Assessment, type Level, type Thresholds } from './monitor';
 import { parsePlan } from './plan';
-import { parseList, resolveTargets } from './policy';
-import { readSnapshot, type ReadOptions } from './usage';
+import { parseList } from './policy';
+import { readAll, type ReadOptions } from './usage';
 
 export interface KV {
   get(key: string): Promise<string | null>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
 }
 
-/** Cloudflare Email Routing `send_email` binding (free). Optional so tests can run without it. */
+/** Cloudflare Email Routing `send_email` binding. Optional so tests can run without it. */
 interface SendEmail {
   send(message: unknown): Promise<void>;
 }
@@ -30,17 +41,22 @@ export interface Env {
   STATE: KV;
   CF_API_TOKEN: string;
   ACCOUNT_ID: string;
-  /** "free" (default) or "paid". Decides which allowances apply. */
+  /** "paid" or "free". */
   PLAN?: string;
-  /** Enforcement runs only when this is exactly "on". */
+  /** Fixed monthly fees in USD. Default 5 on Paid, 0 on Free. */
+  FIXED_MONTHLY_USD?: string;
+  /** Day of the month the Cloudflare billing period starts. */
+  BILLING_ANCHOR_DAY?: string;
+  /** JSON object of per-service overage budgets in USD, merged over the defaults. */
+  SERVICE_BUDGETS?: string;
+  /** Enforcement acts only when this is exactly "on". */
   ENFORCEMENT?: string;
-  /** Comma-separated Workers enforcement may cut. Empty by default. Protected names are refused. */
-  ENFORCEMENT_ALLOWLIST?: string;
-  /** Comma-separated extra names to protect on top of policy.ts. */
-  PROTECTED_EXTRA?: string;
-  /** Replacing code with the stub. Exactly "on" to allow; separate approval from ENFORCEMENT. */
+  /** The code swap (last resort) needs this to be exactly "on" too. */
   ENFORCEMENT_STUB?: string;
-  /** Outgoing requests one run may make. Default fits Workers Free (50); raise on Paid. */
+  /** Test deployments only: enforcement may touch these Workers and nothing else. */
+  SCOPE_ONLY?: string;
+  /** Test deployments only: honours overrides.forceStage. */
+  ALLOW_TEST_OVERRIDES?: string;
   REQUEST_BUDGET?: string;
   ALERT?: SendEmail;
   ALERT_FROM?: string;
@@ -48,47 +64,26 @@ export interface Env {
 }
 
 export const STATE_KEY = 'monitor/state';
+export const INVENTORY_KEY = 'inventory';
+export const ENFORCEMENT_KEY = 'enforcement/state';
+export const APPROVAL_KEY = 'enforcement/approval';
 export const SAVED_KEY = 'enforcement/saved';
+export const SAVED_HISTORY_PREFIX = 'enforcement/saved-history/';
 export const LOCK_KEY = 'enforcement/lock';
 export const OVERRIDES_KEY = 'overrides';
 const TEST_ALERT_KEY = 'test-alert-sent';
 
-/** Degraded monitoring is reported once it has lasted this long. */
-export const DEGRADED_ALERT_AFTER_MS = 60 * 60_000;
-/** A usage trigger must be seen again at least this much later before enforcement acts. */
-export const CONFIRM_TRIGGER_MS = 10 * 60_000;
-/** Snapshots older than this are never acted on. */
-export const MAX_SNAPSHOT_AGE_MS = 30 * 60_000;
-/** Longest pause between attempts while usage cannot be read. */
-export const MAX_BACKOFF_MS = 2 * 3_600_000;
-/** The cron interval. Only used to size backoff steps; elapsed time always comes from timestamps. */
-export const CRON_INTERVAL_MS = 15 * 60_000;
-/** State is rewritten at least this often, so the summary shows a recent successful check. */
-const HEARTBEAT_MS = 60 * 60_000;
+export const DEGRADED_ALERT_AFTER_MS = 30 * 60_000;
+export const MAX_BACKOFF_MS = 60 * 60_000;
+/** The cron interval. Only sizes backoff steps; all other timing uses real timestamps. */
+export const CRON_INTERVAL_MS = 5 * 60_000;
+/** State is rewritten at least this often; the external watchdog treats an older one as a dead guard. */
+export const HEARTBEAT_MS = 30 * 60_000;
 const LOCK_TTL_MS = 10 * 60_000;
-
-export interface SnapshotSummary {
-  at: string;
-  level: Level;
-  overageUsd: number;
-  /** The busiest meters, highest share first. */
-  top: Array<{ key: string; label: string; value: number; limit: number; fraction: number; projectedFraction?: number; level: Level }>;
-}
-
-export interface EnforcementState {
-  /** True once enforcement has cut something. Stays true until scripts/restore.ts clears it. */
-  active: boolean;
-  since?: string;
-  reasons?: string[];
-  lastRunAt?: string;
-  lastActions?: string[];
-  lastErrors?: string[];
-  /** Allowlisted but protected names, never touched. */
-  refused?: string[];
-}
+const FINDINGS_ALERT_COOLDOWN_MS = 24 * 3_600_000;
 
 export interface MonitorState {
-  v: 2;
+  v: 3;
   status: 'ok' | 'degraded' | 'unknown';
   lastAttemptAt?: string;
   lastSuccessAt?: string;
@@ -97,70 +92,135 @@ export interface MonitorState {
   lastError?: string;
   backoffUntil?: string;
   degradedNotifiedAt?: string;
-  /** Last valid snapshot, kept through failures for diagnostics. */
-  lastSnapshot?: SnapshotSummary;
+  /** Last valid reading, kept through failures for diagnostics. */
+  lastReading?: {
+    at: string;
+    periodStart: string;
+    totalUsd: number;
+    nextHourUsd: number;
+    periodEndUsd: number;
+    usdPerHour: number;
+    byService: Record<string, number>;
+    stage: StageIndex;
+    actingStage: StageIndex;
+    level: Level;
+    top: Array<{ label: string; fraction: number; level: Level }>;
+  };
   alerts: Record<string, AlertMemory>;
-  /** A usage trigger waiting for confirmation by a later read. */
-  trigger?: { firstAt: string; reasons: string[] };
-  enforcement: EnforcementState;
+  /** Highest stage announced per billing period, and highest confirmed (acting) stage announced. */
+  stageNotified?: { periodStart: string; stage: StageIndex; acting?: StageIndex };
+  /** Other deduplicated notices (anomalies, inventory problems), keyed, with their send time. */
+  notices: Record<string, string>;
+  trackers: Trackers;
   lastNotification?: { at: string; subject: string; ok: boolean; error?: string };
-  /** Set when stored state could not be parsed and monitoring started over. */
   recoveredFromCorruptState?: string;
   writtenAt?: string;
 }
 
+export interface EnforcementState {
+  /** What enforcement has cut and not yet restored, per Worker. */
+  cuts: Record<string, { level: CutLevel; at: string; reasons: string[] }>;
+  lastRunAt?: string;
+  lastActions?: string[];
+  lastErrors?: string[];
+}
+
 export const freshState = (): MonitorState => ({
-  v: 2,
+  v: 3,
   status: 'unknown',
   consecutiveFailures: 0,
   alerts: {},
-  enforcement: { active: false },
+  notices: {},
+  trackers: {},
 });
 
 const log = (event: string, data: Record<string, unknown> = {}) => console.log(JSON.stringify({ budgetGuard: event, ...data }));
 
-export async function loadState(kv: KV, now: Date): Promise<MonitorState> {
+/** `readable` is false when KV itself failed; then the run must not write state back. */
+export async function loadState(kv: KV, now: Date): Promise<{ state: MonitorState; readable: boolean }> {
   let raw: string | null;
   try {
     raw = await kv.get(STATE_KEY);
   } catch (error) {
     log('state-unreadable', { error: (error as Error).message });
-    return freshState();
+    return { state: freshState(), readable: false };
   }
-  if (!raw) return freshState();
+  if (!raw) return { state: freshState(), readable: true };
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || parsed.v !== 2) throw new Error('unexpected shape');
+    // State from the previous (v2, monitor-only) guard: start fresh but keep its alert memory.
+    if (parsed && parsed.v === 2) return { state: { ...freshState(), alerts: parsed.alerts ?? {} }, readable: true };
+    if (!parsed || typeof parsed !== 'object' || parsed.v !== 3) throw new Error('unexpected shape');
     const s = { ...freshState(), ...parsed } as MonitorState;
     s.alerts = s.alerts && typeof s.alerts === 'object' ? s.alerts : {};
-    s.enforcement = s.enforcement && typeof s.enforcement === 'object' ? s.enforcement : { active: false };
+    s.notices = s.notices && typeof s.notices === 'object' ? s.notices : {};
+    s.trackers = s.trackers && typeof s.trackers === 'object' ? s.trackers : {};
     s.consecutiveFailures = Number.isFinite(s.consecutiveFailures) ? s.consecutiveFailures : 0;
-    return s;
+    return { state: s, readable: true };
   } catch {
-    // Corrupt state is a monitoring problem, not a usage signal. Start over and say so.
     log('state-corrupt', {});
-    return { ...freshState(), recoveredFromCorruptState: now.toISOString() };
+    return { state: { ...freshState(), recoveredFromCorruptState: now.toISOString() }, readable: true };
   }
 }
 
-/** Overrides can only make alerting stricter, and `forceTrip` is only honoured by enforcement. */
-export async function loadOverrides(kv: KV): Promise<{ thresholds: Thresholds; forceTrip: boolean; testAlert: string | null }> {
+async function readJson<T>(kv: KV, key: string): Promise<{ value: T | null; ok: boolean }> {
+  try {
+    const raw = await kv.get(key);
+    if (!raw) return { value: null, ok: true };
+    return { value: JSON.parse(raw) as T, ok: true };
+  } catch {
+    return { value: null, ok: false };
+  }
+}
+
+export interface Overrides {
+  thresholds: Thresholds;
+  testAlert: string | null;
+  /** Test deployments only (ALLOW_TEST_OVERRIDES): pretend the estimate is this many USD. */
+  forceUsd?: number;
+}
+
+/** Overrides can only make alert thresholds stricter. They can never cause a cut in production. */
+export async function loadOverrides(kv: KV, env: Env): Promise<Overrides> {
   const thresholds = { ...DEFAULT_THRESHOLDS };
   const raw = await kv.get(OVERRIDES_KEY).catch(() => null);
-  if (!raw) return { thresholds, forceTrip: false, testAlert: null };
+  if (!raw) return { thresholds, testAlert: null };
   let o: Record<string, unknown>;
   try {
     o = JSON.parse(raw);
     if (!o || typeof o !== 'object') throw new Error('not an object');
   } catch {
     log('overrides-invalid', {});
-    return { thresholds, forceTrip: false, testAlert: null };
+    return { thresholds, testAlert: null };
   }
   for (const key of Object.keys(thresholds) as (keyof Thresholds)[]) {
     const v = Number(o[key]);
     if (Number.isFinite(v) && v > 0 && v < thresholds[key]) thresholds[key] = v;
   }
-  return { thresholds, forceTrip: o.forceTrip === true, testAlert: o.testAlert === true ? raw : null };
+  const forceUsd = env.ALLOW_TEST_OVERRIDES === 'on' && Number.isFinite(Number(o.forceUsd)) ? Number(o.forceUsd) : undefined;
+  return { thresholds, testAlert: o.testAlert === true ? raw : null, forceUsd };
+}
+
+export function firewallConfig(env: Env): FirewallConfig {
+  const plan = parsePlan(env.PLAN);
+  let budgets = { ...DEFAULT_SERVICE_BUDGETS };
+  if (env.SERVICE_BUDGETS) {
+    try {
+      const o = JSON.parse(env.SERVICE_BUDGETS);
+      for (const [k, v] of Object.entries(o)) if (Number.isFinite(Number(v)) && Number(v) >= 0) budgets = { ...budgets, [k]: Number(v) };
+    } catch {
+      log('service-budgets-invalid', {});
+    }
+  }
+  const fixed = Number(env.FIXED_MONTHLY_USD);
+  const anchor = Number(env.BILLING_ANCHOR_DAY);
+  return {
+    ...DEFAULT_FIREWALL,
+    plan,
+    fixedUsd: Number.isFinite(fixed) && fixed >= 0 ? fixed : plan === 'paid' ? 5 : 0,
+    billingAnchorDay: Number.isInteger(anchor) && anchor >= 1 && anchor <= 31 ? anchor : DEFAULT_FIREWALL.billingAnchorDay,
+    serviceBudgets: budgets,
+  };
 }
 
 /** Sends one email. Never throws; the outcome is kept in state. */
@@ -172,10 +232,12 @@ async function sendAlert(env: Env, state: MonitorState, subject: string, lines: 
   let error: string | undefined;
   try {
     const { EmailMessage } = await import('cloudflare:email' as string);
+    // Test deployments are scoped to a canary; say so, so a test never reads as a real emergency.
+    const tag = env.SCOPE_ONLY ? '[TEST, canary only] ' : '';
     const raw = [
       `From: Budget guard <${env.ALERT_FROM}>`,
       `To: ${env.ALERT_TO}`,
-      `Subject: ${subject}`,
+      `Subject: ${tag}${subject}`,
       `Message-ID: <${crypto.randomUUID()}@${env.ALERT_FROM.split('@')[1]}>`,
       `Date: ${now.toUTCString()}`,
       'Content-Type: text/plain; charset=utf-8',
@@ -191,57 +253,61 @@ async function sendAlert(env: Env, state: MonitorState, subject: string, lines: 
   return !error;
 }
 
-function summarize(a: Assessment): SnapshotSummary {
-  const top = [...a.findings]
-    .sort((x, y) => y.fraction - x.fraction)
-    .slice(0, 8)
-    .map((f) => ({
-      key: f.key,
-      label: f.label,
-      value: Number(f.value.toPrecision(6)),
-      limit: f.limit,
-      fraction: Number(f.fraction.toFixed(4)),
-      projectedFraction: f.projectedFraction === undefined ? undefined : Number(f.projectedFraction.toFixed(4)),
-      level: f.level,
-    }));
-  return { at: a.at, level: a.level, overageUsd: Number(a.overageUsd.toFixed(4)), top };
-}
-
 const budget = (env: Env) => Number(env.REQUEST_BUDGET) || DEFAULT_REQUEST_BUDGET;
+const usd = (n: number) => `$${n.toFixed(2)}`;
 
 export interface RunOptions {
   read?: ReadOptions;
 }
 
 /** Fields that change every run and alone are not worth a KV write. */
-const volatile = (s: MonitorState) => JSON.stringify({ ...s, lastAttemptAt: undefined, lastSuccessAt: undefined, lastSnapshot: undefined, writtenAt: undefined });
+const volatile = (s: MonitorState) =>
+  JSON.stringify({ ...s, lastAttemptAt: undefined, lastSuccessAt: undefined, lastReading: undefined, writtenAt: undefined, trackers: { ...s.trackers, last: undefined } });
+
+async function loadInventory(env: Env, fetchFn: typeof fetch, now: Date): Promise<Inventory | null> {
+  const { value } = await readJson<Inventory>(env.STATE, INVENTORY_KEY);
+  if (value && now.getTime() - Date.parse(value.builtAt) < INVENTORY_MAX_AGE_MS) return value;
+  try {
+    const inv = await buildInventory(new CloudflareApi(fetchFn, env.CF_API_TOKEN, env.ACCOUNT_ID, budget(env)), now);
+    await env.STATE.put(INVENTORY_KEY, JSON.stringify(inv)).catch(() => undefined);
+    log('inventory', { workers: Object.keys(inv.workers).length, errors: inv.errors.length });
+    return inv;
+  } catch (error) {
+    log('inventory-failed', { error: (error as Error).message });
+    return value;
+  }
+}
 
 export async function runCheck(env: Env, fetchFn: typeof fetch, now = new Date(), opts: RunOptions = {}): Promise<MonitorState> {
-  const state = await loadState(env.STATE, now);
+  const { state, readable } = await loadState(env.STATE, now);
   const before = volatile(state);
   const plan = parsePlan(env.PLAN);
-  const { thresholds, forceTrip, testAlert } = await loadOverrides(env.STATE);
+  const cfg = firewallConfig(env);
+  const overrides = await loadOverrides(env.STATE, env);
 
-  if (testAlert && (await env.STATE.get(TEST_ALERT_KEY).catch(() => null)) !== testAlert) {
+  if (overrides.testAlert && (await env.STATE.get(TEST_ALERT_KEY).catch(() => null)) !== overrides.testAlert) {
     const ok = await sendAlert(env, state, 'Budget guard test alert', ['This is a test. The budget guard can reach you by email.'], now);
-    if (ok) await env.STATE.put(TEST_ALERT_KEY, testAlert).catch(() => undefined);
+    if (ok) await env.STATE.put(TEST_ALERT_KEY, overrides.testAlert).catch(() => undefined);
   }
 
   state.lastAttemptAt = now.toISOString();
+  let read: Awaited<ReturnType<typeof readAll>> | undefined;
   let assessment: Assessment | undefined;
-
   if (state.backoffUntil && Date.parse(state.backoffUntil) > now.getTime()) {
     log('monitor-backoff', { until: state.backoffUntil, failures: state.consecutiveFailures });
   } else {
     try {
-      const snapshot = await readSnapshot(fetchFn, env.CF_API_TOKEN, env.ACCOUNT_ID, now, opts.read);
-      assessment = assess(snapshot, plan, thresholds);
+      read = await readAll(fetchFn, env.CF_API_TOKEN, env.ACCOUNT_ID, now, {
+        ...opts.read,
+        windowStart: plan === 'paid' ? periodStart(now, cfg.billingAnchorDay) : undefined,
+      });
+      assessment = assess(read.snapshot, plan, overrides.thresholds);
     } catch (error) {
       onFailure(state, (error as Error).message, now);
     }
   }
 
-  if (assessment) {
+  if (read && assessment) {
     const wasDegraded = state.status === 'degraded' && state.degradedNotifiedAt;
     state.status = 'ok';
     state.lastSuccessAt = now.toISOString();
@@ -249,29 +315,47 @@ export async function runCheck(env: Env, fetchFn: typeof fetch, now = new Date()
     state.failingSince = undefined;
     state.lastError = undefined;
     state.backoffUntil = undefined;
-    state.lastSnapshot = summarize(assessment);
-    log('usage-snapshot', { plan, ...state.lastSnapshot });
-    for (const f of assessment.findings) {
-      if (rank(f.level) >= rank('info')) log('threshold', { key: f.key, level: f.level, fraction: f.fraction, projected: f.projectedFraction });
-    }
     if (wasDegraded) {
-      await sendAlert(env, state, 'Budget guard: monitoring works again', [`Usage can be read again since ${now.toISOString()}.`, 'Nothing was switched off while it could not.'], now);
+      await sendAlert(env, state, 'Budget guard: monitoring works again', [`Usage can be read again since ${now.toISOString()}.`, 'Nothing was cut while it could not.'], now);
       state.degradedNotifiedAt = undefined;
     }
-    await notifyUsage(env, state, assessment, now);
-    await enforce(env, fetchFn, state, assessment, forceTrip, now);
+    await notifyFindings(env, state, assessment, now);
+
+    const inventory = await loadInventory(env, fetchFn, now);
+    if (inventory) await notifyInventory(env, state, inventory, now);
+    const approval = (await readJson<Approval>(env.STATE, APPROVAL_KEY)).value;
+    let snapshot = read.snapshot;
+    if (overrides.forceUsd !== undefined) {
+      // Test deployments only: fake an estimate by adding R2 Class A operations worth that many USD.
+      const extra = Math.max(0, overrides.forceUsd - cfg.fixedUsd) / 4.5e-6;
+      snapshot = { ...snapshot, window: { ...snapshot.window, r2_class_a: 1_000_000 + extra } };
+    }
+    const decision = inventory
+      ? decide(snapshot, read.attribution, inventory, cfg, state.trackers, approval)
+      : null;
+    if (decision) {
+      state.trackers = decision.trackers;
+      state.lastReading = summarize(decision, assessment);
+      log('usage-snapshot', state.lastReading);
+      for (const o of decision.offenders) log('offender', { ...o });
+      for (const a of decision.anomalies) log('anomaly', { ...a });
+      await enforce(env, fetchFn, state, decision, now);
+    } else {
+      log('inventory-missing', { note: 'no inventory, so no stage or offender decisions this run' });
+    }
   } else if (state.status === 'degraded' && state.failingSince && !state.degradedNotifiedAt) {
     if (now.getTime() - Date.parse(state.failingSince) >= DEGRADED_ALERT_AFTER_MS) {
       const ok = await sendAlert(
         env,
         state,
-        'Budget guard: cannot read usage',
+        'Budget guard URGENT: cannot read usage',
         [
           `Cloudflare usage has not been readable since ${state.failingSince}.`,
           `Latest error: ${state.lastError}`,
-          `Last good check: ${state.lastSuccessAt ?? 'none yet'}`,
+          `Last good reading: ${state.lastReading ? `${state.lastReading.at}, about ${usd(state.lastReading.totalUsd)} this period` : 'none'}`,
           '',
-          'Nothing has been switched off. Everything keeps running. The guard keeps retrying.',
+          'Nothing is cut because of this. The CPU limits on each Worker still apply. The guard keeps retrying.',
+          'Check https://dash.cloudflare.com/?to=/:account/billing if this lasts.',
         ],
         now,
       );
@@ -280,57 +364,83 @@ export async function runCheck(env: Env, fetchFn: typeof fetch, now = new Date()
   }
 
   const stale = !state.writtenAt || now.getTime() - Date.parse(state.writtenAt) >= HEARTBEAT_MS;
-  if (volatile(state) !== before || stale) {
+  if (readable && (volatile(state) !== before || stale)) {
     state.writtenAt = now.toISOString();
     await env.STATE.put(STATE_KEY, JSON.stringify(state)).catch((error: Error) => log('state-unsaved', { error: error.message }));
   }
-  log('monitor-run', { status: state.status, level: state.lastSnapshot?.level, enforcement: state.enforcement.active });
+  log('monitor-run', { status: state.status, usd: state.lastReading?.totalUsd, stage: state.lastReading?.stage });
   return state;
 }
+
+function summarize(d: Decision, a: Assessment): NonNullable<MonitorState['lastReading']> {
+  return {
+    at: a.at,
+    periodStart: d.estimate.periodStart,
+    totalUsd: round(d.estimate.totalUsd),
+    nextHourUsd: round(d.estimate.nextHourUsd),
+    periodEndUsd: round(d.estimate.periodEndUsd),
+    usdPerHour: round(d.estimate.usdPerHour),
+    byService: Object.fromEntries(Object.entries(d.estimate.now.byService).map(([k, v]) => [k, round(v ?? 0)])),
+    stage: d.stage,
+    actingStage: d.actingStage,
+    level: a.level,
+    top: [...a.findings].sort((x, y) => y.fraction - x.fraction).slice(0, 5).map((f) => ({ label: f.label, fraction: round(f.fraction), level: f.level })),
+  };
+}
+const round = (n: number) => Math.round(n * 10_000) / 10_000;
 
 function onFailure(state: MonitorState, message: string, now: Date) {
   state.status = 'degraded';
   state.consecutiveFailures += 1;
   state.failingSince ??= now.toISOString();
   state.lastError = message.slice(0, 500);
-  // The first failure retries at the next cron run; after that the wait doubles, capped, with
-  // up to 10% jitter so a shared outage does not line every retry up on the same minute.
   if (state.consecutiveFailures >= 2) {
     const wait = Math.min(MAX_BACKOFF_MS, CRON_INTERVAL_MS * 2 ** (state.consecutiveFailures - 2));
-    state.backoffUntil = new Date(now.getTime() + wait * (1 + Math.random() * 0.1) - 60_000).toISOString();
+    state.backoffUntil = new Date(now.getTime() + wait * (1 + Math.random() * 0.1) - 30_000).toISOString();
   }
   log('api-failure', { error: state.lastError, failures: state.consecutiveFailures, failingSince: state.failingSince, backoffUntil: state.backoffUntil });
 }
 
-async function notifyUsage(env: Env, state: MonitorState, a: Assessment, now: Date) {
-  const plan = planAlerts(a, state.alerts, now);
-  if (plan.raised.length === 0 && plan.recovered.length === 0) return;
-  const worst = plan.raised.reduce<Level>((w, f) => (rank(f.level) > rank(w) ? f.level : w), 'ok');
-  const subject = plan.raised.length
-    ? `Budget guard ${worst === 'enforce' ? 'CRITICAL' : worst.toUpperCase()}: ${plan.raised[0].label} at ${pct(plan.raised[0].fraction)}`
+async function notifyFindings(env: Env, state: MonitorState, a: Assessment, now: Date) {
+  const p = planAlerts(a, state.alerts, now);
+  if (p.raised.length === 0 && p.recovered.length === 0) {
+    state.alerts = p.next;
+    return;
+  }
+  const worst = p.raised.reduce<Level>((w, f) => (rank(f.level) > rank(w) ? f.level : w), 'ok');
+  const subject = p.raised.length
+    ? `Budget guard ${worst.toUpperCase()}: ${p.raised[0].label} at ${pct(p.raised[0].fraction)}`
     : 'Budget guard: usage back to normal';
   const lines = [
-    `Plan: Workers ${a.plan === 'free' ? 'Free (daily limits only make requests fail; only R2 can bill)' : 'Paid'}`,
-    '',
-    ...plan.raised.map(
+    ...p.raised.map(
       (f) =>
-        `- [${f.level}] ${f.label}: ${Number(f.value.toPrecision(6))} of ${f.limit} (${pct(f.fraction)})` +
-        (f.projectedFraction !== undefined ? `, about ${pct(f.projectedFraction)} by 00:00 UTC at the current rate` : '') +
-        (f.billable ? '' : ', cannot bill'),
+        `- [${f.level}] ${f.label}: ${Number(f.value.toPrecision(6))} of ${f.limit} included (${pct(f.fraction)})` +
+        (f.projectedFraction !== undefined ? `, about ${pct(f.projectedFraction)} by 00:00 UTC at the current rate` : ''),
     ),
-    ...(plan.recovered.length ? ['', 'Back to normal:', ...plan.recovered.map((r) => `- ${r}`)] : []),
+    ...(p.recovered.length ? ['', 'Back to normal:', ...p.recovered.map((r) => `- ${r}`)] : []),
     '',
-    `Estimated charge above the plan: $${a.overageUsd.toFixed(2)}`,
-    `Enforcement: ${env.ENFORCEMENT === 'on' ? 'on' : 'off, nothing will be switched off'}`,
+    'Included amounts used up start costing money on Workers Paid. See the dollar estimate in the next stage email if any.',
   ];
-  const ok = await sendAlert(env, state, subject, lines, now);
-  if (ok) {
-    // Remember only what was actually delivered, so a failed email is retried next run.
-    state.alerts = plan.next;
+  if (await sendAlert(env, state, subject, lines, now)) state.alerts = p.next;
+}
+
+async function notice(env: Env, state: MonitorState, key: string, subject: string, lines: string[], now: Date) {
+  const last = state.notices[key];
+  if (last && now.getTime() - Date.parse(last) < FINDINGS_ALERT_COOLDOWN_MS) return;
+  if (await sendAlert(env, state, subject, lines, now)) state.notices[key] = now.toISOString();
+}
+
+async function notifyInventory(env: Env, state: MonitorState, inv: Inventory, now: Date) {
+  const f = inventoryFindings(inv);
+  if (f.unregistered.length) {
+    await notice(env, state, `unregistered:${f.unregistered.join(',')}`, 'Budget guard: Workers outside the shutdown policy', [
+      `New or unknown Workers: ${f.unregistered.join(', ')}.`,
+      'They are treated as priority 1 (cut first). Add them to apps/budget-guard/src/policy.ts.',
+    ], now);
   }
 }
 
-/** Stores the restore data, merged with what is already stored, and reads it back. */
+/** Stores the restore data merged with what is stored, keeps a history copy, and reads it back. */
 export async function persistVerified(kv: KV, saved: SavedState, now: Date): Promise<void> {
   const existing = await kv.get(SAVED_KEY);
   let merged = saved;
@@ -339,90 +449,133 @@ export async function persistVerified(kv: KV, saved: SavedState, now: Date): Pro
     try {
       merged = mergeSaved(JSON.parse(existing), saved);
     } catch {
-      // Never overwrite a record we cannot read: write beside it instead.
       key = `${SAVED_KEY}-${now.toISOString()}`;
     }
   }
   const value = JSON.stringify(merged);
+  if (existing === value) return;
   await kv.put(key, value);
   if ((await kv.get(key)) !== value) throw new Error('restore data did not read back');
+  // Versioned copy, so one damaged key is never the only record.
+  await kv.put(`${SAVED_HISTORY_PREFIX}${now.toISOString()}`, value);
 }
 
-async function enforce(env: Env, fetchFn: typeof fetch, state: MonitorState, a: Assessment, forceTrip: boolean, now: Date) {
+function decisionLines(d: Decision): string[] {
+  const e = d.estimate;
+  return [
+    `Estimated Cloudflare bill this period (${e.periodStart.slice(0, 10)} to ${e.periodEnd.slice(0, 10)}): ${usd(e.totalUsd)}, including the fixed fee.`,
+    `In one hour at the current rate: ${usd(e.nextHourUsd)}. At period end: ${usd(e.periodEndUsd)}. Growth: ${usd(e.usdPerHour)} an hour.`,
+    `By service: ${Object.entries(e.now.byService).map(([k, v]) => `${k} ${usd(v ?? 0)}`).join(', ') || 'no usage charges yet'}`,
+    'These are estimates from usage analytics, not Cloudflare billing data. Analytics can lag by minutes.',
+    ...(d.offenders.length ? ['', 'Driving the cost:', ...d.offenders.map((o) => `- ${o.worker}: ${o.reason}`)] : []),
+    ...(d.anomalies.length ? ['', 'Unusual traffic:', ...d.anomalies.map((a) => `- ${a.worker}: ${Math.round(a.requestsPerHour)}/h vs ${Math.round(a.baselinePerHour)}/h usual, ~${usd(a.projectedUsd)} by period end`)] : []),
+  ];
+}
+
+async function enforce(env: Env, fetchFn: typeof fetch, state: MonitorState, d: Decision, now: Date) {
   const on = env.ENFORCEMENT === 'on';
-  const reasons = [...a.enforceReasons];
-  if (forceTrip && on) reasons.push('manual: overrides.forceTrip');
+  const scope = parseList(env.SCOPE_ONLY);
+  const targets: Record<string, CutLevel> = {};
+  for (const [w, t] of Object.entries(d.targets)) if (scope.length === 0 || scope.includes(w)) targets[w] = t.level;
+  const planned = Object.entries(targets).map(([w, l]) => `${w} (${l})`);
 
-  // Track the trigger whether or not enforcement is on, so turning it on later starts informed.
-  if (reasons.length === 0) state.trigger = undefined;
-  else state.trigger ??= { firstAt: now.toISOString(), reasons };
-  if (state.trigger) state.trigger.reasons = reasons;
-
-  const skip = (why: string) => log('enforcement-decision', { act: false, why, reasons });
-  if (!on) return reasons.length ? skip('enforcement is off') : undefined;
-  const { eligible, refused } = resolveTargets(parseList(env.ENFORCEMENT_ALLOWLIST), parseList(env.PROTECTED_EXTRA));
-  state.enforcement.refused = refused.length ? refused : undefined;
-  if (refused.length) log('enforcement-refused', { refused });
-  if (!state.enforcement.active) {
-    if (reasons.length === 0) return;
-    const confirmed = forceTrip || now.getTime() - Date.parse(state.trigger!.firstAt) >= CONFIRM_TRIGGER_MS;
-    if (!confirmed) return skip('waiting for a second reading to confirm');
+  // Stage notices: one per stage per period, sent BEFORE any cut so the owner hears first.
+  const samePeriod = state.stageNotified && state.stageNotified.periodStart === d.estimate.periodStart;
+  const prevStage = samePeriod ? state.stageNotified!.stage : 0;
+  const prevActing = samePeriod ? (state.stageNotified!.acting ?? 0) : 0;
+  const topStage = Math.max(d.stage, d.velocityStage) as StageIndex;
+  const newOffenders = d.offenders.some((o) => !state.notices[`offender:${d.estimate.periodStart}:${o.worker}`]);
+  if (
+    topStage > prevStage ||
+    (d.actingStage > prevActing && d.actingStage >= 2) ||
+    (newOffenders && d.offenders.length) ||
+    d.anomalies.some((a) => !state.notices[`anomaly:${now.toISOString().slice(0, 10)}:${a.worker}`])
+  ) {
+    const name = STAGES[topStage].name;
+    const subject =
+      topStage >= 4
+        ? `Budget guard EMERGENCY: about ${usd(d.estimate.totalUsd)} (${name})`
+        : topStage >= 1
+          ? `Budget guard WARNING: about ${usd(d.estimate.totalUsd)} this period (${name})`
+          : `Budget guard: cost driver found (${d.offenders.map((o) => o.worker).join(', ') || d.anomalies.map((a) => a.worker).join(', ')})`;
+    const ok = await sendAlert(env, state, subject, [
+      ...decisionLines(d),
+      '',
+      on ? `Planned cuts this run: ${planned.join(', ') || 'none yet'}` : `Enforcement is OFF. It would cut: ${planned.join(', ') || 'nothing'}.`,
+      ...(d.pending.length ? [`Waiting for a second reading: ${d.pending.join('; ')}`] : []),
+      ...(env.ENFORCEMENT_STUB === 'on' ? [] : Object.values(targets).includes('stub') ? ['Code swap (needed to stop Durable Object alarms) is not approved; those Workers only lose their traffic.'] : []),
+    ], now);
+    if (ok) {
+      state.stageNotified = { periodStart: d.estimate.periodStart, stage: Math.max(topStage, prevStage) as StageIndex, acting: Math.max(d.actingStage, prevActing) as StageIndex };
+      for (const o of d.offenders) state.notices[`offender:${d.estimate.periodStart}:${o.worker}`] = now.toISOString();
+      for (const a of d.anomalies) state.notices[`anomaly:${now.toISOString().slice(0, 10)}:${a.worker}`] = now.toISOString();
+    }
   }
-  if (now.getTime() - Date.parse(a.at) > MAX_SNAPSHOT_AGE_MS) return skip('snapshot too old');
-  if (eligible.length === 0) return skip('allowlist is empty');
+
+  if (Object.keys(targets).length === 0) return;
+  if (!on) return log('enforcement-decision', { act: false, why: 'enforcement is off', targets });
+
+  const enfRead = await readJson<EnforcementState>(env.STATE, ENFORCEMENT_KEY);
+  if (!enfRead.ok) return log('enforcement-decision', { act: false, why: 'enforcement state unreadable' });
+  const enf: EnforcementState = enfRead.value ?? { cuts: {} };
 
   // Best-effort lock: KV has no compare-and-set, so write a run id and read it back.
   const runId = crypto.randomUUID();
-  const held = await env.STATE.get(LOCK_KEY).catch(() => null);
-  if (held) {
-    try {
-      const h = JSON.parse(held);
-      if (now.getTime() - Date.parse(h.at) < LOCK_TTL_MS) return skip('another run holds the lock');
-    } catch {
-      /* unreadable lock: treat as expired */
-    }
-  }
   try {
+    const held = await env.STATE.get(LOCK_KEY);
+    if (held) {
+      const h = JSON.parse(held);
+      if (now.getTime() - Date.parse(h.at) < LOCK_TTL_MS && h.runId !== runId) return log('enforcement-decision', { act: false, why: 'lock held' });
+    }
     await env.STATE.put(LOCK_KEY, JSON.stringify({ runId, at: now.toISOString() }), { expirationTtl: 600 });
-    const mine = JSON.parse((await env.STATE.get(LOCK_KEY)) ?? '{}');
-    if (mine.runId !== runId) return skip('lost the lock to another run');
+    if (JSON.parse((await env.STATE.get(LOCK_KEY)) ?? '{}').runId !== runId) return log('enforcement-decision', { act: false, why: 'lost lock' });
   } catch (error) {
-    return skip(`lock unavailable: ${(error as Error).message}`);
+    return log('enforcement-decision', { act: false, why: `lock unavailable: ${(error as Error).message}` });
   }
 
-  if (!state.enforcement.active) state.enforcement = { active: true, since: now.toISOString(), reasons, refused: state.enforcement.refused };
-  log('enforcement-decision', { act: true, reasons, targets: eligible, stub: env.ENFORCEMENT_STUB === 'on' });
+  log('enforcement-decision', { act: true, targets, stage: STAGES[d.actingStage].name });
   const api = new CloudflareApi(fetchFn, env.CF_API_TOKEN, env.ACCOUNT_ID, budget(env));
-  let result;
+  let result: { actions: string[]; errors: string[]; aborted: boolean; saved?: SavedState };
   try {
-    result = await killAll(api, (saved) => persistVerified(env.STATE, saved, now), eligible, {
+    result = await killAll(api, (saved) => persistVerified(env.STATE, saved, now), targets, {
       offset: Math.floor(now.getTime() / CRON_INTERVAL_MS),
-      swap: env.ENFORCEMENT_STUB === 'on',
+      stubAllowed: env.ENFORCEMENT_STUB === 'on',
     });
   } catch (error) {
     if (error instanceof BudgetSpent) return;
-    result = { actions: [], errors: [`enforcement failed: ${(error as Error).message}`], unfinished: false, aborted: true };
+    result = { actions: [], errors: [`enforcement failed: ${(error as Error).message}`], aborted: true };
   }
-  const changed =
-    result.actions.length > 0 || JSON.stringify(result.errors) !== JSON.stringify(state.enforcement.lastErrors ?? []);
-  state.enforcement.lastRunAt = now.toISOString();
-  state.enforcement.lastActions = result.actions;
-  state.enforcement.lastErrors = result.errors;
-  for (const action of result.actions) log('enforcement-action', { action, ok: true });
-  for (const error of result.errors) log('enforcement-action', { error, ok: false });
+  for (const a of result.actions) log('enforcement-action', { action: a, ok: true });
+  for (const e of result.errors) log('enforcement-action', { error: e, ok: false });
+
+  const changed = result.actions.length > 0 || JSON.stringify(result.errors) !== JSON.stringify(enf.lastErrors ?? []);
+  for (const [w, level] of Object.entries(targets)) {
+    if (result.aborted) break;
+    const prev = enf.cuts[w];
+    if (!prev || prev.level !== level) enf.cuts[w] = { level, at: now.toISOString(), reasons: d.targets[w].reasons };
+  }
   if (changed) {
+    enf.lastRunAt = now.toISOString();
+    enf.lastActions = result.actions;
+    enf.lastErrors = result.errors;
+    await env.STATE.put(ENFORCEMENT_KEY, JSON.stringify(enf)).catch(() => undefined);
+    const restoreRecord = await env.STATE.get(SAVED_KEY).catch(() => null);
     await sendAlert(
       env,
       state,
-      result.errors.length ? 'Budget guard: enforcement had errors' : 'Budget guard switched Workers off',
+      result.errors.length ? 'Budget guard: cuts made, some failed' : `Budget guard cut ${Object.keys(targets).length} Worker(s)`,
       [
-        `Why: ${reasons.join('; ') || (state.enforcement.reasons ?? []).join('; ')}`,
-        `Workers in scope: ${eligible.join(', ')}`,
+        ...decisionLines(d),
+        '',
         `Done this run: ${result.actions.join(', ') || 'nothing new'}`,
         ...(result.errors.length ? ['', 'Errors:', ...result.errors.map((e) => `- ${e}`)] : []),
         ...(result.aborted ? ['', 'Stopped early: restore data could not be stored, so nothing more was cut.'] : []),
         '',
-        'Protected Workers were not touched. Restore: bun apps/budget-guard/scripts/restore.ts',
+        'Still running: the guard itself and every Worker not listed above.',
+        'Nothing is restored automatically, not even at the next billing period. Restore: bun apps/budget-guard/scripts/restore.ts',
+        '',
+        'Restore record (backup copy):',
+        (restoreRecord ?? '(none)').slice(0, 20_000),
       ],
       now,
     );

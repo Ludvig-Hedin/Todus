@@ -1,37 +1,57 @@
-// Which Workers enforcement may ever touch. Reviewed by hand; see README.md "Protected Workers".
+// Shutdown priorities for every Worker on the account. Reviewed by hand; see README.md.
 //
-// Owner decision, 2026-10-24: monitoring must never shut down production. Enforcement acts only
-// on Workers that are explicitly allowlisted AND not protected. The allowlist is empty until the
-// owner approves one. A protected Worker is never touched, even if it is also allowlisted.
+// Owner decision, 2026-10-24 (cost firewall): financial safety comes before availability. Lower
+// priorities are cut first. Any Worker not listed here counts as priority 1 and is flagged, so
+// a new deployment can never sit outside the policy. The guard itself is never cut.
 
-/** Exact names that are always protected. */
-export const PROTECTED_WORKERS = new Set([
-  'todus-production',
-  'todus-server-v1-production',
-  'todus-server-v1-staging',
-  'todus-server-v1',
-  'todus',
+export type Priority = 1 | 2 | 3 | 4;
+
+/** Priority 1: experiments and games. */
+const P1 = [
+  'air-hockey',
+  'bolt',
+  'chess',
+  'color-clash',
+  'gravity-arena',
+  'hangd',
+  'hoop-rush',
+  'ludo',
+  'mind-games',
+  'ox',
+  'ritkaos',
+  'salvo',
+  'table-tennis',
   'zero',
-  'sajt-status',
-  'weblab-publisher',
-  'todus-budget-guard',
-  'ludvig-games',
-  'skills-ludvighedin',
-  'little-links',
+];
+
+/** Priority 2: non-essential infrastructure. */
+const P2 = ['ludvig-games', 'little-links', 'skills-ludvighedin'];
+
+/** Priority 3: important applications. Cut last, but cut in a real emergency. */
+const P3 = ['todus', 'todus-production', 'todus-server-v1', 'todus-server-v1-production', 'todus-server-v1-staging', 'weblab-publisher'];
+
+const REGISTERED = new Map<string, Priority>([
+  ...P1.map((n) => [n, 1 as Priority] as const),
+  ...P2.map((n) => [n, 2 as Priority] as const),
+  ...P3.map((n) => [n, 3 as Priority] as const),
 ]);
 
-/**
- * Name prefixes that are always protected: every Todus service (product, auth, billing, email
- * processing, the guard itself and any copy of it) and every Weblab service (publishing).
- */
-export const PROTECTED_PREFIXES = ['todus', 'weblab', 'sajt', 'zero'];
+/** The guard and any copy of it. Never cut by enforcement. */
+export const isGuard = (name: string) => name.startsWith('todus-budget-guard');
 
-export function isProtected(name: string, extra: string[] = []): boolean {
-  const n = name.trim().toLowerCase();
-  if (!n) return true;
-  if (PROTECTED_WORKERS.has(n) || extra.includes(n)) return true;
-  return PROTECTED_PREFIXES.some((p) => n.startsWith(p));
+export interface WorkerPolicy {
+  priority: Priority;
+  /** False when the name is not in this file. Treated as priority 1 and reported. */
+  registered: boolean;
 }
+
+export function policyFor(name: string): WorkerPolicy {
+  if (isGuard(name)) return { priority: 4, registered: true };
+  const p = REGISTERED.get(name);
+  return p ? { priority: p, registered: true } : { priority: 1, registered: false };
+}
+
+export const registeredWorkers = () => [...REGISTERED.entries()].map(([name, priority]) => ({ name, priority }));
 
 export const parseList = (value: string | undefined): string[] =>
   (value ?? '')
@@ -39,16 +59,12 @@ export const parseList = (value: string | undefined): string[] =>
     .map((x) => x.trim().toLowerCase())
     .filter(Boolean);
 
-export interface Targets {
-  /** Allowlisted and not protected. The only Workers enforcement may touch. */
-  eligible: string[];
-  /** Allowlisted by mistake but protected; reported, never touched. */
-  refused: string[];
-}
-
-export function resolveTargets(allowlist: string[], extraProtected: string[] = []): Targets {
-  const eligible: string[] = [];
-  const refused: string[] = [];
-  for (const name of new Set(allowlist)) (isProtected(name, extraProtected) ? refused : eligible).push(name);
-  return { eligible: eligible.sort(), refused: refused.sort() };
-}
+/**
+ * Native per-invocation limits, chosen from 7 days of real CPU use (2026-10-24): games peak at
+ * about 220 ms and the Todus server at 433 ms. Each limit leaves 4-20x headroom.
+ */
+export const LIMITS_BY_PRIORITY: Record<1 | 2 | 3, { cpu_ms: number; subrequests?: number }> = {
+  1: { cpu_ms: 1000, subrequests: 100 },
+  2: { cpu_ms: 1000, subrequests: 200 },
+  3: { cpu_ms: 10000 },
+};

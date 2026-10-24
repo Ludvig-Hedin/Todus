@@ -6,18 +6,20 @@ import { stubSource } from '../src/stub';
 const config = new Function(`return (${readFileSync(join(import.meta.dir, '../wrangler.jsonc'), 'utf8')})`)();
 
 describe('wrangler config', () => {
-  test('the real guard only monitors, has no public URL and runs every 15 minutes', () => {
-    expect(config.vars.ENFORCEMENT).toBe('off');
-    expect(config.vars.ENFORCEMENT_ALLOWLIST).toBe('');
-    expect(config.vars.ENFORCEMENT_STUB).toBe('off');
-    expect(config.vars.PLAN).toBe('free');
+  test('the real guard has no public URL, no test switches, and runs every 5 minutes on Paid', () => {
+    expect(config.vars.PLAN).toBe('paid');
+    expect(config.vars.FIXED_MONTHLY_USD).toBe('5');
+    expect(config.vars.SCOPE_ONLY).toBeUndefined();
+    expect(config.vars.ALLOW_TEST_OVERRIDES).toBeUndefined();
     expect(config.workers_dev).toBe(false);
     expect(config.preview_urls).toBe(false);
-    expect(config.triggers.crons).toEqual(['*/15 * * * *']);
+    expect(config.triggers.crons).toEqual(['*/5 * * * *']);
+    expect(config.limits.cpu_ms).toBeGreaterThan(0);
   });
 
   test('the test guard can only reach the canary', () => {
-    expect(config.env.test.vars.ENFORCEMENT_ALLOWLIST).toBe('budget-guard-canary');
+    expect(config.env.test.vars.SCOPE_ONLY).toBe('budget-guard-canary');
+    expect(config.env.test.kv_namespaces[0].id).not.toBe(config.kv_namespaces[0].id);
   });
 });
 

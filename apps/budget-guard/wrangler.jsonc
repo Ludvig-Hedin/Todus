@@ -1,5 +1,6 @@
-// Cloudflare budget guard. See README.md. The top level is the real guard: monitoring only.
-// `env.test` is a short-lived copy that proves enforcement and restore against the canary only.
+// Cloudflare budget guard and cost firewall. See README.md.
+// The top level is the real guard. `env.test` is a short-lived copy that proves enforcement and
+// restore against the throwaway `budget-guard-canary` Worker only.
 {
   "$schema": "../server/node_modules/wrangler/config-schema.json",
   "name": "todus-budget-guard",
@@ -8,17 +9,23 @@
   // No public URL at all: the guard is cron-only.
   "workers_dev": false,
   "preview_urls": false,
-  "triggers": { "crons": ["*/15 * * * *"] },
+  // Every 5 minutes: on Workers Paid this costs well under a cent a month and halves the time a
+  // runaway can run before it is seen.
+  "triggers": { "crons": ["*/5 * * * *"] },
+  // The guard's own runaway protection.
+  "limits": { "cpu_ms": 2000, "subrequests": 1000 },
   "kv_namespaces": [{ "binding": "STATE", "id": "4b0c88cdf5354e52a3f9599392b83608" }],
   "vars": {
     "ACCOUNT_ID": "7e953f5245e669d7d7045be1b97ea295",
     "ALERT_FROM": "budget-guard@ludvighedin.com",
     "ALERT_TO": "ludvighedin15@gmail.com",
-    "PLAN": "free",
-    // Owner decision 2026-10-24: watch and alert only. Enforcement, the allowlist and the stub
-    // swap each need the owner's explicit approval before they change.
+    // Workers Paid bought 2026-10-24; the billing period is assumed to start on the 24th.
+    "PLAN": "paid",
+    "FIXED_MONTHLY_USD": "5",
+    "BILLING_ANCHOR_DAY": "24",
+    "REQUEST_BUDGET": "800",
+    // Enforcement and the code swap each need the owner's explicit approval to turn on.
     "ENFORCEMENT": "off",
-    "ENFORCEMENT_ALLOWLIST": "",
     "ENFORCEMENT_STUB": "off"
   },
   // Free Email Routing binding; only verified addresses can receive.
@@ -30,15 +37,20 @@
       "workers_dev": false,
       "preview_urls": false,
       "triggers": { "crons": ["* * * * *"] },
+      "limits": { "cpu_ms": 2000, "subrequests": 1000 },
       "kv_namespaces": [{ "binding": "STATE", "id": "225db1486d444278814252e77dc465ec" }],
       "vars": {
         "ACCOUNT_ID": "7e953f5245e669d7d7045be1b97ea295",
         "ALERT_FROM": "budget-guard@ludvighedin.com",
         "ALERT_TO": "ludvighedin15@gmail.com",
-        "PLAN": "free",
+        "PLAN": "paid",
+        "FIXED_MONTHLY_USD": "5",
+        "BILLING_ANCHOR_DAY": "24",
+        "REQUEST_BUDGET": "800",
         "ENFORCEMENT": "on",
-        "ENFORCEMENT_ALLOWLIST": "budget-guard-canary",
-        "ENFORCEMENT_STUB": "on"
+        "ENFORCEMENT_STUB": "on",
+        "SCOPE_ONLY": "budget-guard-canary",
+        "ALLOW_TEST_OVERRIDES": "on"
       },
       "send_email": [{ "name": "ALERT", "destination_address": "ludvighedin15@gmail.com" }],
       "observability": { "enabled": true }

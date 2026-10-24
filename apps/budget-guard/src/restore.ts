@@ -10,8 +10,10 @@ export interface RestoreResult {
   errors: string[];
 }
 
-export async function restoreAll(api: CloudflareApi, saved: SavedState): Promise<RestoreResult> {
+/** `only` limits the restore to these Workers (everything when omitted). */
+export async function restoreAll(api: CloudflareApi, saved: SavedState, only?: string[]): Promise<RestoreResult> {
   const a = api.accountId;
+  const wanted = (script: string) => !only || only.includes(script);
   const restored: string[] = [];
   const skipped: string[] = [];
   const errors: string[] = [];
@@ -34,21 +36,24 @@ export async function restoreAll(api: CloudflareApi, saved: SavedState): Promise
 
   // Real code first, then the ways in, so no request reaches the stub after the doors open.
   for (const [script, versions] of Object.entries(saved.versions)) {
+    if (!wanted(script)) continue;
     const current = await safe(`read deployment ${script}`, () =>
       api.call<any>('GET', `/accounts/${a}/workers/scripts/${script}/deployments`),
     );
     if (!current) continue;
     const live: any[] = current?.deployments?.[0]?.versions ?? [];
-    if (live.length === 1) {
+    // Redeploy the saved code only when everything live is the stub. Anything else means
+    // someone deployed since the cut; their newer code stays.
+    let allStub = live.length > 0;
+    for (const lv of live) {
       const v = await safe(`read version ${script}`, () =>
-        api.call<any>('GET', `/accounts/${a}/workers/scripts/${script}/versions/${live[0].version_id}`),
+        api.call<any>('GET', `/accounts/${a}/workers/scripts/${script}/versions/${lv.version_id}`),
       );
-      if (!v) continue;
-      // Someone redeployed since the cut: keep the newer real code.
-      if (v.annotations?.['workers/tag'] !== STUB_TAG) {
-        skipped.push(`code ${script}`);
-        continue;
-      }
+      if (!v || v.annotations?.['workers/tag'] !== STUB_TAG) allStub = false;
+    }
+    if (!allStub) {
+      skipped.push(`code ${script}`);
+      continue;
     }
     await step(`code ${script}`, () =>
       api.call('POST', `/accounts/${a}/workers/scripts/${script}/deployments`, {
@@ -64,6 +69,7 @@ export async function restoreAll(api: CloudflareApi, saved: SavedState): Promise
     if (attached) {
       const have = new Set(attached.map((d) => `${d.hostname}>${d.service}`));
       for (const d of saved.domains) {
+        if (!wanted(d.service)) continue;
         if (have.has(`${d.hostname}>${d.service}`)) {
           skipped.push(`domain ${d.hostname}`);
           continue;
@@ -75,6 +81,7 @@ export async function restoreAll(api: CloudflareApi, saved: SavedState): Promise
 
   const routesByZone = new Map<string, any[] | undefined>();
   for (const r of saved.routes) {
+    if (!wanted(r.script)) continue;
     if (!routesByZone.has(r.zoneId)) {
       routesByZone.set(r.zoneId, await safe(`list routes ${r.zoneId}`, () => api.list<any>(`/zones/${r.zoneId}/workers/routes`)));
     }
@@ -90,14 +97,21 @@ export async function restoreAll(api: CloudflareApi, saved: SavedState): Promise
   }
 
   for (const [script, flags] of Object.entries(saved.subdomains)) {
+    if (!wanted(script)) continue;
     await step(`workers.dev ${script}`, () => api.call('POST', `/accounts/${a}/workers/scripts/${script}/subdomain`, flags));
   }
   for (const [script, crons] of Object.entries(saved.schedules)) {
+    if (!wanted(script)) continue;
     await step(`crons ${script}`, () =>
       api.call('PUT', `/accounts/${a}/workers/scripts/${script}/schedules`, crons.map((cron) => ({ cron }))),
     );
   }
   for (const [queueId, name] of Object.entries(saved.queues)) {
+    if (only) {
+      const q0 = await safe(`read queue ${name}`, () => api.call<any>('GET', `/accounts/${a}/queues/${queueId}`));
+      const consumers: string[] = (q0?.consumers ?? []).map((c: any) => c.script ?? c.service).filter(Boolean);
+      if (!consumers.some(wanted)) continue;
+    }
     const q = await safe(`read queue ${name}`, () => api.call<any>('GET', `/accounts/${a}/queues/${queueId}`));
     if (!q) continue;
     // A queue that was never paused (the pause can fail) needs nothing.
@@ -106,7 +120,7 @@ export async function restoreAll(api: CloudflareApi, saved: SavedState): Promise
       continue;
     }
     await step(`queue ${name}`, () =>
-      api.call('PATCH', `/accounts/${a}/queues/${queueId}`, { queue_name: name, settings: { ...q.settings, delivery_paused: false } }),
+      api.call('PATCH', `/accounts/${a}/queues/${queueId}`, { settings: { delivery_paused: false } }),
     );
   }
   return { restored, skipped, errors };

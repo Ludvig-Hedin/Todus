@@ -1,7 +1,7 @@
 ---
 id: 0016
 title: "Re-attach status.snabbsajt.com to the sajt-status Worker"
-status: open
+status: done
 priority: P2
 area: infra
 source: "Budget guard incident restore, 2026-10-23"
@@ -18,3 +18,10 @@ status.snabbsajt.com does not exist on your account" (saved zone id
 - [ ] In that account, Workers & Pages → `sajt-status` → Settings → Domains → add
       `status.snabbsajt.com`, or tell an agent which account to use.
 - [ ] Open https://status.snabbsajt.com and confirm the status page loads (currently 404).
+
+2026-10-24: closed without re-attaching. The owner asked to remove the status app; it is no
+longer needed. The `sajt-status` Worker was deleted through the Cloudflare API (DELETE returned
+200, a later settings read returned 404). Its KV namespace `STATUS_KV` is kept; its D1 database
+was already gone (404). Cloudflare only served the stub as its code, so the real code could not
+be backed up; config and bindings (secrets redacted) are in
+`~/Programming/personal/mail-cf-backups/sajt-status-2026-10-24/`.

@@ -1,11 +1,11 @@
 // Monitoring: turns a usage snapshot into findings and decides which alerts to send.
 // Pure functions, no I/O. Nothing here can change anything on the Cloudflare account.
 
-import { overageUsd, type MeterKey, type Snapshot } from './meters';
+import type { MeterKey, Snapshot } from './meters';
 import { allowances, type Allowance, type AllowanceKey, type Plan } from './plan';
 
-/** Ordered from quiet to loud. `enforce` is only ever reached by meters that bill. */
-export const LEVELS = ['ok', 'info', 'warning', 'critical', 'enforce'] as const;
+/** Ordered from quiet to loud. Dollar stages and enforcement live in firewall.ts. */
+export const LEVELS = ['ok', 'info', 'warning', 'critical'] as const;
 export type Level = (typeof LEVELS)[number];
 export const rank = (level: Level) => LEVELS.indexOf(level);
 
@@ -13,24 +13,17 @@ export interface Thresholds {
   info: number;
   warning: number;
   critical: number;
-  /** Enforcement eligibility. Applies to billable meters only. */
-  enforce: number;
-  /** Estimated charge above the plan, in USD, that counts as `enforce`. */
-  overageUsd: number;
 }
 
-export const DEFAULT_THRESHOLDS: Thresholds = {
-  info: 0.5,
-  warning: 0.75,
-  critical: 0.9,
-  enforce: 0.95,
-  overageUsd: 0.5,
-};
+export const DEFAULT_THRESHOLDS: Thresholds = { info: 0.5, warning: 0.75, critical: 0.9 };
+
+/** A reported meter counts as recovered only below this share, so it cannot flap at 50%. */
+export const RECOVER_BELOW = 0.4;
 
 export interface Finding {
-  key: AllowanceKey | 'overage_usd';
+  key: AllowanceKey;
   label: string;
-  window: Allowance['window'] | 'money';
+  window: Allowance['window'];
   billable: boolean;
   value: number;
   limit: number;
@@ -38,21 +31,19 @@ export interface Finding {
   /** Daily meters only: where today ends at the current hourly rate. */
   projectedFraction?: number;
   level: Level;
+  /** True when only the end-of-day projection raised the level. */
+  projectedOnly?: boolean;
 }
 
 export interface Assessment {
   at: string;
   plan: Plan;
   findings: Finding[];
-  overageUsd: number;
   /** Highest level over all findings. */
   level: Level;
-  /** Findings at `enforce` level. Empty means enforcement may not run. */
-  enforceReasons: string[];
 }
 
-function levelOf(fraction: number, t: Thresholds, billable: boolean): Level {
-  if (billable && fraction >= t.enforce) return 'enforce';
+function levelOf(fraction: number, t: Thresholds): Level {
   if (fraction >= t.critical) return 'critical';
   if (fraction >= t.warning) return 'warning';
   if (fraction >= t.info) return 'info';
@@ -93,40 +84,25 @@ export function assess(snapshot: Snapshot, plan: Plan, t: Thresholds = DEFAULT_T
       hourValue = valid(snapshot.hour[key as MeterKey], `${key} hour`);
     }
     const fraction = value / a.limit;
-    let level = levelOf(fraction, t, a.billable);
+    let level = levelOf(fraction, t);
     let projectedFraction: number | undefined;
+    let projectedOnly = false;
     if (a.window === 'day' && snapshot.hourSpan > 0) {
       const rate = hourValue / snapshot.hourSpan;
       projectedFraction = (value + rate * hoursLeftToday(now)) / a.limit;
       // A projection can raise a quiet meter to a warning, never to critical or enforce:
       // it is an estimate, and acting on estimates is how the old guard went wrong.
-      if (projectedFraction >= 1 && rank(level) < rank('warning')) level = 'warning';
+      if (projectedFraction >= 1 && rank(level) < rank('warning')) {
+        level = 'warning';
+        projectedOnly = true;
+      }
     }
-    findings.push({ key, label: a.label, window: a.window, billable: a.billable, value, limit: a.limit, fraction, projectedFraction, level });
+    findings.push({ key, label: a.label, window: a.window, billable: a.billable, value, limit: a.limit, fraction, projectedFraction, level, projectedOnly });
   }
-
-  const billableKeys = new Set(Object.entries(table).filter(([, a]) => a.billable).map(([k]) => k));
-  const overage = overageUsd(snapshot, (k) => billableKeys.has(k), plan === 'paid');
-  if (!Number.isFinite(overage)) throw new Error('estimated overage is not a number');
-  const overageFraction = overage / t.overageUsd;
-  findings.push({
-    key: 'overage_usd',
-    label: 'Estimated charge above the plan (USD)',
-    window: 'money',
-    billable: true,
-    value: overage,
-    limit: t.overageUsd,
-    fraction: overageFraction,
-    // Any estimated charge is worth a warning; reaching the limit makes enforcement eligible.
-    level: overage >= t.overageUsd ? 'enforce' : overage > 0 ? 'warning' : 'ok',
-  });
 
   let level: Level = 'ok';
   for (const f of findings) if (rank(f.level) > rank(level)) level = f.level;
-  const enforceReasons = findings
-    .filter((f) => f.level === 'enforce')
-    .map((f) => `${f.label}: ${pct(f.fraction)} of ${f.window === 'money' ? 'the limit' : 'the free amount'}`);
-  return { at: snapshot.at, plan, findings, overageUsd: overage, level, enforceReasons };
+  return { at: snapshot.at, plan, findings, level };
 }
 
 export const pct = (fraction: number) => `${(fraction * 100).toFixed(1)}%`;
@@ -138,6 +114,8 @@ export interface AlertMemory {
   /** Highest level the owner was told about for this meter, and when. */
   notifiedLevel: Level;
   notifiedAt: string;
+  /** Set when the alert came from the projection only; such alerts get no recovery notice. */
+  projectedOnly?: boolean;
 }
 
 export interface AlertPlan {
@@ -164,13 +142,24 @@ export function planAlerts(assessment: Assessment, memory: Record<string, AlertM
   for (const f of assessment.findings) {
     const prev = memory[f.key];
     if (rank(f.level) < rank('info')) {
-      if (prev) recovered.push(f.label);
+      if (!prev) continue;
+      // Between RECOVER_BELOW and info: keep the memory, say nothing.
+      if (f.fraction >= RECOVER_BELOW && !prev.projectedOnly) {
+        next[f.key] = prev;
+        continue;
+      }
+      // A projection-only warning that went quiet ends silently after its cooldown.
+      if (prev.projectedOnly) {
+        if (now.getTime() - Date.parse(prev.notifiedAt) < ALERT_COOLDOWN_MS) next[f.key] = prev;
+        continue;
+      }
+      recovered.push(f.label);
       continue;
     }
     const due = !prev || rank(f.level) > rank(prev.notifiedLevel) || now.getTime() - Date.parse(prev.notifiedAt) >= ALERT_COOLDOWN_MS;
     if (due) {
       raised.push(f);
-      next[f.key] = { notifiedLevel: f.level, notifiedAt: now.toISOString() };
+      next[f.key] = { notifiedLevel: f.level, notifiedAt: now.toISOString(), projectedOnly: f.projectedOnly || undefined };
     } else {
       // Keep the higher remembered level while it lasts, so a dip and return is not re-sent.
       next[f.key] = prev;
