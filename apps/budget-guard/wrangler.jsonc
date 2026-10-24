@@ -24,9 +24,9 @@
     "FIXED_MONTHLY_USD": "5",
     "BILLING_ANCHOR_DAY": "24",
     "REQUEST_BUDGET": "800",
-    // Enforcement and the code swap each need the owner's explicit approval to turn on.
-    "ENFORCEMENT": "off",
-    "ENFORCEMENT_STUB": "off"
+    // Owner approved both in chat on 2026-10-24, after reviewing the staged policy.
+    "ENFORCEMENT": "on",
+    "ENFORCEMENT_STUB": "on"
   },
   // Free Email Routing binding; only verified addresses can receive.
   "send_email": [{ "name": "ALERT", "destination_address": "ludvighedin15@gmail.com" }],

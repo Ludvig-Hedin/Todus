@@ -41,3 +41,7 @@ the enforcement lock was never released (blocking the next 10 minutes), and the 
 failed on an empty API response. The security review's two points are fixed: a test copy
 without a scope refuses to act, and traffic alone only pauses an important app's background
 jobs. 95 tests pass.
+
+Owner approved enforcement including the code swap in chat on 2026-10-24; deployed as version
+df2587f2. Its first enforcing run read $5.00, cut nothing, and todus.app, api.todus.app,
+skills and games all answered 200.

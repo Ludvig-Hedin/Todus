@@ -23,10 +23,10 @@ API is not readable with the available token. See "What can still go over $25".
 | 1. Runaway limits | Queue consumers: max 3 retries, 30 s retry delay, max 10 concurrent | Cloudflare API + `apps/server/wrangler.jsonc` | Live on all 3 production queues |
 | 1. Runaway limits | Server CPU cap 10 s (observed max 433 ms) | `apps/server/wrangler.jsonc` | In config; takes effect at the next server deploy |
 | 1. Runaway limits | AI provider spend guard in the server (`AISpendGuard`) | `apps/server` | Existing |
-| 2. Service budgets | Overage budget per service (USD per period, `firewall.ts`) | guard | Live, alert only until enforcement is on |
+| 2. Service budgets | Overage budget per service (USD per period, `firewall.ts`) | guard | Live, cuts the driving Worker |
 | 3. Anomalies | Worker requests ≥ 50,000/h and ≥ 20× its 14-day baseline, with ≥ $2 projected | guard | Live, alert only |
-| 4. Dollar stages | $10 / $15 / $18 / $20 / $22 / $25, plus one-hour projection | guard | Live, alert only |
-| 5. Emergency shutdown | Background → traffic → code swap, by priority | guard | **Implemented, OFF** |
+| 4. Dollar stages | $10 / $15 / $18 / $20 / $22 / $25, plus one-hour projection | guard | Live, cuts on |
+| 5. Emergency shutdown | Background → traffic → code swap, by priority | guard | **ON** (owner approved 2026-10-24, code swap included) |
 | Independent watchdog | Mac launchd job; heartbeat check, own estimate, macOS notifications | `scripts/watchdog.ts` | Installed, notify only |
 
 ### Service budgets (overage above included amounts, per period)
@@ -114,8 +114,8 @@ apps/budget-guard/scripts/install-watchdog.sh         # (re)install the launchd 
 cd apps/budget-guard && npx wrangler deploy --env=""  # deploy the guard
 ```
 
-Turning enforcement on (owner approval): set `ENFORCEMENT` to `"on"` in `wrangler.jsonc` and
-deploy. The code swap additionally needs `ENFORCEMENT_STUB` `"on"`.
+Enforcement and the code swap are on (owner approval in chat, 2026-10-24). To pause them, set
+`ENFORCEMENT` (or only `ENFORCEMENT_STUB`) to `"off"` in `wrangler.jsonc` and deploy.
 
 `env.test` plus `canary/` prove the whole chain on the throwaway `budget-guard-canary` Worker:
 `SCOPE_ONLY` limits every cut to it, and `overrides.forceUsd` (honoured only there) fakes a bill.
@@ -127,7 +127,6 @@ Delete both after a test.
   of 100,000 requests a second costs about $110 an hour in requests alone, so tens of dollars can
   accrue before a cut lands. Only a native zone rate-limit rule or Cloudflare's own DDoS
   mitigation acts faster.
-- **Enforcement is off** until the owner approves it. Until then the guard only emails.
 - **18 Workers refuse settings edits** because the 2026-10-23 stub is their newest uploaded
   version. They run with Cloudflare's default 30 s CPU limit until redeployed from source.
 - **R2 S3 API and dashboard access** bypass Workers; no Worker cut stops them. Storage keeps
