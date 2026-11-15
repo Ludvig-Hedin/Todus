@@ -28,11 +28,46 @@ export interface Inventory {
   workers: Record<string, WorkerInfo>;
   /** Problems found while building; the inventory is still usable. */
   errors: string[];
+  /**
+   * Script names usage analytics reported that the account's script list did not contain when
+   * this was built (Pages Functions, deleted Workers). They never trigger another early rebuild.
+   */
+  notScripts?: string[];
 }
 
 export const INVENTORY_MAX_AGE_MS = 24 * 3_600_000;
+/** Shortest gap between early rebuilds caused by a Worker the inventory does not know yet. */
+export const INVENTORY_MIN_REFRESH_MS = 3_600_000;
 
-export async function buildInventory(api: CloudflareApi, now: Date): Promise<Inventory> {
+/**
+ * Scripts that usage analytics shows doing work but the inventory has never seen. Until the
+ * inventory knows a Worker it can be neither classified nor cut, so a new deployment would sit
+ * outside the policy for up to a day.
+ */
+export function unknownScripts(inv: Inventory, seen: string[]): string[] {
+  const skip = new Set(inv.notScripts ?? []);
+  return [...new Set(seen)].filter((n) => n && !inv.workers[n] && !skip.has(n)).sort();
+}
+
+/** True when an early rebuild is due: an unknown Worker is active and the last build is old enough. */
+export function needsEarlyRebuild(inv: Inventory, seen: string[], now: Date): boolean {
+  return unknownScripts(inv, seen).length > 0 && now.getTime() - Date.parse(inv.builtAt) >= INVENTORY_MIN_REFRESH_MS;
+}
+
+/**
+ * Re-applies the current policy to a cached inventory. Priorities live in code, so a deployed
+ * policy change must apply at once, not at the next daily rebuild. No API calls.
+ */
+export function withCurrentPolicy(inv: Inventory): Inventory {
+  const workers: Record<string, WorkerInfo> = {};
+  for (const [name, w] of Object.entries(inv.workers)) {
+    const p = policyFor(name);
+    workers[name] = { ...w, priority: p.priority, registered: p.registered };
+  }
+  return { ...inv, workers };
+}
+
+export async function buildInventory(api: CloudflareApi, now: Date, seen: string[] = []): Promise<Inventory> {
   const a = api.accountId;
   const errors: string[] = [];
   const safe = async <T>(what: string, fn: () => Promise<T>): Promise<T | undefined> => {
@@ -88,7 +123,8 @@ export async function buildInventory(api: CloudflareApi, now: Date): Promise<Inv
     }
     workers[name] = info;
   }
-  return { builtAt: now.toISOString(), workers, errors };
+  const notScripts = [...new Set(seen)].filter((n) => n && !workers[n]).sort();
+  return { builtAt: now.toISOString(), workers, errors, ...(notScripts.length ? { notScripts } : {}) };
 }
 
 export interface InventoryFindings {

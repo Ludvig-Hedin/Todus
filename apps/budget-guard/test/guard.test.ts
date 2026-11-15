@@ -26,7 +26,7 @@ import {
   type MonitorState,
 } from '../src/index';
 import { restoreAll } from '../src/restore';
-import { fakeCloudflare, GAME, hourRow, MemoryKV, quietUsage, SERVER, type Mode } from './fake';
+import { fakeCloudflare, GAME, hourRow, MemoryKV, quietUsage, row, SERVER, type Mode } from './fake';
 
 const NOW = new Date('2026-10-30T12:05:00Z');
 const later = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
@@ -434,3 +434,106 @@ describe('restore', () => {
 });
 
 void (null as unknown as MonitorState);
+
+describe('status Workers and unclassified Workers', () => {
+  const STORAGE = '8pixel-status-storage';
+  const REVIEW = '8pixel-status-storage-review';
+  /** The fake account plus the 8pixel status store and its rehearsal copy, both SQLite Durable Objects. */
+  function withStatus(usd: number) {
+    const cf = fakeCloudflare(usage(usd));
+    for (const name of [STORAGE, REVIEW]) {
+      cf.world.scripts.push(name);
+      cf.world.deployed[name] = { id: `v-${name}`, stub: false };
+      cf.world.subdomain[name] = { enabled: true, previews_enabled: false };
+      cf.world.namespaces.push({ id: `ns-${name}`, script: name, class: 'StatusData' });
+    }
+    return cf;
+  }
+  const touched = (calls: string[], name: string) => mutations(calls).filter((c) => c.includes(`/${name}/`) || c.endsWith(`/${name}`));
+
+  test('$18: the rehearsal copy goes offline, the live status store keeps serving', async () => {
+    const cf = withStatus(18.5);
+    await confirmRuns(enforcing({ ENFORCEMENT_STUB: 'on' }), cf.fetchFn);
+    expect(cf.world.subdomain[REVIEW]).toEqual({ enabled: false, previews_enabled: false });
+    expect(cf.world.subdomain[STORAGE]).toEqual({ enabled: true, previews_enabled: false });
+    expect(touched(cf.calls, STORAGE)).toEqual([]);
+  });
+
+  test('$20: the rehearsal copy is swapped out with its data class kept; the live store is untouched', async () => {
+    const cf = withStatus(20.5);
+    await confirmRuns(enforcing({ ENFORCEMENT_STUB: 'on' }), cf.fetchFn);
+    const review = cf.world.uploads.find((u) => u.startsWith(`${REVIEW}:`));
+    expect(review).toContain('export class StatusData extends DurableObject');
+    expect(cf.world.uploads.some((u) => u.startsWith(`${STORAGE}:`))).toBe(false);
+    expect(cf.world.subdomain[STORAGE].enabled).toBe(true);
+    expect(touched(cf.calls, STORAGE)).toEqual([]);
+  });
+
+  test('$25: the live store stops last, keeps its data class, and the owner restore brings it back', async () => {
+    const cf = withStatus(25.5);
+    const env = enforcing({ ENFORCEMENT_STUB: 'on' });
+    await confirmRuns(env, cf.fetchFn);
+    expect(cf.world.uploads.find((u) => u.startsWith(`${STORAGE}:`))).toContain('export class StatusData extends DurableObject');
+    expect(cf.world.deployed['todus-budget-guard'].stub).toBe(false);
+    const saved = JSON.parse(env.STATE.data.get(SAVED_KEY)!);
+    const result = await restoreAll(new CloudflareApi(cf.fetchFn, 't', 'acc', 1000), saved, [STORAGE]);
+    expect(result.errors).toEqual([]);
+    expect(cf.world.deployed[STORAGE]).toEqual({ id: `v-${STORAGE}`, stub: false });
+    expect(cf.world.subdomain[STORAGE]).toEqual({ enabled: true, previews_enabled: false });
+    expect(cf.world.deployed[REVIEW].stub).toBe(true);
+  });
+
+  test('a Worker deployed after the daily inventory is picked up within the hour and labelled in emails', async () => {
+    let deployed = false;
+    const cf = fakeCloudflare(() => ({
+      ...usage(18.5)(),
+      ...(deployed ? { wr: [row({ requests: 40, cpuTimeUs: 0 }, { scriptName: 'brand-new' })] } : {}),
+    }));
+    const env = enforcing();
+    await confirmRuns(env, cf.fetchFn);
+    const lists = () => cf.calls.filter((c) => c === 'GET /accounts/acc/workers/scripts').length;
+    expect(lists()).toBe(1);
+
+    cf.world.scripts.push('brand-new');
+    cf.world.subdomain['brand-new'] = { enabled: true, previews_enabled: false };
+    deployed = true;
+    await run(env, cf.fetchFn, later(10));
+    expect(lists()).toBe(1);
+    expect(cf.world.subdomain['brand-new'].enabled).toBe(true);
+
+    sent.length = 0;
+    await run(env, cf.fetchFn, later(60));
+    expect(lists()).toBe(2);
+    expect(cf.world.subdomain['brand-new']).toEqual({ enabled: false, previews_enabled: false });
+    expect(subjects()).toContain('Budget guard: Workers outside the shutdown policy');
+    expect(sent.some((m) => m.raw.includes('cut on the default priority 1: brand-new'))).toBe(true);
+
+    await run(env, cf.fetchFn, later(65));
+    await run(env, cf.fetchFn, later(130));
+    expect(lists()).toBe(2);
+  });
+
+  test('a script name that is not a Worker (e.g. Pages) never causes extra rebuilds', async () => {
+    const cf = fakeCloudflare(() => ({ ...usage()(), wr: [row({ requests: 40, cpuTimeUs: 0 }, { scriptName: 'pages-thing' })] }));
+    const env = makeEnv();
+    await run(env, cf.fetchFn);
+    const lists = () => cf.calls.filter((c) => c === 'GET /accounts/acc/workers/scripts').length;
+    for (let i = 1; i <= 6; i++) await run(env, cf.fetchFn, later(i * 60));
+    expect(lists()).toBe(1);
+    expect(JSON.parse(env.STATE.data.get(INVENTORY_KEY)!).notScripts).toEqual(['pages-thing']);
+  });
+
+  test('a cached inventory from before a policy change is re-classified without a rebuild', async () => {
+    const cf = withStatus(5);
+    const env = makeEnv();
+    await run(env, cf.fetchFn);
+    const inv = JSON.parse(env.STATE.data.get(INVENTORY_KEY)!);
+    inv.workers[STORAGE] = { ...inv.workers[STORAGE], priority: 1, registered: false };
+    env.STATE.data.set(INVENTORY_KEY, JSON.stringify(inv));
+    const calls = cf.calls.length;
+    sent.length = 0;
+    await run(env, cf.fetchFn, later(5));
+    expect(cf.calls.length).toBe(calls);
+    expect(subjects()).not.toContain('Budget guard: Workers outside the shutdown policy');
+  });
+});

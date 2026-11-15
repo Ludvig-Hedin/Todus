@@ -21,10 +21,10 @@ import {
   type StageIndex,
   type Trackers,
 } from './firewall';
-import { buildInventory, INVENTORY_MAX_AGE_MS, inventoryFindings, type Inventory } from './inventory';
+import { buildInventory, INVENTORY_MAX_AGE_MS, inventoryFindings, needsEarlyRebuild, unknownScripts, withCurrentPolicy, type Inventory } from './inventory';
 import { assess, DEFAULT_THRESHOLDS, pct, planAlerts, rank, type AlertMemory, type Assessment, type Level, type Thresholds } from './monitor';
 import { parsePlan } from './plan';
-import { parseList } from './policy';
+import { parseList, policyFor, UNCLASSIFIED_PRIORITY } from './policy';
 import { readAll, type ReadOptions } from './usage';
 
 export interface KV {
@@ -276,13 +276,22 @@ const volatile = (s: MonitorState) =>
     trackers: { ...s.trackers, last: s.trackers.last ? { ...s.trackers.last, at: undefined, stage: undefined, velocityStage: undefined } : undefined },
   });
 
-async function loadInventory(env: Env, fetchFn: typeof fetch, now: Date): Promise<Inventory | null> {
-  const { value } = await readJson<Inventory>(env.STATE, INVENTORY_KEY);
-  if (value && now.getTime() - Date.parse(value.builtAt) < INVENTORY_MAX_AGE_MS) return value;
+/**
+ * The cached inventory, rebuilt once a day, or early (at most hourly) when usage analytics shows a
+ * Worker it does not know yet. `seen` is the script names from this run's analytics, already
+ * fetched, so the early check costs no API call.
+ */
+async function loadInventory(env: Env, fetchFn: typeof fetch, now: Date, seen: string[] = []): Promise<Inventory | null> {
+  const stored = (await readJson<Inventory>(env.STATE, INVENTORY_KEY)).value;
+  const value = stored && stored.workers && stored.builtAt ? withCurrentPolicy(stored) : null;
+  const fresh = value && now.getTime() - Date.parse(value.builtAt) < INVENTORY_MAX_AGE_MS;
+  const early = value && fresh && needsEarlyRebuild(value, seen, now);
+  if (value && fresh && !early) return value;
+  if (early && value) log('inventory-early-rebuild', { unknown: unknownScripts(value, seen) });
   try {
-    const inv = await buildInventory(new CloudflareApi(fetchFn, env.CF_API_TOKEN, env.ACCOUNT_ID, budget(env)), now);
+    const inv = await buildInventory(new CloudflareApi(fetchFn, env.CF_API_TOKEN, env.ACCOUNT_ID, budget(env)), now, seen);
     await env.STATE.put(INVENTORY_KEY, JSON.stringify(inv)).catch(() => undefined);
-    log('inventory', { workers: Object.keys(inv.workers).length, errors: inv.errors.length });
+    log('inventory', { workers: Object.keys(inv.workers).length, errors: inv.errors.length, notScripts: inv.notScripts?.length ?? 0 });
     return inv;
   } catch (error) {
     log('inventory-failed', { error: (error as Error).message });
@@ -333,7 +342,7 @@ export async function runCheck(env: Env, fetchFn: typeof fetch, now = new Date()
     }
     await notifyFindings(env, state, assessment, now);
 
-    const inventory = await loadInventory(env, fetchFn, now);
+    const inventory = await loadInventory(env, fetchFn, now, Object.keys(read.attribution.scripts));
     if (inventory) await notifyInventory(env, state, inventory, now);
     const approval = (await readJson<Approval>(env.STATE, APPROVAL_KEY)).value;
     let snapshot = read.snapshot;
@@ -445,12 +454,19 @@ async function notice(env: Env, state: MonitorState, key: string, subject: strin
 async function notifyInventory(env: Env, state: MonitorState, inv: Inventory, now: Date) {
   const f = inventoryFindings(inv);
   if (f.unregistered.length) {
+    // Every run, in the Worker log: free, and visible even while the daily email is on cooldown.
+    log('unclassified-workers', { workers: f.unregistered, priority: UNCLASSIFIED_PRIORITY });
     await notice(env, state, `unregistered:${f.unregistered.join(',')}`, 'Budget guard: Workers outside the shutdown policy', [
       `New or unknown Workers: ${f.unregistered.join(', ')}.`,
-      'They are treated as priority 1 (cut first). Add them to apps/budget-guard/src/policy.ts.',
+      `They are treated as priority ${UNCLASSIFIED_PRIORITY} (cut first). Classify them in apps/budget-guard/src/policy.ts,`,
+      'then check with: bun apps/budget-guard/scripts/check-policy.ts',
     ], now);
   }
 }
+
+/** "name (level)", marked when the Worker has no classification and is cut on the default. */
+const describeTarget = (worker: string, level: CutLevel) =>
+  policyFor(worker).classification === 'unclassified' ? `${worker} (${level}, unclassified: default priority ${UNCLASSIFIED_PRIORITY})` : `${worker} (${level})`;
 
 /** Stores the restore data merged with what is stored, keeps a history copy, and reads it back. */
 export async function persistVerified(kv: KV, saved: SavedState, now: Date): Promise<void> {
@@ -489,7 +505,9 @@ async function enforce(env: Env, fetchFn: typeof fetch, state: MonitorState, d: 
   const scope = parseList(env.SCOPE_ONLY);
   const targets: Record<string, CutLevel> = {};
   for (const [w, t] of Object.entries(d.targets)) if (scope.length === 0 || scope.includes(w)) targets[w] = t.level;
-  const planned = Object.entries(targets).map(([w, l]) => `${w} (${l})`);
+  const planned = Object.entries(targets).map(([w, l]) => describeTarget(w, l));
+  const unclassifiedTargets = Object.keys(targets).filter((w) => policyFor(w).classification === 'unclassified');
+  if (unclassifiedTargets.length) log('unclassified-targets', { workers: unclassifiedTargets, stage: STAGES[d.actingStage].name });
 
   // Stage notices: one per stage per period, sent BEFORE any cut so the owner hears first.
   const samePeriod = state.stageNotified && state.stageNotified.periodStart === d.estimate.periodStart;
@@ -585,6 +603,9 @@ async function enforce(env: Env, fetchFn: typeof fetch, state: MonitorState, d: 
         `Done this run: ${result.actions.join(', ') || 'nothing new'}`,
         ...(result.errors.length ? ['', 'Errors:', ...result.errors.map((e) => `- ${e}`)] : []),
         ...(result.aborted ? ['', 'Stopped early: restore data could not be stored, so nothing more was cut.'] : []),
+        ...(unclassifiedTargets.length
+          ? ['', `Not in the shutdown policy, so cut on the default priority ${UNCLASSIFIED_PRIORITY}: ${unclassifiedTargets.join(', ')}. Classify them in apps/budget-guard/src/policy.ts.`]
+          : []),
         '',
         'Still running: the guard itself and every Worker not listed above.',
         'Nothing is restored automatically, not even at the next billing period. Restore: bun apps/budget-guard/scripts/restore.ts',

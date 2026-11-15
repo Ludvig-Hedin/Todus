@@ -43,6 +43,7 @@ export function fakeCloudflare(usage: () => Record<string, unknown>, mode: Mode 
       [SERVER]: [{ type: 'd1', database_id: 'db-server' }, { type: 'kv_namespace', namespace_id: 'kv-server' }, { type: 'ai', name: 'AI' }],
       [GAME]: [{ type: 'd1', database_id: 'db-chess' }],
     } as Record<string, any[]>,
+    namespaces: [{ id: 'ns-chess', script: GAME, class: 'Room' }] as Array<{ id: string; script: string; class: string }>,
     uploads: [] as string[],
     patches: [] as string[],
   };
@@ -91,7 +92,7 @@ export function fakeCloudflare(usage: () => Record<string, unknown>, mode: Mode 
       if (method === 'PUT') world.schedules[m[1]] = JSON.parse(String(init?.body));
       return ok({ schedules: world.schedules[m[1]] ?? [] });
     }
-    if (path === '/accounts/acc/workers/durable_objects/namespaces') return ok([{ id: 'ns-chess', script: GAME, class: 'Room' }]);
+    if (path === '/accounts/acc/workers/durable_objects/namespaces') return ok(world.namespaces);
     if (path === '/accounts/acc/workflows') return ok([]);
     if ((m = path.match(/^\/accounts\/acc\/workers\/scripts\/([^/]+)\/deployments$/))) {
       if (method === 'POST') {

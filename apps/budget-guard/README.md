@@ -62,14 +62,42 @@ swapped only after its queues are paused, so messages are not used up by retries
 ## Priorities (`src/policy.ts`)
 
 1. Games and experiments: air-hockey, bolt, chess, color-clash, gravity-arena, hangd,
-   hoop-rush, ludo, mind-games, ox, ritkaos, salvo, table-tennis, zero.
+   hoop-rush, ludo, mind-games, ox, ritkaos, salvo, table-tennis, zero, and
+   8pixel-status-storage-review (the rehearsal copy from the 2026-11-14 status data migration;
+   nothing in production calls it).
 2. Non-essential: ludvig-games, little-links, skills-ludvighedin.
 3. Important: todus, todus-production, todus-server-v1, todus-server-v1-production,
-   todus-server-v1-staging, weblab-publisher.
-4. The guard. Never cut.
+   todus-server-v1-staging, weblab-publisher, 8pixel-status-storage (live data store of
+   status.8pixel.app), 8pixel-status-scheduler (that page's timer), runport-mail (Runport's
+   outgoing mail).
+4. The guard (`todus-budget-guard`, `todus-budget-guard-test`). Never cut.
 
-Any Worker not listed counts as priority 1 and triggers a daily email
-(currently: `8pixel-status-scheduler`).
+Classified 2026-11-15 from what each Worker does (source, bindings and callers), with the reason
+next to each entry in `policy.ts`. A cut never deletes data: the code swap keeps every Durable
+Object class, so the status store's SQLite data survives and restore redeploys the real code.
+
+**Unclassified Workers** count as priority 1, the cost-safe choice (owner decision 2026-10-24).
+That is never silent:
+
+- the inventory marks them `registered: false`, every run logs `unclassified-workers`, and a
+  daily email names them;
+- planned-cut and after-cut emails label them "unclassified: default priority 1";
+- a Worker deployed after the daily inventory is picked up within about an hour: when usage
+  analytics (already fetched each run) shows a script the inventory has never seen, the
+  inventory is rebuilt early, at most hourly. Names that turn out not to be Workers (Pages
+  Functions, deleted Workers) are remembered and never trigger another rebuild;
+- the priorities in a cached inventory are re-read from `policy.ts` on every run, so a deployed
+  classification applies at once, not at the next daily rebuild.
+
+Check coverage by hand (read-only, one list call; exits 1 on an unclassified Worker):
+
+```bash
+bun apps/budget-guard/scripts/check-policy.ts                  # needs a Wrangler login or CF_API_TOKEN
+bun apps/budget-guard/scripts/check-policy.ts --write-fixture  # also refresh test/fixtures/account-workers.json
+```
+
+`test/policy.test.ts` fails when a Worker in that snapshot is unclassified or a policy entry has
+left the account, and simulates every dollar stage on the real account list.
 
 ## Monitoring health is separate
 
@@ -106,8 +134,9 @@ archived under `archive/`, never deleted. Local backups: `~/Programming/personal
 ## Commands
 
 ```bash
-bun test --cwd apps/budget-guard                      # 95 tests, mocks only
+bun test --cwd=apps/budget-guard ./test/*.test.ts      # 114 tests, mocks only
 bun apps/budget-guard/scripts/report.ts               # estimate, drivers, inventory, enforcement
+bun apps/budget-guard/scripts/check-policy.ts         # every Worker classified? (read-only)
 bun apps/budget-guard/scripts/apply-limits.ts --apply # native limits where Cloudflare allows
 bun apps/budget-guard/scripts/watchdog.ts             # one watchdog check
 apps/budget-guard/scripts/install-watchdog.sh         # (re)install the launchd job
