@@ -84,15 +84,21 @@ describe('alert deduplication', () => {
     return assess(s, 'free');
   };
 
+  test('info level (half used, nothing wrong) is never emailed', () => {
+    const quiet = planAlerts(withKv(600), {}, at(0));
+    expect(quiet.raised).toEqual([]);
+    expect(quiet.next).toEqual({});
+  });
+
   test('first crossing alerts, the same level does not repeat within the cooldown', () => {
-    const first = planAlerts(withKv(600), {}, at(0));
+    const first = planAlerts(withKv(800), {}, at(0));
     expect(first.raised.map((f) => f.key)).toEqual(['kv_writes']);
-    const again = planAlerts(withKv(650), first.next, at(1));
+    const again = planAlerts(withKv(850), first.next, at(1));
     expect(again.raised).toEqual([]);
   });
 
   test('an escalation alerts at once', () => {
-    const first = planAlerts(withKv(600), {}, at(0));
+    const first = planAlerts(withKv(800), {}, at(0));
     const up = planAlerts(withKv(920), first.next, at(0.25));
     expect(up.raised[0].level).toBe('critical');
   });
@@ -128,11 +134,11 @@ describe('alert deduplication', () => {
     expect(sentCount).toBe(1);
   });
 
-  test('a reported meter dipping just under 50% is not called recovered', () => {
-    const first = planAlerts(withKv(600), {}, at(0));
+  test('a reported meter dipping under the warning level is not called recovered', () => {
+    const first = planAlerts(withKv(800), {}, at(0));
     const dip = planAlerts(withKv(450), first.next, at(1));
     expect(dip.recovered).toEqual([]);
-    const back = planAlerts(withKv(600), dip.next, at(2));
+    const back = planAlerts(withKv(800), dip.next, at(2));
     expect(back.raised).toEqual([]);
   });
 

@@ -17,8 +17,14 @@ export interface Thresholds {
 
 export const DEFAULT_THRESHOLDS: Thresholds = { info: 0.5, warning: 0.75, critical: 0.9 };
 
-/** A reported meter counts as recovered only below this share, so it cannot flap at 50%. */
+/** A reported meter counts as recovered only below this share, so it cannot flap. */
 export const RECOVER_BELOW = 0.4;
+
+/**
+ * Lowest level that is emailed. Owner decision 2026-11-28: no email when nothing is wrong, so
+ * `info` (half an allowance used) is only visible in the state and logs, never in the inbox.
+ */
+export const EMAIL_FROM: Level = 'warning';
 
 export interface Finding {
   key: AllowanceKey;
@@ -121,7 +127,7 @@ export interface AlertMemory {
 export interface AlertPlan {
   /** New or higher levels, and repeats after the cooldown. */
   raised: Finding[];
-  /** Meters that had been reported and are now back below the info level. */
+  /** Meters that had been reported and are now back below RECOVER_BELOW. Never emailed on their own. */
   recovered: string[];
   /** Memory to store after the email went out. */
   next: Record<string, AlertMemory>;
@@ -131,9 +137,9 @@ export interface AlertPlan {
 export const ALERT_COOLDOWN_MS = 24 * 3_600_000;
 
 /**
- * Decides which findings to email. Escalations go out at once, repeats wait for the cooldown,
- * and a meter that falls back below `info` after being reported gets one recovery line.
- * A daily quota that resets at 00:00 UTC therefore produces a recovery notice the next run.
+ * Decides which findings to email. Only `EMAIL_FROM` and above are emailed. Escalations go out at
+ * once, repeats wait for the cooldown. A reported meter that falls back below RECOVER_BELOW is
+ * listed in `recovered`; that line rides along with the next real alert, never in its own email.
  */
 export function planAlerts(assessment: Assessment, memory: Record<string, AlertMemory>, now: Date): AlertPlan {
   const raised: Finding[] = [];
@@ -141,9 +147,9 @@ export function planAlerts(assessment: Assessment, memory: Record<string, AlertM
   const next: Record<string, AlertMemory> = {};
   for (const f of assessment.findings) {
     const prev = memory[f.key];
-    if (rank(f.level) < rank('info')) {
+    if (rank(f.level) < rank(EMAIL_FROM)) {
       if (!prev) continue;
-      // Between RECOVER_BELOW and info: keep the memory, say nothing.
+      // Between RECOVER_BELOW and EMAIL_FROM: keep the memory, say nothing.
       if (f.fraction >= RECOVER_BELOW && !prev.projectedOnly) {
         next[f.key] = prev;
         continue;

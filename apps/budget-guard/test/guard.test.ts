@@ -505,7 +505,7 @@ describe('status Workers and unclassified Workers', () => {
     await run(env, cf.fetchFn, later(60));
     expect(lists()).toBe(2);
     expect(cf.world.subdomain['brand-new']).toEqual({ enabled: false, previews_enabled: false });
-    expect(subjects()).toContain('Budget guard: Workers outside the shutdown policy');
+    expect(subjects()).not.toContain('Budget guard: Workers outside the shutdown policy');
     expect(sent.some((m) => m.raw.includes('cut on the default priority 1: brand-new'))).toBe(true);
 
     await run(env, cf.fetchFn, later(65));

@@ -81,7 +81,6 @@ export const CRON_INTERVAL_MS = 5 * 60_000;
 /** State is rewritten at least this often; the external watchdog treats an older one as a dead guard. */
 export const HEARTBEAT_MS = 30 * 60_000;
 const LOCK_TTL_MS = 10 * 60_000;
-const FINDINGS_ALERT_COOLDOWN_MS = 24 * 3_600_000;
 
 export interface MonitorState {
   v: 3;
@@ -424,14 +423,14 @@ function onFailure(state: MonitorState, message: string, now: Date) {
 
 async function notifyFindings(env: Env, state: MonitorState, a: Assessment, now: Date) {
   const p = planAlerts(a, state.alerts, now);
-  if (p.raised.length === 0 && p.recovered.length === 0) {
+  // Owner decision 2026-11-28: no email when nothing is wrong. A recovery alone is logged, not sent.
+  if (p.raised.length === 0) {
+    if (p.recovered.length) log('usage-recovered', { meters: p.recovered });
     state.alerts = p.next;
     return;
   }
   const worst = p.raised.reduce<Level>((w, f) => (rank(f.level) > rank(w) ? f.level : w), 'ok');
-  const subject = p.raised.length
-    ? `Budget guard ${worst.toUpperCase()}: ${p.raised[0].label} at ${pct(p.raised[0].fraction)}`
-    : 'Budget guard: usage back to normal';
+  const subject = `Budget guard ${worst.toUpperCase()}: ${p.raised[0].label} at ${pct(p.raised[0].fraction)}`;
   const lines = [
     ...p.raised.map(
       (f) =>
@@ -445,22 +444,13 @@ async function notifyFindings(env: Env, state: MonitorState, a: Assessment, now:
   if (await sendAlert(env, state, subject, lines, now)) state.alerts = p.next;
 }
 
-async function notice(env: Env, state: MonitorState, key: string, subject: string, lines: string[], now: Date) {
-  const last = state.notices[key];
-  if (last && now.getTime() - Date.parse(last) < FINDINGS_ALERT_COOLDOWN_MS) return;
-  if (await sendAlert(env, state, subject, lines, now)) state.notices[key] = now.toISOString();
-}
-
-async function notifyInventory(env: Env, state: MonitorState, inv: Inventory, now: Date) {
+async function notifyInventory(_env: Env, _state: MonitorState, inv: Inventory, _now: Date) {
   const f = inventoryFindings(inv);
   if (f.unregistered.length) {
-    // Every run, in the Worker log: free, and visible even while the daily email is on cooldown.
+    // Owner decision 2026-11-28: a Worker missing from policy.ts is not a cost problem by itself, so
+    // it is no longer emailed. It stays visible here every run, in check-policy.ts, and in any
+    // cost or cut email, which labels it "unclassified".
     log('unclassified-workers', { workers: f.unregistered, priority: UNCLASSIFIED_PRIORITY });
-    await notice(env, state, `unregistered:${f.unregistered.join(',')}`, 'Budget guard: Workers outside the shutdown policy', [
-      `New or unknown Workers: ${f.unregistered.join(', ')}.`,
-      `They are treated as priority ${UNCLASSIFIED_PRIORITY} (cut first). Classify them in apps/budget-guard/src/policy.ts,`,
-      'then check with: bun apps/budget-guard/scripts/check-policy.ts',
-    ], now);
   }
 }
 

@@ -11,6 +11,10 @@ runs on the owner's Mac, outside Cloudflare.
 - A monitoring failure must never cause a shutdown. Missing data is never zero.
 - `sajt-status` (status.snabbsajt.com) was deleted on request; it was no longer needed.
 
+**Email only on a real problem** (owner decision 2026-11-28). Usage at the info level (half an
+included amount), "back to normal" recoveries and unclassified Workers are logged, not emailed.
+Emails go out from the warning level (75%), for cost stages, cuts, and the guard's own outages.
+
 **This is not a guarantee.** Cloudflare offers no hard spending cap (budget alerts are
 informational only). Every dollar figure here is an *estimate* from usage analytics: the billing
 API is not readable with the available token. See "What can still go over $25".
@@ -79,8 +83,9 @@ Object class, so the status store's SQLite data survives and restore redeploys t
 **Unclassified Workers** count as priority 1, the cost-safe choice (owner decision 2026-10-24).
 That is never silent:
 
-- the inventory marks them `registered: false`, every run logs `unclassified-workers`, and a
-  daily email names them;
+- the inventory marks them `registered: false` and every run logs `unclassified-workers`. They are
+  no longer emailed (owner decision 2026-11-28: no email when nothing is wrong); run
+  `check-policy.ts` below to see them;
 - planned-cut and after-cut emails label them "unclassified: default priority 1";
 - a Worker deployed after the daily inventory is picked up within about an hour: when usage
   analytics (already fetched each run) shows a script the inventory has never seen, the
