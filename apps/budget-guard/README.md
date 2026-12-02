@@ -17,6 +17,15 @@ sends nothing more until it falls back under 40% (a new day or billing period). 
 several steps sends one email. "Back to normal" is never emailed, and unclassified Workers are
 logged only. Cost stages, cuts and the guard's own outages still email.
 
+**Hard stop at 100%** (owner decision 2026-12-02). When a billable included amount is used up
+(actual usage, never a projection), the Workers that use that service are cut to `ingress`
+(traffic and background work off) after a second reading about 5 minutes later, whatever their
+priority. Recent users of the service are cut; for stored data with no recent use, every Worker
+bound to it. If it still drives cost after 2 hours, the cut escalates to `stub`. The guard is
+never cut. To run above 100% anyway, restore with `scripts/restore.ts`, which exempts the
+Workers for 6 hours. Example: R2 storage over 10 GB cuts `todus-server-v1-production` (the mail
+server, bucket `threads`).
+
 **This is not a guarantee.** Cloudflare offers no hard spending cap (budget alerts are
 informational only). Every dollar figure here is an *estimate* from usage analytics: the billing
 API is not readable with the available token. See "What can still go over $25".

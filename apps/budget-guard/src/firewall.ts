@@ -8,6 +8,7 @@
 import { CUT_RANK, type CutLevel } from './actions';
 import type { Inventory, WorkerInfo } from './inventory';
 import { costOf, METERS, SERVICE_OF, type Cost, type MeterKey, type Service, type Snapshot, type Usage } from './meters';
+import { assess } from './monitor';
 import type { Plan } from './plan';
 import type { Attribution } from './usage';
 
@@ -237,6 +238,53 @@ export interface Anomaly {
   projectedUsd: number;
 }
 
+export interface UsedUp {
+  key: string;
+  label: string;
+  service: Service;
+  fraction: number;
+  workers: string[];
+}
+
+/** Workers that use a service, from their bindings. Requests and CPU have no binding to go by. */
+const BOUND: Partial<Record<Service, (w: WorkerInfo) => boolean>> = {
+  r2: (w) => w.r2.length > 0,
+  kv: (w) => w.kv.length > 0,
+  d1: (w) => w.d1.length > 0,
+  durable_objects: (w) => w.doNamespaces.length > 0,
+  queues: (w) => w.queuesConsumed.length > 0,
+  workflows: (w) => w.workflows.length > 0,
+  ai: (w) => w.ai,
+  browser: (w) => w.browser,
+  vectorize: (w) => w.vectorize,
+};
+
+/**
+ * Hard stop at 100% (owner decision 2026-12-02): every billable included amount that is used up
+ * cuts the Workers that use that service. Recent users come first; when nothing used the service
+ * in the last hours (for example stored data), every Worker bound to it. Projections never count.
+ */
+export function usedUpMeters(snapshot: Snapshot, attribution: Attribution, inventory: Inventory, plan: Plan): UsedUp[] {
+  let findings;
+  try {
+    findings = assess(snapshot, plan).findings;
+  } catch {
+    return []; // a broken reading never causes a cut
+  }
+  const shares = serviceShares(usageByWorker(attribution, inventory), inventory);
+  const out: UsedUp[] = [];
+  for (const f of findings) {
+    if (!f.billable || !(f.fraction >= 1)) continue;
+    const service: Service = f.key === 'ai_neurons' ? 'ai' : SERVICE_OF[f.key as MeterKey];
+    let workers = Object.entries(shares[service] ?? {}).filter(([, x]) => x > 0).map(([w]) => w);
+    const bound = BOUND[service];
+    if (!workers.length && bound) workers = Object.values(inventory.workers).filter(bound).map((w) => w.name);
+    workers = workers.filter((w) => inventory.workers[w] && inventory.workers[w].priority !== 4).sort();
+    out.push({ key: f.key, label: f.label, service, fraction: f.fraction, workers });
+  }
+  return out;
+}
+
 export interface Trackers {
   /** The previous successful reading. */
   last?: {
@@ -281,6 +329,8 @@ export interface Decision {
   overBudget: Array<{ service: Service; usd: number; nextHourUsd: number; budget: number }>;
   offenders: Offender[];
   anomalies: Anomaly[];
+  /** Billable included amounts at or over 100%, and the Workers cut for each (hard stop). */
+  usedUp: UsedUp[];
   targets: Record<string, Target>;
   /** Cuts that wait for a second reading. */
   pending: string[];
@@ -408,10 +458,18 @@ export function decide(
   // Targeted cuts: offenders first, regardless of priority, escalating one step per confirmed
   // reading. Anomalies count as offenders once their projected cost reaches $5.
   const offenderLevels: Record<string, { level: CutLevel; at: string }> = {};
-  const candidates = new Map<string, { extreme: boolean; reason: string; anomalyOnly: boolean }>();
+  const candidates = new Map<string, { extreme: boolean; reason: string; anomalyOnly: boolean; usedUp?: boolean }>();
   for (const o of offenders) {
     const c = candidates.get(o.worker);
-    candidates.set(o.worker, { extreme: (c?.extreme ?? false) || o.extreme, reason: c ? `${c.reason}; ${o.reason}` : o.reason, anomalyOnly: false });
+    candidates.set(o.worker, { extreme: (c?.extreme ?? false) || o.extreme, reason: c ? `${c.reason}; ${o.reason}` : o.reason, anomalyOnly: false, usedUp: c?.usedUp });
+  }
+  const usedUp = usedUpMeters(snapshot, attribution, inventory, cfg.plan);
+  for (const u of usedUp) {
+    const reason = `included amount used up: ${u.label} at ${(u.fraction * 100).toFixed(1)}%`;
+    for (const worker of u.workers) {
+      const c = candidates.get(worker);
+      candidates.set(worker, { extreme: c?.extreme ?? false, reason: c ? `${c.reason}; ${reason}` : reason, anomalyOnly: false, usedUp: true });
+    }
   }
   for (const a of anomalies) {
     if (a.projectedUsd < 5 || candidates.has(a.worker)) continue;
@@ -427,7 +485,9 @@ export function decide(
     const seenBefore = now.getTime() - Date.parse(offenderSince[worker]) >= CONFIRM_MS;
     const tracked = trackers.offenderLevels?.[worker];
     const current = tracked && !(approval && Date.parse(approval.at) > Date.parse(tracked.at)) ? tracked : undefined;
-    const first: CutLevel = info.priority === 3 ? (c.extreme ? 'ingress' : 'background') : 'ingress';
+    // A used-up included amount is a hard stop: traffic and background work off at once, for
+    // every priority (it still waits for the second reading, like every non-extreme cut).
+    const first: CutLevel = info.priority === 3 && !c.usedUp ? (c.extreme ? 'ingress' : 'background') : 'ingress';
     if (!current && !c.extreme && !seenBefore) {
       pending.push(`${worker} waits for a second reading`);
       continue;
@@ -457,6 +517,7 @@ export function decide(
     overBudget,
     offenders,
     anomalies,
+    usedUp,
     targets,
     pending,
     trackers: {

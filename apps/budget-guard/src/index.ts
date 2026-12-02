@@ -436,10 +436,8 @@ async function notifyFindings(env: Env, state: MonitorState, a: Assessment, now:
     ...p.raised.map(
       (f) =>
         `- ${f.label}: ${Number(f.value.toPrecision(6))} of ${f.limit} included (${pct(f.fraction)}). ` +
-        (nextStep(f.step) === undefined ? 'Included amount used up. This is the last email about it until it resets.' : `Next email at ${stepPct(nextStep(f.step)!)}.`),
+        (nextStep(f.step) === undefined ? 'Included amount used up. Apps using it are switched off after a second reading (about 5 minutes); a separate email lists them. No more usage emails about it until it resets.' : `Next email at ${stepPct(nextStep(f.step)!)}. At 100% the apps using it are switched off.`),
     ),
-    '',
-    'Included amounts used up start costing money on Workers Paid. See the dollar estimate in the next stage email if any.',
   ];
   if (await sendAlert(env, state, subject, lines, now)) state.alerts = p.next;
 }

@@ -157,12 +157,12 @@ describe('targeting the source', () => {
     expect(levels(d).chess).toBeUndefined();
   });
 
-  test('a non-extreme offender waits for a second reading; a priority 3 one starts with background jobs', () => {
+  test('a non-extreme offender waits for a second reading; over its included amount even priority 3 loses traffic', () => {
     const attr = attrWith({ d1r: [{ sum: { rowsRead: 0, rowsWritten: 100_000 }, dimensions: { databaseId: 'db-server' } }] });
     const first = decide(snap({ d1_rows_written: 52_500_000 }, { d1_rows_written: 100_000 }, at(0)), attr, inv, cfg, {}, null);
     expect(first.targets).toEqual({});
     const second = decide(snap({ d1_rows_written: 52_500_000 }, { d1_rows_written: 100_000 }, at(5)), attr, inv, cfg, first.trackers, null);
-    expect(levels(second)).toEqual({ 'todus-server-v1-production': 'background' });
+    expect(levels(second)).toEqual({ 'todus-server-v1-production': 'ingress' });
   });
 
   test('a targeted cut escalates only after two hours if the Worker still drives the cost', () => {
@@ -170,9 +170,9 @@ describe('targeting the source', () => {
     let t = decide(snap({ d1_rows_written: 52_500_000 }, { d1_rows_written: 100_000 }, at(0)), attr, inv, cfg, {}, null).trackers;
     t = decide(snap({ d1_rows_written: 52_500_000 }, { d1_rows_written: 100_000 }, at(5)), attr, inv, cfg, t, null).trackers;
     const soon = decide(snap({ d1_rows_written: 52_600_000 }, { d1_rows_written: 100_000 }, at(60)), attr, inv, cfg, t, null);
-    expect(levels(soon)['todus-server-v1-production']).toBe('background');
+    expect(levels(soon)['todus-server-v1-production']).toBe('ingress');
     const later = decide(snap({ d1_rows_written: 52_700_000 }, { d1_rows_written: 100_000 }, at(5 + ESCALATE_AFTER_MS / 60_000)), attr, inv, cfg, soon.trackers, null);
-    expect(levels(later)['todus-server-v1-production']).toBe('ingress');
+    expect(levels(later)['todus-server-v1-production']).toBe('stub');
   });
 
   test('a KV write explosion is traced through the namespace binding', () => {
@@ -227,5 +227,54 @@ describe('targeting the source', () => {
     const first = decide(snap({ workers_requests: requestsFor(18) }, {}, at(0)), emptyAttr(), withNew, cfg, {}, null);
     const second = decide(snap({ workers_requests: requestsFor(18) }, {}, at(5)), emptyAttr(), withNew, cfg, first.trackers, null);
     expect(second.targets['new-thing'].level).toBe('ingress');
+  });
+});
+
+describe('hard stop at 100% of an included amount', () => {
+  const invR2: Inventory = {
+    ...inv,
+    workers: {
+      ...inv.workers,
+      'todus-server-v1-production': worker('todus-server-v1-production', 3, { d1: ['db-server'], ai: true, r2: ['mail'] }),
+      ox: worker('ox', 1, { r2: ['ox-assets'] }),
+      'todus-budget-guard': worker('todus-budget-guard', 4, { r2: ['guard'] }),
+    },
+  };
+  const two = (window: Usage, attr = emptyAttr(), approval: Approval | null = null, inventory = invR2) => {
+    const first = decide(snap(window, {}, at(0)), attr, inventory, cfg, {}, approval);
+    return { first, second: decide(snap(window, {}, at(5)), attr, inventory, cfg, first.trackers, approval) };
+  };
+
+  test('under 100% nothing is cut', () => {
+    const { second } = two({ r2_storage_gb: 9.9 });
+    expect(second.usedUp).toEqual([]);
+    expect(second.targets).toEqual({});
+  });
+
+  test('stored data at 100% cuts every Worker bound to it after a second reading, never the guard', () => {
+    const { first, second } = two({ r2_storage_gb: 10.2 });
+    expect(first.targets).toEqual({});
+    expect(first.pending.length).toBeGreaterThan(0);
+    expect(second.usedUp.map((u) => [u.label, u.workers])).toEqual([['R2 storage GB', ['ox', 'todus-server-v1-production']]]);
+    expect(levels(second)).toEqual({ ox: 'ingress', 'todus-server-v1-production': 'ingress' });
+    expect(second.targets['ox'].reasons[0]).toContain('included amount used up: R2 storage GB at 102.0%');
+  });
+
+  test('recent users of the service are cut, not every bound Worker', () => {
+    const attr = parseAttribution({ wr: [], wm: [], wb: [], dor: [], dom: [], dpr: [], kvr: [], d1r: [], qr: [], wfr: [], r2r: [{ sum: { requests: 5000 }, dimensions: { bucketName: 'ox-assets', actionType: 'PutObject' } }] });
+    const { second } = two({ r2_class_a: 1_000_001 }, attr);
+    expect(second.usedUp[0].workers).toEqual(['ox']);
+    expect(Object.keys(second.targets)).toEqual(['ox']);
+  });
+
+  test('a fast rate alone never causes a hard stop', () => {
+    const first = decide(snap({ kv_writes: 100 }, { kv_writes: 900_000 }, at(0)), emptyAttr(), invR2, cfg, {}, null);
+    expect(first.usedUp).toEqual([]);
+  });
+
+  test('a restore with exemption keeps the Worker running above 100%', () => {
+    const approval: Approval = { at: at(-1), periodStart: '2026-10-24T00:00:00.000Z', approvedStage: 0, exemptUntil: { ox: at(600), 'todus-server-v1-production': at(600) } };
+    const { second } = two({ r2_storage_gb: 10.2 }, emptyAttr(), approval);
+    expect(second.targets).toEqual({});
   });
 });
