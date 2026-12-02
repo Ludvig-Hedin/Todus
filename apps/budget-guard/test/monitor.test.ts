@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { Snapshot } from '../src/meters';
-import { ALERT_COOLDOWN_MS, assess, planAlerts, type AlertMemory } from '../src/monitor';
+import { assess, planAlerts, type AlertMemory } from '../src/monitor';
 
 const AT = '2026-10-23T12:00:00.000Z';
 const empty = (at = AT): Snapshot => ({
@@ -75,7 +75,7 @@ describe('assess on Workers Paid', () => {
   });
 });
 
-describe('alert deduplication', () => {
+describe('usage emails at 60, 70, 80, 90 and 100 percent', () => {
   const at = (h: number) => new Date(Date.parse(AT) + h * 3_600_000);
   const withKv = (n: number, when = AT) => {
     const s = empty(when);
@@ -83,80 +83,78 @@ describe('alert deduplication', () => {
     s.hour.kv_writes = 0;
     return assess(s, 'free');
   };
+  const steps = (p: ReturnType<typeof planAlerts>) => p.raised.map((f) => f.step);
 
-  test('info level (half used, nothing wrong) is never emailed', () => {
-    const quiet = planAlerts(withKv(600), {}, at(0));
+  test('under 60% is never emailed', () => {
+    const quiet = planAlerts(withKv(535), {}, at(0));
     expect(quiet.raised).toEqual([]);
     expect(quiet.next).toEqual({});
   });
 
-  test('first crossing alerts, the same level does not repeat within the cooldown', () => {
-    const first = planAlerts(withKv(800), {}, at(0));
-    expect(first.raised.map((f) => f.key)).toEqual(['kv_writes']);
-    const again = planAlerts(withKv(850), first.next, at(1));
-    expect(again.raised).toEqual([]);
-  });
-
-  test('an escalation alerts at once', () => {
-    const first = planAlerts(withKv(800), {}, at(0));
-    const up = planAlerts(withKv(920), first.next, at(0.25));
-    expect(up.raised[0].level).toBe('critical');
-  });
-
-  test('the same level repeats after the cooldown', () => {
-    const first = planAlerts(withKv(800), {}, at(0));
-    const later = planAlerts(withKv(800), first.next, new Date(at(0).getTime() + ALERT_COOLDOWN_MS));
-    expect(later.raised.length).toBe(1);
-  });
-
-  test('a dip to a lower level and back does not re-alert', () => {
-    const first = planAlerts(withKv(920), {}, at(0));
-    const dip = planAlerts(withKv(800), first.next, at(0.25));
-    expect(dip.raised).toEqual([]);
-    const back = planAlerts(withKv(920), dip.next, at(0.5));
-    expect(back.raised).toEqual([]);
-  });
-
-  test('a projection-only warning that flaps does not send an email every run', () => {
-    const flap = (n: number, when: number) => {
-      const s = empty(at(when).toISOString());
-      s.day.kv_writes = 100;
-      s.hour.kv_writes = n;
-      return assess(s, 'free');
-    };
-    let memory = {};
-    let sentCount = 0;
-    for (let i = 0; i < 12; i++) {
-      const p = planAlerts(flap(i % 2 ? 0 : 200, i * 0.25), memory, at(i * 0.25));
-      sentCount += p.raised.length + p.recovered.length;
+  test('each step is emailed once, in order, then nothing after 100%', () => {
+    let memory: Record<string, AlertMemory> = {};
+    const sent: number[] = [];
+    const run = [600, 620, 700, 750, 800, 900, 950, 1000, 1200, 5000, 1000, 2000];
+    run.forEach((n, i) => {
+      const p = planAlerts(withKv(n), memory, at(i));
+      sent.push(...steps(p));
       memory = p.next;
-    }
-    expect(sentCount).toBe(1);
+    });
+    expect(sent).toEqual([0.6, 0.7, 0.8, 0.9, 1]);
   });
 
-  test('a reported meter dipping under the warning level is not called recovered', () => {
-    const first = planAlerts(withKv(800), {}, at(0));
+  test('a jump over several steps sends one email for the highest', () => {
+    const p = planAlerts(withKv(930), {}, at(0));
+    expect(steps(p)).toEqual([0.9]);
+    expect(steps(planAlerts(withKv(950), p.next, at(1)))).toEqual([]);
+  });
+
+  test('the same step never repeats, however long it lasts', () => {
+    const first = planAlerts(withKv(650), {}, at(0));
+    const later = planAlerts(withKv(650), first.next, at(24 * 40));
+    expect(later.raised).toEqual([]);
+  });
+
+  test('a dip and return does not re-send', () => {
+    const first = planAlerts(withKv(720), {}, at(0));
     const dip = planAlerts(withKv(450), first.next, at(1));
-    expect(dip.recovered).toEqual([]);
-    const back = planAlerts(withKv(800), dip.next, at(2));
+    expect(dip.raised).toEqual([]);
+    const back = planAlerts(withKv(720), dip.next, at(2));
     expect(back.raised).toEqual([]);
   });
 
-  test('daily quota reset at 00:00 UTC sends one recovery', () => {
-    const late = planAlerts(withKv(950, '2026-10-23T23:45:00.000Z'), {}, new Date('2026-10-23T23:45:00Z'));
-    const reset = planAlerts(withKv(5, '2026-10-24T00:15:00.000Z'), late.next, new Date('2026-10-24T00:15:00Z'));
-    expect(reset.recovered).toEqual(['KV writes per day']);
-    expect(reset.next.kv_writes).toBeUndefined();
-    const after = planAlerts(withKv(5, '2026-10-24T00:30:00.000Z'), reset.next, new Date('2026-10-24T00:30:00Z'));
-    expect(after.recovered).toEqual([]);
+  test('a fast rate alone never emails', () => {
+    const s = empty();
+    s.day.kv_writes = 100;
+    s.hour.kv_writes = 200;
+    expect(planAlerts(assess(s, 'free'), {}, at(0)).raised).toEqual([]);
   });
 
-  test('monthly usage rolling out of the window sends one recovery', () => {
+  test('daily reset at 00:00 UTC is silent and starts the steps over', () => {
+    const late = planAlerts(withKv(1000, '2026-10-23T23:45:00.000Z'), {}, new Date('2026-10-23T23:45:00Z'));
+    expect(steps(late)).toEqual([1]);
+    const reset = planAlerts(withKv(5, '2026-10-24T00:15:00.000Z'), late.next, new Date('2026-10-24T00:15:00Z'));
+    expect(reset.raised).toEqual([]);
+    expect(reset.next.kv_writes).toBeUndefined();
+    const again = planAlerts(withKv(610, '2026-10-24T12:00:00.000Z'), reset.next, new Date('2026-10-24T12:00:00Z'));
+    expect(steps(again)).toEqual([0.6]);
+  });
+
+  test('state from before the steps does not re-send what was already sent', () => {
+    const old: Record<string, AlertMemory> = { kv_writes: { notifiedLevel: 'warning', notifiedAt: AT } };
+    expect(steps(planAlerts(withKv(760), old, at(1)))).toEqual([]);
+    expect(steps(planAlerts(withKv(810), old, at(1)))).toEqual([0.8]);
+    const crit: Record<string, AlertMemory> = { kv_writes: { notifiedLevel: 'critical', notifiedAt: AT } };
+    expect(steps(planAlerts(withKv(950), crit, at(1)))).toEqual([]);
+  });
+
+  test('monthly usage rolling out of the window is forgotten silently', () => {
     const high = empty();
     high.window.r2_class_b = 8_000_000;
-    const memory: Record<string, AlertMemory> = planAlerts(assess(high, 'free'), {}, at(0)).next;
-    expect(memory.r2_class_b.notifiedLevel).toBe('warning');
+    const memory = planAlerts(assess(high, 'free'), {}, at(0)).next;
+    expect(memory.r2_class_b.notifiedStep).toBe(0.8);
     const rolled = planAlerts(assess(empty(), 'free'), memory, at(24 * 31));
-    expect(rolled.recovered).toEqual(['R2 Class B operations']);
+    expect(rolled.raised).toEqual([]);
+    expect(rolled.next.r2_class_b).toBeUndefined();
   });
 });

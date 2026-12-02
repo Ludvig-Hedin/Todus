@@ -22,7 +22,7 @@ import {
   type Trackers,
 } from './firewall';
 import { buildInventory, INVENTORY_MAX_AGE_MS, inventoryFindings, needsEarlyRebuild, unknownScripts, withCurrentPolicy, type Inventory } from './inventory';
-import { assess, DEFAULT_THRESHOLDS, pct, planAlerts, rank, type AlertMemory, type Assessment, type Level, type Thresholds } from './monitor';
+import { assess, DEFAULT_THRESHOLDS, pct, nextStep, planAlerts, type AlertMemory, type Assessment, type Level, type Thresholds } from './monitor';
 import { parsePlan } from './plan';
 import { parseList, policyFor, UNCLASSIFIED_PRIORITY } from './policy';
 import { readAll, type ReadOptions } from './usage';
@@ -423,21 +423,21 @@ function onFailure(state: MonitorState, message: string, now: Date) {
 
 async function notifyFindings(env: Env, state: MonitorState, a: Assessment, now: Date) {
   const p = planAlerts(a, state.alerts, now);
-  // Owner decision 2026-11-28: no email when nothing is wrong. A recovery alone is logged, not sent.
+  // Owner decision 2026-12-02: one email per step (60, 70, 80, 90, 100%), none past 100%, and
+  // never a "back to normal" email.
   if (p.raised.length === 0) {
-    if (p.recovered.length) log('usage-recovered', { meters: p.recovered });
     state.alerts = p.next;
     return;
   }
-  const worst = p.raised.reduce<Level>((w, f) => (rank(f.level) > rank(w) ? f.level : w), 'ok');
-  const subject = `Budget guard ${worst.toUpperCase()}: ${p.raised[0].label} at ${pct(p.raised[0].fraction)}`;
+  const top = p.raised.reduce((w, f) => (f.step > w.step || (f.step === w.step && f.fraction > w.fraction) ? f : w));
+  const stepPct = (s: number) => `${Math.round(s * 100)}%`;
+  const subject = `Budget guard: ${top.label} passed ${stepPct(top.step)} (${pct(top.fraction)})`;
   const lines = [
     ...p.raised.map(
       (f) =>
-        `- [${f.level}] ${f.label}: ${Number(f.value.toPrecision(6))} of ${f.limit} included (${pct(f.fraction)})` +
-        (f.projectedFraction !== undefined ? `, about ${pct(f.projectedFraction)} by 00:00 UTC at the current rate` : ''),
+        `- ${f.label}: ${Number(f.value.toPrecision(6))} of ${f.limit} included (${pct(f.fraction)}). ` +
+        (nextStep(f.step) === undefined ? 'Included amount used up. This is the last email about it until it resets.' : `Next email at ${stepPct(nextStep(f.step)!)}.`),
     ),
-    ...(p.recovered.length ? ['', 'Back to normal:', ...p.recovered.map((r) => `- ${r}`)] : []),
     '',
     'Included amounts used up start costing money on Workers Paid. See the dollar estimate in the next stage email if any.',
   ];

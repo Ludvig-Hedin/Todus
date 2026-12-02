@@ -11,9 +11,11 @@ runs on the owner's Mac, outside Cloudflare.
 - A monitoring failure must never cause a shutdown. Missing data is never zero.
 - `sajt-status` (status.snabbsajt.com) was deleted on request; it was no longer needed.
 
-**Email only on a real problem** (owner decision 2026-11-28). Usage at the info level (half an
-included amount), "back to normal" recoveries and unclassified Workers are logged, not emailed.
-Emails go out from the warning level (75%), for cost stages, cuts, and the guard's own outages.
+**Email only on a real problem** (owner decisions 2026-11-28 and 2026-12-02). Usage of an
+included amount is emailed once at each step: 60%, 70%, 80%, 90% and 100%. After 100% that meter
+sends nothing more until it falls back under 40% (a new day or billing period). A jump over
+several steps sends one email. "Back to normal" is never emailed, and unclassified Workers are
+logged only. Cost stages, cuts and the guard's own outages still email.
 
 **This is not a guarantee.** Cloudflare offers no hard spending cap (budget alerts are
 informational only). Every dollar figure here is an *estimate* from usage analytics: the billing
@@ -116,7 +118,7 @@ nothing. The native CPU and queue limits keep working regardless.
 - Email (Email Routing) before a confirmed stage acts, and after every run that cut something.
   The after-email includes the full restore record as a backup copy.
 - Stage, offender and anomaly notices are deduplicated per period / day; included-amount
-  alerts per meter with a 24 h cooldown and hysteresis.
+  alerts once per step (60/70/80/90/100%) per meter, none after 100%, reset under 40%.
 - The watchdog adds macOS notifications from outside Cloudflare.
 
 ## Restore (owner only)

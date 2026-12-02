@@ -17,14 +17,21 @@ export interface Thresholds {
 
 export const DEFAULT_THRESHOLDS: Thresholds = { info: 0.5, warning: 0.75, critical: 0.9 };
 
-/** A reported meter counts as recovered only below this share, so it cannot flap. */
-export const RECOVER_BELOW = 0.4;
-
 /**
- * Lowest level that is emailed. Owner decision 2026-11-28: no email when nothing is wrong, so
- * `info` (half an allowance used) is only visible in the state and logs, never in the inbox.
+ * Usage emails go out once at each of these shares of an included amount, and never past the
+ * last one (owner decision 2026-12-02: "email at 60%, 70%, 80%, 90% and 100%, then stop at 100%,
+ * hard stop"). No "back to normal" emails, no repeats of a step already sent.
  */
-export const EMAIL_FROM: Level = 'warning';
+export const EMAIL_STEPS = [0.6, 0.7, 0.8, 0.9, 1] as const;
+
+/** A meter's email steps start over only after it falls below this share, so it cannot flap. */
+export const RESET_BELOW = 0.4;
+
+/** Highest email step at or below `fraction`, or 0 when under the first one. */
+export const stepOf = (fraction: number) => EMAIL_STEPS.reduce<number>((s, x) => (fraction >= x ? x : s), 0);
+
+/** The step after `step`, or undefined after the last one. */
+export const nextStep = (step: number): number | undefined => EMAIL_STEPS.find((x) => x > step);
 
 export interface Finding {
   key: AllowanceKey;
@@ -117,60 +124,52 @@ export const pct = (fraction: number) => `${(fraction * 100).toFixed(1)}%`;
 // Alert deduplication
 
 export interface AlertMemory {
-  /** Highest level the owner was told about for this meter, and when. */
-  notifiedLevel: Level;
+  /** Highest email step sent for this meter (0.6 to 1), and when. */
+  notifiedStep?: number;
   notifiedAt: string;
-  /** Set when the alert came from the projection only; such alerts get no recovery notice. */
-  projectedOnly?: boolean;
+  /** Older state, before email steps (2026-12-02). Read once and replaced. */
+  notifiedLevel?: Level;
+}
+
+export interface StepFinding extends Finding {
+  /** The email step this finding crossed. */
+  step: number;
 }
 
 export interface AlertPlan {
-  /** New or higher levels, and repeats after the cooldown. */
-  raised: Finding[];
-  /** Meters that had been reported and are now back below RECOVER_BELOW. Never emailed on their own. */
-  recovered: string[];
+  /** Meters that crossed a new email step. */
+  raised: StepFinding[];
   /** Memory to store after the email went out. */
   next: Record<string, AlertMemory>;
 }
 
-/** Same level is repeated at most once per this long while it lasts. */
-export const ALERT_COOLDOWN_MS = 24 * 3_600_000;
+/** Step already emailed. Old state maps warning to 70% and critical to 90%, so nothing repeats. */
+function sentStep(m: AlertMemory | undefined): number {
+  if (!m) return 0;
+  if (typeof m.notifiedStep === 'number') return m.notifiedStep;
+  return m.notifiedLevel === 'critical' ? 0.9 : m.notifiedLevel === 'warning' ? 0.7 : 0;
+}
 
 /**
- * Decides which findings to email. Only `EMAIL_FROM` and above are emailed. Escalations go out at
- * once, repeats wait for the cooldown. A reported meter that falls back below RECOVER_BELOW is
- * listed in `recovered`; that line rides along with the next real alert, never in its own email.
+ * Decides which meters to email: only one that crossed a higher step than any sent before. At
+ * 100% it gets its last email; nothing more until it falls below RESET_BELOW (a new day or billing
+ * period, or freed storage). Going down is never emailed. Projections never trigger an email.
  */
 export function planAlerts(assessment: Assessment, memory: Record<string, AlertMemory>, now: Date): AlertPlan {
-  const raised: Finding[] = [];
-  const recovered: string[] = [];
+  const raised: StepFinding[] = [];
   const next: Record<string, AlertMemory> = {};
   for (const f of assessment.findings) {
     const prev = memory[f.key];
-    if (rank(f.level) < rank(EMAIL_FROM)) {
-      if (!prev) continue;
-      // Between RECOVER_BELOW and EMAIL_FROM: keep the memory, say nothing.
-      if (f.fraction >= RECOVER_BELOW && !prev.projectedOnly) {
-        next[f.key] = prev;
-        continue;
-      }
-      // A projection-only warning that went quiet ends silently after its cooldown.
-      if (prev.projectedOnly) {
-        if (now.getTime() - Date.parse(prev.notifiedAt) < ALERT_COOLDOWN_MS) next[f.key] = prev;
-        continue;
-      }
-      recovered.push(f.label);
-      continue;
+    const sent = sentStep(prev);
+    const step = stepOf(f.fraction);
+    if (step > sent) {
+      raised.push({ ...f, step });
+      next[f.key] = { notifiedStep: step, notifiedAt: now.toISOString() };
+    } else if (prev && sent > 0 && f.fraction >= RESET_BELOW) {
+      next[f.key] = { notifiedStep: sent, notifiedAt: prev.notifiedAt };
     }
-    const due = !prev || rank(f.level) > rank(prev.notifiedLevel) || now.getTime() - Date.parse(prev.notifiedAt) >= ALERT_COOLDOWN_MS;
-    if (due) {
-      raised.push(f);
-      next[f.key] = { notifiedLevel: f.level, notifiedAt: now.toISOString(), projectedOnly: f.projectedOnly || undefined };
-    } else {
-      // Keep the higher remembered level while it lasts, so a dip and return is not re-sent.
-      next[f.key] = prev;
-    }
+    // Otherwise the meter is quiet or reset: forget it silently.
   }
   // Meters no longer in the table (plan changed) are dropped silently.
-  return { raised, recovered, next };
+  return { raised, next };
 }
