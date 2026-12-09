@@ -12,34 +12,37 @@ const ONBOARDING_KEY_BASE = 'hasCompletedOnboarding';
 const onboardingKeyForUser = (userId: string | undefined) =>
   userId ? `${ONBOARDING_KEY_BASE}:${userId}` : ONBOARDING_KEY_BASE;
 
-const steps = [
+// The step pictures and clips were Zero (mail0) artwork and were removed on
+// 2026-12-09. Add real Todus screenshots here (`media: { src, type }`) later.
+type OnboardingStep = {
+  title: string;
+  description: string;
+  media?: { src: string; type: 'image' | 'video' };
+};
+
+const steps: OnboardingStep[] = [
   {
     title: `Welcome to ${APP_NAME}`,
     description:
       'Process inbox work faster with clearer threads, quicker replies, and built-in AI help.',
-    media: { src: '/onboarding/get-started.png', type: 'image' as const },
   },
   {
     title: 'Find the next thing to do',
     description:
       'Scan threads, triage what matters, and open the exact conversation you need in one place.',
-    media: { src: '/onboarding/step2.mp4', type: 'video' as const },
   },
   {
     title: 'Draft replies with less effort',
     description:
       'Use AI to summarize threads, draft responses, and get unstuck without leaving your inbox.',
-    media: { src: '/onboarding/step1.mp4', type: 'video' as const },
   },
   {
     title: 'Stay organized as you go',
     description: 'Star, archive, and label messages so your inbox stays easy to understand.',
-    media: { src: '/onboarding/step3.mp4', type: 'video' as const },
   },
   {
     title: 'Ready to start?',
     description: 'Connect your inbox when you are ready, or explore the workspace first.',
-    media: { src: '/onboarding/ready.png', type: 'image' as const },
   },
 ];
 

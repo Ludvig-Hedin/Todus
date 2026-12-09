@@ -8,7 +8,6 @@ import {
   useNavigate,
   type MetaFunction,
 } from 'react-router';
-import { Analytics as DubAnalytics } from '@dub/analytics/react';
 import { ServerProviders } from '@/providers/server-providers';
 import { ClientProviders } from '@/providers/client-providers';
 import { createTRPCClient, httpBatchLink } from '@trpc/client';
@@ -66,7 +65,10 @@ export const meta: MetaFunction = () => {
     { name: 'description', content: siteConfig.description },
     { name: 'keywords', content: siteConfig.keywords.join(', ') },
     { name: 'author', content: 'Todus' },
-    { name: 'robots', content: 'index, follow' },
+    // Under construction / private beta: keep the whole site out of search
+    // engines. Also sent as an X-Robots-Tag header (the _headers plugin in vite.config.ts). Flip both
+    // back to 'index, follow' when the site launches.
+    { name: 'robots', content: 'noindex, nofollow' },
 
     // Canonical URL — prevents duplicate content issues
     { tagName: 'link', rel: 'canonical', href: siteConfig.alternates.canonical },
@@ -122,14 +124,6 @@ function StructuredDataScripts() {
           __html: JSON.stringify(siteConfig.structuredData.softwareApplication),
         }}
       />
-      <script
-        type="application/ld+json"
-        suppressHydrationWarning
-        // eslint-disable-next-line react/no-danger -- Safe: content is from our own static site-config, not user input
-        dangerouslySetInnerHTML={{
-          __html: JSON.stringify(siteConfig.structuredData.faqPage),
-        }}
-      />
     </>
   );
 }
@@ -145,8 +139,11 @@ export function Layout({ children }: PropsWithChildren) {
         <link rel="manifest" href="/manifest.json" />
         {/* SEO: Apple touch icon for iOS home screen bookmarks */}
         <link rel="apple-touch-icon" href="/icons-pwa/icon-180.png" />
-        {/* SEO: Explicit favicon for search engines and browsers */}
-        <link rel="icon" href="/favicon.ico" type="image/x-icon" />
+        {/* Favicons. Google Search wants a square icon at a multiple of 48px. */}
+        <link rel="icon" href="/favicon.ico" sizes="48x48" />
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+        <link rel="icon" href="/icons-pwa/icon-96.png" type="image/png" sizes="96x96" />
+        <link rel="icon" href="/icons-pwa/icon-192.png" type="image/png" sizes="192x192" />
         {/* SEO: Preconnect to API for faster first-party requests — derived from env var */}
         <link rel="preconnect" href={getApiOrigin()} />
         <link rel="dns-prefetch" href={getApiOrigin()} />
@@ -161,11 +158,6 @@ export function Layout({ children }: PropsWithChildren) {
       <body className="antialiased">
         <ServerProviders connectionId={null}>
           <ClientProviders>{children}</ClientProviders>
-          <DubAnalytics
-            domainsConfig={{
-              refer: 'mail0.com',
-            }}
-          />
         </ServerProviders>
         <ScrollRestoration />
         <Scripts />

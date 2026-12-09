@@ -20,26 +20,11 @@ export default {
   },
   prerender: [
     '/manifest.webmanifest',
-    // SEO: Pre-render all public marketing pages so Google sees real HTML content
+    // Public pages. The site is under construction and noindexed (see root meta
+    // and the _headers plugin in vite.config.ts); the old marketing pages were removed on 2026-12-09.
     '/',
-    '/home',
-    '/about',
-    '/pricing',
     '/terms',
     '/privacy',
-    '/downloads',
-    '/contact',
-    '/faq',
-    // SEO: Pre-render competitor comparison pages for high-intent search traffic
-    '/compare/superhuman',
-    '/compare/shortwave',
-    '/compare/spark',
-    '/compare/motion',
-    // SEO: Pre-render blog pages for organic content marketing traffic
-    '/blog',
-    '/blog/best-ai-email-apps-2026',
-    '/blog/ai-email-assistant-guide',
-    '/blog/why-ai-email-matters',
   ],
   future: {
     unstable_viteEnvironmentApi: true,

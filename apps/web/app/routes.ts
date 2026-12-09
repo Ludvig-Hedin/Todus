@@ -2,24 +2,15 @@ import { type RouteConfig, index, layout, prefix, route } from '@react-router/de
 
 export default [
   index('page.tsx'),
-  route('/home', 'home/page.tsx'),
+  // Under construction (private beta, invite only): the old marketing pages
+  // (about, pricing, faq, contact, downloads, blog, compare, hr) were removed on
+  // 2026-12-09. public/_redirects sends their URLs to `/`. Restore from git history.
 
   route('/api/mailto-handler', 'mailto-handler.ts'),
 
   layout('(full-width)/layout.tsx', [
-    route('/about', '(full-width)/about.tsx'),
     route('/terms', '(full-width)/terms.tsx'),
-    route('/pricing', '(full-width)/pricing.tsx'),
     route('/privacy', '(full-width)/privacy.tsx'),
-    route('/downloads', '(full-width)/downloads.tsx'),
-    route('/contact', '(full-width)/contact.tsx'),
-    route('/faq', '(full-width)/faq.tsx'),
-    route('/hr', '(full-width)/hr.tsx'),
-    // SEO: Competitor comparison pages — targets "[competitor] alternative" search queries
-    route('/compare/:competitor', '(full-width)/compare/[competitor]/page.tsx'),
-    // SEO: Blog pages — content hub for organic search traffic
-    route('/blog', '(full-width)/blog/index.tsx'),
-    route('/blog/:slug', '(full-width)/blog/[slug]/page.tsx'),
     // Shared AI conversation permalink — public read-only snapshot
     route('/share/:slug', '(full-width)/share/[slug]/page.tsx'),
     // Group chat invite landing page — join via invite token

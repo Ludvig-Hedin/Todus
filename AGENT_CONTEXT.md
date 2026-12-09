@@ -96,9 +96,10 @@ There are **two** React Router v7 apps in the repo. This trips up every new agen
 ```
 (auth)/todus/login/page.tsx              ← /login
 (auth)/todus/signup/page.tsx             ← /signup
-(full-width)/                            ← Marketing pages
-  about.tsx, terms.tsx, pricing.tsx, privacy.tsx, contact.tsx,
-  faq.tsx, hr.tsx, downloads.tsx, blog/, compare/, share/, group-join/
+page.tsx                                 ← / private-beta landing (components/home/landing.tsx)
+(full-width)/                            ← Public pages (site noindexed while under construction)
+  terms.tsx, privacy.tsx, share/, group-join/
+  (about, pricing, faq, contact, downloads, blog, compare, hr removed 2026-12-09)
 (routes)/
   mail/                                  ← The actual mail product
     page.tsx (inbox), [folder]/, compose/, search/, create/,
@@ -378,7 +379,7 @@ Every `.md` file in the root, what it's for, and whether to trust it:
 
 For an authoritative log, read `changelog/entries/`. High-impact items so the next agent has context:
 
-- **macOS DMG distribution** wired end to end — `scripts/build-mac-dmg.sh` archives + signs + uploads to Cloudflare R2; `/downloads` page serves the DMG.
+- **macOS DMG distribution** wired end to end — `scripts/build-mac-dmg.sh` archives + signs + uploads to Cloudflare R2; the `/downloads` page that served it was removed 2026-12-09 (private beta).
 - **Local MLX inference (iOS + macOS)** — `mlx-swift-examples` SPM dependency wired into both Xcode targets. Settings → Local Models now scans both the in-app HF cache and the user's `~/.cache/huggingface/hub`. New `HuggingFaceCacheConnector` on macOS surfaces externally-pulled `mlx-community/*` models.
 - **Native auth session separation** — Google OAuth deep-link flow now creates a dedicated `session` row for the native app so "Active Sessions" reflects iOS/macOS independently from web.
 - **Settings sync expansion** — `aiTone`, `taskRemindersEnabled`, `calendarRemindersEnabled` moved from `@AppStorage`-only to backend-synced (`apps/server/src/lib/schemas.ts::userSettingsSchema`).

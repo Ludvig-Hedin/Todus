@@ -1,5 +1,4 @@
-import { SmoothScrollProvider } from '@/components/providers/smooth-scroll';
-import HomeContent from '@/components/home/HomeContent';
+import Landing from '@/components/home/landing';
 import { authProxy } from '@/lib/auth-proxy';
 import type { Route } from './+types/page';
 import { redirect } from 'react-router';
@@ -12,9 +11,5 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
 }
 
 export default function Home() {
-  return (
-    <SmoothScrollProvider>
-      <HomeContent />
-    </SmoothScrollProvider>
-  );
+  return <Landing />;
 }

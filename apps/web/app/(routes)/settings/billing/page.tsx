@@ -12,7 +12,7 @@ import { SettingsCard } from '@/components/settings/settings-card';
 import { useTRPC } from '@/providers/query-provider';
 import { Progress } from '@/components/ui/progress';
 import { Button } from '@/components/ui/button';
-import { useNavigate } from 'react-router';
+import { useQueryState } from 'nuqs';
 import { useState } from 'react';
 import { toast } from 'sonner';
 
@@ -77,7 +77,8 @@ const planLabel = (plan: string) => {
 export default function BillingSettingsPage() {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
+  // Upgrade opens the in-app pricing dialog (the public /pricing page was removed).
+  const [, setPricingDialog] = useQueryState('pricingDialog');
 
   const statusQuery = useQuery({
     ...trpc.subscription.getStatus.queryOptions(),
@@ -166,7 +167,7 @@ export default function BillingSettingsPage() {
                 )}
               </div>
               {!isPro ? (
-                <Button size="sm" onClick={() => navigate('/pricing')}>
+                <Button size="sm" onClick={() => setPricingDialog('true')}>
                   <Sparkles className="mr-1.5 h-3.5 w-3.5" />
                   Upgrade
                 </Button>
@@ -273,7 +274,7 @@ export default function BillingSettingsPage() {
               <div className="border-destructive/50 bg-destructive/10 text-destructive flex items-center justify-between gap-3 rounded border p-2.5 text-sm">
                 <span>You're out of AI credits for this period.</span>
                 {!isPro && (
-                  <Button size="sm" onClick={() => navigate('/pricing')}>
+                  <Button size="sm" onClick={() => setPricingDialog('true')}>
                     Upgrade
                   </Button>
                 )}

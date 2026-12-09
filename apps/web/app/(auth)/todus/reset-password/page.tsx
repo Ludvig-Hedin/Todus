@@ -177,20 +177,6 @@ export default function ResetPasswordTodus() {
           </div>
         </footer>
       </div>
-
-      {/* Right Column - Image Showcase */}
-      <div className="hidden w-1/2 p-3 xl:p-4">
-        <div className="relative flex h-full w-full items-center justify-center overflow-hidden rounded-2xl bg-[#111113] border border-[#222224]">
-          <div className="relative w-full h-full">
-            <img
-              src="/email-preview.png"
-              alt="Todus Interface"
-              className="rounded-lg border border-[#222224] shadow-[0_0_40px_-12px_rgba(0,0,0,0.4)] object-cover w-full h-full"
-              style={{ objectPosition: 'left center', transformOrigin: 'center left' }}
-            />
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

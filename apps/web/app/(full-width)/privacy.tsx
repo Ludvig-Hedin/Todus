@@ -25,15 +25,15 @@ export default function PrivacyPolicy() {
   };
 
   return (
-    <div className="relative flex min-h-screen w-full flex-col overflow-auto bg-white dark:bg-[#111111]">
+    <div className="relative flex min-h-screen w-full flex-col bg-[#fbfbfa] dark:bg-[#1c1c1e]">
       <Navigation />
       <div className="relative z-10 flex grow flex-col">
-        <div className="absolute right-4 top-6 md:left-8 md:right-auto md:top-8">
+        <div className="mx-auto w-full max-w-[1024px] px-4 pt-6 sm:px-6">
           <a href="/">
             <Button
               variant="ghost"
               size="sm"
-              className="gap-2 text-gray-600 hover:text-gray-900 dark:text-white dark:hover:text-white/80"
+              className="gap-2 text-gray-600 hover:text-[#2c2b28] dark:text-white dark:hover:text-white/80"
             >
               <ArrowLeftIcon className="h-4 w-4" />
               Back
@@ -41,11 +41,11 @@ export default function PrivacyPolicy() {
           </a>
         </div>
 
-        <div className="container mx-auto max-w-4xl px-4 py-16">
-          <Card className="overflow-hidden rounded-xl border-none bg-gray-50/80 dark:bg-transparent">
+        <div className="container mx-auto max-w-4xl px-4 pb-16 pt-4">
+          <Card className="overflow-hidden rounded-xl border-none bg-transparent">
             <CardHeader className="space-y-4 px-8 py-8">
               <div className="space-y-2 text-center">
-                <CardTitle className="text-3xl font-bold tracking-tight text-gray-900 md:text-4xl dark:text-white">
+                <CardTitle className="text-3xl font-bold tracking-tight text-[#2c2b28] md:text-4xl dark:text-white">
                   Privacy Policy
                 </CardTitle>
                 <div className="flex items-center justify-center gap-2">
@@ -62,7 +62,7 @@ export default function PrivacyPolicy() {
                 return (
                   <div key={section.title} id={sectionId} className="p-6">
                     <div className="mb-4 flex items-center justify-between">
-                      <h2 className="text-xl font-semibold tracking-tight text-gray-900 dark:text-white">
+                      <h2 className="text-xl font-semibold tracking-tight text-[#2c2b28] dark:text-white">
                         {section.title}
                       </h2>
                       <button

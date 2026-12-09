@@ -1,86 +1,42 @@
-import { Book, Shield, FileText, Briefcase } from 'lucide-react';
-import { Navbar1 } from '@/components/navbar1';
-import { signIn, useSession } from '@/lib/auth-client';
-import { APP_NAME } from '@/lib/branding';
-import { useNavigate } from 'react-router';
-import { toast } from 'sonner';
+import { TodusLogo } from '@/components/ui/todus-logo';
+import { useSession } from '@/lib/auth-client';
 
-export function Navigation() {
+const GITHUB_URL = 'https://github.com/Ludvig-Hedin/Todus';
+
+/**
+ * Top bar for the public pages (home, privacy, terms).
+ * Todus is invite only right now, so there is no "Get started" button.
+ */
+export function SiteNavigation() {
   const { data: session } = useSession();
-  const navigate = useNavigate();
-
-  function handleGetStarted() {
-    if (session) {
-      navigate('/mail/inbox');
-    } else {
-      toast.promise(
-        signIn.social({
-          provider: 'google',
-          callbackURL: `${window.location.origin}/mail/inbox`,
-        }),
-        { error: 'Login redirect failed' },
-      );
-    }
-  }
 
   return (
-    <NavigationWrapper onGetStarted={handleGetStarted} sessionExists={!!session} />
+    <header className="sticky top-0 z-50 w-full border-b border-[#2c2b28]/[0.06] bg-[#fbfbfa] dark:border-white/[0.06] dark:bg-[#1c1c1e]">
+      <div className="mx-auto flex h-16 w-full max-w-[1024px] items-center justify-between px-4 sm:px-6">
+        <a href="/" aria-label="Todus home" className="inline-flex items-center py-2">
+          <TodusLogo height={22} className="text-[#2c2b28] dark:text-white" />
+        </a>
+
+        <nav className="flex items-center gap-2">
+          <a
+            href={GITHUB_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex h-9 items-center rounded-full px-3 text-sm text-[#2c2b28]/65 transition-colors hover:text-[#2c2b28] dark:text-white/60 dark:hover:text-white"
+          >
+            GitHub
+          </a>
+          <a
+            href={session ? '/mail' : '/login'}
+            className="inline-flex h-9 items-center rounded-full bg-[#2c2b28] px-4 text-sm font-medium text-white transition-opacity hover:opacity-85 dark:bg-white dark:text-[#1c1c1e]"
+          >
+            {session ? 'Open Todus' : 'Sign in'}
+          </a>
+        </nav>
+      </div>
+    </header>
   );
 }
 
-function NavigationWrapper({
-  onGetStarted,
-  sessionExists,
-}: {
-  onGetStarted: () => void;
-  sessionExists: boolean;
-}) {
-  return (
-    <div className="fixed top-0 left-0 right-0 z-50 w-full bg-[#0F0F0F]">
-      <Navbar1
-        logo={{
-          url: '/',
-          src: '/brand-logo.png',
-          alt: APP_NAME,
-          title: APP_NAME,
-        }}
-        menu={[
-          { title: 'Pricing', url: '/pricing' },
-          { title: 'Download', url: '/downloads' },
-          {
-            title: 'Company',
-            url: '#',
-            items: [
-              {
-                title: 'About',
-                description: `Learn more about ${APP_NAME} and our mission.`,
-                icon: <Briefcase className="size-5 shrink-0" />,
-                url: '/about',
-              },
-              {
-                title: 'Blog',
-                description: 'Product updates, tips, and email productivity guides.',
-                icon: <Book className="size-5 shrink-0" />,
-                url: '/blog',
-              },
-              {
-                title: 'Privacy',
-                description: 'How we handle and protect your data.',
-                icon: <Shield className="size-5 shrink-0" />,
-                url: '/privacy',
-              },
-              {
-                title: 'Terms of Service',
-                description: `Our terms and conditions for using ${APP_NAME}.`,
-                icon: <FileText className="size-5 shrink-0" />,
-                url: '/terms',
-              },
-            ],
-          },
-        ]}
-        onGetStarted={onGetStarted}
-        sessionExists={sessionExists}
-      />
-    </div>
-  );
-}
+/** Kept for older imports; same bar. */
+export const Navigation = SiteNavigation;
