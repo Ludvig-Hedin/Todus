@@ -686,6 +686,9 @@
       ],
       "vars": {
         "NODE_ENV": "production",
+        // Private beta: only emails in the TODUS_INVITED_EMAILS secret can create
+        // new accounts. Existing accounts are unaffected. See src/lib/invite-only.ts.
+        "TODUS_INVITE_ONLY": "true",
         "AI_DAILY_BUDGET_USD": "20",
         "AI_MONTHLY_BUDGET_USD": "50",
         "COOKIE_DOMAIN": "todus.app",

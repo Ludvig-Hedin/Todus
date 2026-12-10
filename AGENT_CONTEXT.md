@@ -188,6 +188,7 @@ When adding a new domain: create `apps/server/src/trpc/routes/<name>.ts`, regist
 
 - **Library:** Better Auth (`apps/server/src/lib/auth.ts`)
 - **Providers enabled:** Google OAuth, Apple Sign In, Email OTP (via Resend), phone number (via Twilio), email/password (verification required). Microsoft is commented out.
+- **Invite only (private beta)**: in production only emails in the `TODUS_INVITED_EMAILS` secret (or `@domain`) can create NEW accounts; existing users are unaffected. Switch: `TODUS_INVITE_ONLY` var. Logic: `apps/server/src/lib/invite-only.ts` (Better Auth `databaseHooks.user.create.before` + the native email-OTP route in `main.ts`).
 - **Web client:** `apps/web/lib/auth-client.ts` (NOT `apps/mail/...` — that path is the legacy archive)
 - **iOS client:** `apps/ios/Todus/Todus/Services/Auth/AuthService.swift`
 - **macOS client:** `apps/macos/TodusMac/Services/Auth/AuthService.swift`

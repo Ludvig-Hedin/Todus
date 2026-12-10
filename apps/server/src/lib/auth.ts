@@ -35,6 +35,7 @@ import { Autumn } from 'autumn-js';
 import { eq } from 'drizzle-orm';
 import { createDb } from '../db';
 import { env } from '../env';
+import { INVITE_ONLY_MESSAGE, isEmailInvited } from './invite-only';
 import { Dub } from 'dub';
 
 const ONBOARDING_CAMPAIGN_KEY = 'onboarding_v1';
@@ -692,6 +693,19 @@ export const createAuth = () => {
       },
     },
     databaseHooks: {
+      // Private beta: refuse to create brand-new users who are not invited.
+      // Runs for every sign-up path (Google, Apple, email OTP, password,
+      // phone) because they all create the `user` row through here. Existing
+      // users never reach this hook. See lib/invite-only.ts.
+      user: {
+        create: {
+          before: async (user) => {
+            if (!isEmailInvited(user.email)) {
+              throw new APIError('FORBIDDEN', { message: INVITE_ONLY_MESSAGE });
+            }
+          },
+        },
+      },
       account: {
         create: {
           after: accountCreateHook,

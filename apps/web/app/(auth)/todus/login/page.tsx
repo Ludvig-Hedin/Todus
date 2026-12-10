@@ -67,7 +67,11 @@ export default function LoginTodus() {
 
   useEffect(() => {
     if (!errorKey) return;
-    const message = ERROR_MESSAGES[errorKey] ?? 'Something went wrong. Please sign in again.';
+    // The server's invite gate (apps/server/src/lib/invite-only.ts) reaches
+    // here through the OAuth error redirect, which turns spaces into `_`.
+    const message = errorKey.startsWith('Todus_is_in_a_private_beta')
+      ? 'Todus is in a private beta and you need an invite to join. If you already have an account, sign in with it.'
+      : (ERROR_MESSAGES[errorKey] ?? 'Something went wrong. Please sign in again.');
     toast.error(message);
     // Strip ?error= so a refresh doesn't re-fire the toast.
     const next = new URLSearchParams(searchParams);

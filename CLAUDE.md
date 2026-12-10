@@ -203,6 +203,7 @@ tRPC router **files** in `src/trpc/routes/` (one per domain): `ai`, `assistant`,
 
 - **Provider**: Better Auth (server: `apps/server/src/lib/auth.ts`)
 - **Providers enabled**: Google OAuth, Apple Sign In, Email OTP (via Resend), phone number (via Twilio), email/password (with email verification required). Microsoft commented out.
+- **Invite only (private beta)**: in production only emails in the `TODUS_INVITED_EMAILS` secret (or `@domain`) can create NEW accounts; existing users are unaffected. Switch: `TODUS_INVITE_ONLY` var. Logic: `apps/server/src/lib/invite-only.ts` (Better Auth `databaseHooks.user.create.before` + the native email-OTP route in `main.ts`).
 - **Client (web)**: `apps/web/lib/auth-client.ts`
 - **Client (iOS)**: `apps/ios/Todus/Todus/Services/Auth/AuthService.swift`
 - **Client (macOS)**: `apps/macos/TodusMac/Services/Auth/AuthService.swift`

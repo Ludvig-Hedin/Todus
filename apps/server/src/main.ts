@@ -35,6 +35,7 @@ import { serializeSignedCookie } from 'better-call';
 import { recallWebhookRouter } from './routes/recall-webhook';
 import { autumnWebhookRouter } from './routes/autumn-webhook';
 import { createAuth, getTrustedOrigins } from './lib/auth';
+import { INVITE_ONLY_MESSAGE, isEmailInvited } from './lib/invite-only';
 import { contextStorage } from 'hono/context-storage';
 import { getBrowserTimezone } from './lib/timezones';
 import { defaultUserSettings } from './lib/schemas';
@@ -1178,6 +1179,12 @@ const api = new Hono<HonoContext>()
         .limit(1);
 
       if (!authUser) {
+        // Private beta: this route inserts users directly (bypassing Better
+        // Auth's databaseHooks), so it must apply the invite gate itself.
+        // `message` is what the native apps' parseErrorMessage reads.
+        if (!isEmailInvited(email)) {
+          return c.json({ message: INVITE_ONLY_MESSAGE }, 403);
+        }
         const userId = crypto.randomUUID();
         const [createdUser] = await db
           .insert(user)
