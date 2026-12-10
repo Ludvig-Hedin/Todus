@@ -23,3 +23,10 @@ Every Better Auth sign-up path (Google, Apple, email code, email and password) i
 returns 403 with a message the iOS and macOS apps show. The web sign-in page shows a clear
 "you need an invite" message when a Google or Apple sign-up is refused. Note: an invitee who
 picks Apple "Hide My Email" gets a relay address that must be added to the list separately.
+
+Release note (2026-12-10): production `todus-server-v1-production` was still on the code before
+d7eee58d (AI policy change, which needs new `*-embedding3-small-v2` Vectorize indexes that do not
+exist yet). To ship only this gate, the backend was deployed from d7eee58d^ plus this commit and
+the already-live queue limits from 1d85609e (version 6ecea5f8). d7eee58d remains unreleased.
+Verified live: a new email/password sign-up returns 403 with the invite message; Google sign-in
+still starts normally. The web app (`todus-production`) was deployed from 9cded8d1.
