@@ -97,9 +97,11 @@ There are **two** React Router v7 apps in the repo. This trips up every new agen
 (auth)/todus/login/page.tsx              ← /login
 (auth)/todus/signup/page.tsx             ← /signup
 page.tsx                                 ← / private-beta landing (components/home/landing.tsx)
+(site)/                                  ← features, apps, open-source, about, faq, contact
+                                           (parts in components/marketing/, screenshots from scripts/marketing-screens/)
 (full-width)/                            ← Public pages (site noindexed while under construction)
   terms.tsx, privacy.tsx, share/, group-join/
-  (about, pricing, faq, contact, downloads, blog, compare, hr removed 2026-12-09)
+  (pricing, downloads, blog, compare, hr removed 2026-12-09; see public/_redirects)
 (routes)/
   mail/                                  ← The actual mail product
     page.tsx (inbox), [folder]/, compose/, search/, create/,

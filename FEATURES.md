@@ -24,24 +24,22 @@ Todus is a cross-platform mail + AI productivity client. Four surfaces share one
 
 ### 1.1 Marketing & Public Routes
 
-Routing config: [apps/web/app/routes.ts](apps/web/app/routes.ts). Layout wrapper: [apps/web/app/(full-width)/layout.tsx](apps/web/app/(full-width)/layout.tsx).
+Routing config: [apps/web/app/routes.ts](apps/web/app/routes.ts). The site is invite only and not
+indexed by search engines. Shared parts: [apps/web/components/marketing/](apps/web/components/marketing/).
+Screenshots: real app with invented content, made by [scripts/marketing-screens/](scripts/marketing-screens/).
+Removed pages redirect in [apps/web/public/_redirects](apps/web/public/_redirects).
 
 | Route | File | Purpose |
 | --- | --- | --- |
-| `/` | [apps/web/app/page.tsx](apps/web/app/page.tsx) | Landing / unauthenticated home |
-| `/home` | [apps/web/app/home/page.tsx](apps/web/app/home/page.tsx) | Public marketing home (alternate) |
-| `/about` | [apps/web/app/(full-width)/about.tsx](apps/web/app/(full-width)/about.tsx) | About page |
-| `/pricing` | [apps/web/app/(full-width)/pricing.tsx](apps/web/app/(full-width)/pricing.tsx) | Pricing tiers |
+| `/` | [apps/web/components/home/landing.tsx](apps/web/components/home/landing.tsx) | Homepage: product tour, steps, features, questions |
+| `/features` | [apps/web/app/(site)/features.tsx](apps/web/app/(site)/features.tsx) | What each part does, with real screens |
+| `/apps` | [apps/web/app/(site)/apps.tsx](apps/web/app/(site)/apps.tsx) | Web, iPhone and Mac |
+| `/open-source` | [apps/web/app/(site)/open-source.tsx](apps/web/app/(site)/open-source.tsx) | The code, how to run it, the license |
+| `/about` | [apps/web/app/(site)/about.tsx](apps/web/app/(site)/about.tsx) | Who makes it and why |
+| `/faq` | [apps/web/app/(site)/faq.tsx](apps/web/app/(site)/faq.tsx) | Questions and answers |
+| `/contact` | [apps/web/app/(site)/contact.tsx](apps/web/app/(site)/contact.tsx) | Invite form (`contact.submit`, delivered to the `CONTACT_EMAIL` secret) |
 | `/terms` | [apps/web/app/(full-width)/terms.tsx](apps/web/app/(full-width)/terms.tsx) | Terms of service |
 | `/privacy` | [apps/web/app/(full-width)/privacy.tsx](apps/web/app/(full-width)/privacy.tsx) | Privacy policy |
-| `/downloads` | [apps/web/app/(full-width)/downloads.tsx](apps/web/app/(full-width)/downloads.tsx) | Native app download links |
-| `/contact` | [apps/web/app/(full-width)/contact.tsx](apps/web/app/(full-width)/contact.tsx) | Contact form (→ `contact.submit` tRPC) |
-| `/contributors` | [apps/web/app/(full-width)/contributors.tsx](apps/web/app/(full-width)/contributors.tsx) | Open-source contributors page |
-| `/faq` | [apps/web/app/(full-width)/faq.tsx](apps/web/app/(full-width)/faq.tsx) | Frequently asked questions |
-| `/hr` | [apps/web/app/(full-width)/hr.tsx](apps/web/app/(full-width)/hr.tsx) | Careers / hiring |
-| `/blog` | [apps/web/app/(full-width)/blog/](apps/web/app/(full-width)/blog/) | Blog index |
-| `/blog/:slug` | [apps/web/app/(full-width)/blog/[slug]/page.tsx](apps/web/app/(full-width)/blog/[slug]/page.tsx) | Individual blog post |
-| `/compare/:competitor` | [apps/web/app/(full-width)/compare/[competitor]/page.tsx](apps/web/app/(full-width)/compare/[competitor]/page.tsx) | SEO competitor comparison |
 | `/share/:slug` | [apps/web/app/(full-width)/share/[slug]/page.tsx](apps/web/app/(full-width)/share/[slug]/page.tsx) | Public read-only shared AI conversation |
 | `/g/:token` | [apps/web/app/(full-width)/group-join/[token]/page.tsx](apps/web/app/(full-width)/group-join/[token]/page.tsx) | Group chat invite join landing |
 
@@ -196,18 +194,18 @@ Manifest backing the design-system page: [apps/web/app/(routes)/settings/design-
 | [components/cookies/](apps/web/components/cookies/) | — | Cookie banner / consent |
 | [components/subscription-success-watcher.tsx](apps/web/components/subscription-success-watcher.tsx) | — | Polls for post-checkout activation |
 
-### 1.10 Components — Home (Marketing)
+### 1.10 Components — Marketing site
 
-[apps/web/components/home/](apps/web/components/home/)
+[apps/web/components/marketing/](apps/web/components/marketing/)
 
 | File | Purpose |
 | --- | --- |
-| [HomeContent.tsx](apps/web/components/home/HomeContent.tsx) | Landing page composition |
-| [hero-demo/](apps/web/components/home/hero-demo/) | Hero with embedded demo |
-| [product-sections.tsx](apps/web/components/home/product-sections.tsx) | Feature highlight sections |
-| [cta.tsx](apps/web/components/home/cta.tsx) | Call-to-action block |
-| [footer.tsx](apps/web/components/home/footer.tsx) | Marketing footer |
-| [pixelated-bg.tsx](apps/web/components/home/pixelated-bg.tsx) | Pixelated background effect |
+| [site.tsx](apps/web/components/marketing/site.tsx), [site.css](apps/web/components/marketing/site.css) | Page frame, sections, colours, motion |
+| [screen.tsx](apps/web/components/marketing/screen.tsx) | Photo frames, app windows and phones |
+| [showcase.tsx](apps/web/components/marketing/showcase.tsx) | Big picture with tabs in the hero |
+| [feature-row.tsx](apps/web/components/marketing/feature-row.tsx) | Words beside a part of a real screen |
+| [faq.tsx](apps/web/components/marketing/faq.tsx) | All questions, used on `/` and `/faq` |
+| [landing.tsx](apps/web/components/home/landing.tsx), [footer.tsx](apps/web/components/home/footer.tsx) | Homepage and footer |
 
 ### 1.11 Components — UI Primitives
 

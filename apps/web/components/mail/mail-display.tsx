@@ -651,16 +651,18 @@ const MailAssistantCard = ({
             <ChevronDown className="h-3.5 w-3.5 -rotate-90" />
             Summarize
           </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant="secondary"
-            className="border-border/50 bg-muted/25 text-muted-foreground hover:bg-muted/40 h-7 gap-1.5 rounded-full border px-2.5 text-[10px] font-medium"
-            onClick={handleCopySummary}
-          >
-            <CopyIcon className="h-3.5 w-3.5" />
-            {isCopied ? 'Copied' : 'Copy summary'}
-          </Button>
+          {assistant.summary.trim() && (
+            <Button
+              type="button"
+              size="xs"
+              variant="secondary"
+              className="border-border/50 bg-muted/25 text-muted-foreground hover:bg-muted/40 h-7 gap-1.5 rounded-full border px-2.5 text-[10px] font-medium"
+              onClick={handleCopySummary}
+            >
+              <CopyIcon className="h-3.5 w-3.5" />
+              {isCopied ? 'Copied' : 'Copy summary'}
+            </Button>
+          )}
         </div>
       </div>
 
@@ -743,15 +745,18 @@ const MailAssistantCard = ({
         </Button>
       </div>
 
-      <div className="border-border/50 bg-muted/20 rounded-[18px] border p-3 dark:bg-[#171717]">
-        <p className="text-muted-foreground text-[10px] font-semibold uppercase tracking-[0.12em]">
-          Summary
-        </p>
-        <div className="text-foreground mt-2 text-[13px] leading-6">
-          <Markdown markdownContainerStyles={{ fontSize: 15 }}>{assistant.summary}</Markdown>
+      {/* The server sends an empty summary when it has nothing useful to say. */}
+      {assistant.summary.trim() && (
+        <div className="border-border/50 bg-muted/20 rounded-[18px] border p-3 dark:bg-[#171717]">
+          <p className="text-muted-foreground text-[10px] font-semibold uppercase tracking-[0.12em]">
+            Summary
+          </p>
+          <div className="text-foreground mt-2 text-[13px] leading-6">
+            <Markdown markdownContainerStyles={{ fontSize: 15 }}>{assistant.summary}</Markdown>
+          </div>
+          <p className="text-muted-foreground mt-2 text-[12px] leading-5">{assistant.reason}</p>
         </div>
-        <p className="text-muted-foreground mt-2 text-[12px] leading-5">{assistant.reason}</p>
-      </div>
+      )}
 
       <div className="grid gap-3 md:grid-cols-2">
         {assistant.people.length > 0 && (

@@ -84,3 +84,32 @@ export const siteConfig = {
     },
   },
 };
+
+/**
+ * Meta tags for one public page. A page's own `meta` replaces the root one, so
+ * this repeats what every page needs, the noindex rule included.
+ */
+export function pageMeta(title: string, description: string, path: string) {
+  const url = `${APP_URL}${path}`;
+  const image = siteConfig.openGraph.images[0]!;
+  return [
+    { title: `${title} — ${APP_NAME}` },
+    { name: 'description', content: description },
+    // Same rule as the root meta: not in search engines while in private beta.
+    { name: 'robots', content: 'noindex, nofollow' },
+    { tagName: 'link' as const, rel: 'canonical', href: url },
+    { property: 'og:title', content: `${title} — ${APP_NAME}` },
+    { property: 'og:description', content: description },
+    { property: 'og:image', content: image.url },
+    { property: 'og:image:width', content: String(image.width) },
+    { property: 'og:image:height', content: String(image.height) },
+    { property: 'og:image:alt', content: image.alt },
+    { property: 'og:url', content: url },
+    { property: 'og:type', content: 'website' },
+    { property: 'og:site_name', content: APP_NAME },
+    { name: 'twitter:card', content: 'summary_large_image' },
+    { name: 'twitter:title', content: `${title} — ${APP_NAME}` },
+    { name: 'twitter:description', content: description },
+    { name: 'twitter:image', content: image.url },
+  ];
+}

@@ -1,0 +1,84 @@
+/* Look and motion of the public pages. Everything hangs under `.site`. */
+.site {
+  --site-bg: #fbfbfa;
+  --site-ink: #2c2b28;
+  --site-soft: rgb(44 43 40 / 0.74);
+  --site-faint: rgb(44 43 40 / 0.68);
+  --site-line: rgb(44 43 40 / 0.11);
+  --site-fill: rgb(44 43 40 / 0.045);
+  --site-paper: #fff;
+  --site-button: #2c2b28;
+  --site-button-ink: #fff;
+  --site-glide: cubic-bezier(0.22, 1, 0.36, 1);
+  background: var(--site-bg);
+  color: var(--site-ink);
+  letter-spacing: -0.011em;
+}
+
+.dark .site {
+  --site-bg: #1c1c1e;
+  --site-ink: #f2f2f0;
+  --site-soft: rgb(242 242 240 / 0.7);
+  --site-faint: rgb(242 242 240 / 0.56);
+  --site-line: rgb(242 242 240 / 0.13);
+  --site-fill: rgb(242 242 240 / 0.06);
+  --site-paper: #232325;
+  --site-button: #f2f2f0;
+  --site-button-ink: #1c1c1e;
+}
+
+.site :is(a, button, input, textarea):focus-visible {
+  outline: 2px solid var(--site-ink);
+  outline-offset: 3px;
+}
+
+/* Sections rise once, the first time they are scrolled to. */
+.site-reveal[data-seen='no'] {
+  opacity: 0;
+  transform: translateY(12px);
+  filter: blur(3px);
+}
+.site-reveal[data-seen='yes'] {
+  transition:
+    opacity 600ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 600ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 600ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Answers open to their own height without measuring. */
+.site-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  transition:
+    grid-template-rows 320ms var(--site-glide),
+    visibility 0s 320ms;
+}
+.site-fold > div {
+  min-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 240ms ease;
+}
+.site-fold[data-open='true'] {
+  grid-template-rows: 1fr;
+  visibility: visible;
+  transition: grid-template-rows 320ms var(--site-glide);
+}
+.site-fold[data-open='true'] > div {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .site *,
+  .site-reveal[data-seen] {
+    transition-duration: 1ms !important;
+    transition-delay: 0s !important;
+    animation: none !important;
+  }
+  .site-reveal[data-seen='no'] {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}

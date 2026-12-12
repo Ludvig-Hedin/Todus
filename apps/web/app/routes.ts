@@ -2,9 +2,14 @@ import { type RouteConfig, index, layout, prefix, route } from '@react-router/de
 
 export default [
   index('page.tsx'),
-  // Under construction (private beta, invite only): the old marketing pages
-  // (about, pricing, faq, contact, downloads, blog, compare, hr) were removed on
-  // 2026-12-09. public/_redirects sends their URLs to `/`. Restore from git history.
+  // Public site. The app is in private beta and invite only; every page is
+  // noindexed. Old URLs that are gone are sent on by public/_redirects.
+  route('/features', '(site)/features.tsx'),
+  route('/apps', '(site)/apps.tsx'),
+  route('/open-source', '(site)/open-source.tsx'),
+  route('/about', '(site)/about.tsx'),
+  route('/faq', '(site)/faq.tsx'),
+  route('/contact', '(site)/contact.tsx'),
 
   route('/api/mailto-handler', 'mailto-handler.ts'),
 

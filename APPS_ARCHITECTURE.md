@@ -9,7 +9,7 @@
 ### Web (active frontend)
 - **App:** `apps/web` (bun filter `@zero/web`)
 - **Stack:** React Router v7 + Vite + Cloudflare Workers (SSR)
-- **Routes:** marketing pages, auth, `/mail/*` product, `/settings/*`, `/developer`, `/blog/*`, `/compare/*`, `/share/*`, `/g/*`
+- **Routes:** marketing pages, auth, `/mail/*` product, `/settings/*`, `/developer`, `/share/*`, `/g/*`
 - **URL:** todus.app
 - **Status:** Active — all current frontend work goes here.
 

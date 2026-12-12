@@ -1,16 +1,10 @@
-# Marketing pages removed while Todus is under construction (2026-12-09).
+# Old marketing URLs. /about, /faq and /contact are real pages again (2026-12-12).
 /home / 302
 /home/ / 302
-/about / 302
-/about/ / 302
 /pricing /settings/billing 302
 /pricing/ /settings/billing 302
-/faq / 302
-/faq/ / 302
-/contact / 302
-/contact/ / 302
-/downloads / 302
-/downloads/ / 302
+/downloads /apps 302
+/downloads/ /apps 302
 /hr / 302
 /hr/ / 302
 /contributors / 302

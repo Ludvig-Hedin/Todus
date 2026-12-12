@@ -156,7 +156,8 @@ The active frontend. Serves marketing pages, auth, the mail product, the setting
 - **Build/deploy:** `bun run --filter=@zero/web build` and `bun run --filter=@zero/web deploy` (the root `build:frontend` / `deploy:frontend` scripts still target the legacy `apps/mail` archive)
 
 Main route surfaces:
-- `/` (private-beta landing, under construction, noindexed), `/terms`, `/privacy`, `/share/:slug`, `/g/:token`. Old marketing pages removed 2026-12-09; `public/_redirects` sends them to `/`
+- Marketing site (noindexed, private beta): `/`, `/features`, `/apps`, `/open-source`, `/about`, `/faq`, `/contact`, `/terms`, `/privacy`. Parts in `components/marketing/`, pages in `app/(site)/`, screenshots made by `scripts/marketing-screens/`. Older pages redirect in `public/_redirects`
+- `/share/:slug`, `/g/:token`
 - `/login`, `/signup`, `/developer`
 - `/mail` → `/mail/:folder` (inbox/folders), `/mail/compose`, `/mail/create`, `/mail/search`, `/mail/home`, `/mail/tasks`, `/mail/calendar`, `/mail/meetings(/:id)`, `/mail/docs(/:id)`, `/mail/under-construction/:path`
 - `/settings/*` (subpages: general, appearance, ai, billing, calendars, categories, connections, danger-zone, design-system, labels, local-models, meetings, notifications, privacy, security, sharing, shortcuts, signatures)

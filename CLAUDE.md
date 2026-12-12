@@ -128,7 +128,7 @@ This is the single React app that serves marketing, auth, the mail product, sett
 - **Build/deploy**: `bun run --filter=@zero/web build`, `bun run --filter=@zero/web deploy` (see warning above re: stale root scripts)
 
 Key route surfaces (from `apps/web/app/routes.ts`):
-- `/` → private-beta landing (under construction, noindexed), `/terms`, `/privacy`. Old marketing pages removed 2026-12-09; `public/_redirects` sends them to `/`
+- Marketing site (noindexed, private beta): `/`, `/features`, `/apps`, `/open-source`, `/about`, `/faq`, `/contact`, `/terms`, `/privacy`. Parts in `components/marketing/`, pages in `app/(site)/`, screenshots made by `scripts/marketing-screens/`. Older pages redirect in `public/_redirects`
 - `/share/:slug`, `/g/:token`
 - `/login`, `/signup`
 - `/developer`

@@ -20,9 +20,15 @@ export default {
   },
   prerender: [
     '/manifest.webmanifest',
-    // Public pages. The site is under construction and noindexed (see root meta
-    // and the _headers plugin in vite.config.ts); the old marketing pages were removed on 2026-12-09.
+    // Public pages. Noindexed while Todus is in private beta (see root meta,
+    // pageMeta in lib/site-config.ts and the _headers plugin in vite.config.ts).
     '/',
+    '/features',
+    '/apps',
+    '/open-source',
+    '/about',
+    '/faq',
+    '/contact',
     '/terms',
     '/privacy',
   ],
