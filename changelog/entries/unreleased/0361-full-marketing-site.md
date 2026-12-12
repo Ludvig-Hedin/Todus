@@ -24,3 +24,14 @@ to search engines.
   instead of showing an empty box.
 
 Deploy order: server, then `CONTACT_EMAIL`, then web.
+
+Released 2026-12-12: server `1f5dfc84`, web `eeac7456`. Checked live: all nine pages answer 200 with
+`noindex`, looked at on desktop and phone in light and dark, and a real form message was delivered.
+
+The release check also found and repaired two older production faults:
+
+- Upstash had deleted the idle free Redis database, so settings, connections, labels and the form
+  failed for everyone. A new free one (`todus-redis-live`, eu-central-1) is in `REDIS_URL` and
+  `REDIS_TOKEN`.
+- `todus.app` was missing in Resend, so no email could be sent, sign-in codes included. It was added
+  again and the existing DNS records passed. See backlog 0493 for what keeps this from returning.
