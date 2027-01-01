@@ -20,6 +20,84 @@ struct TaskRowView: View {
     @State private var showDeleteConfirmation = false
 
     var body: some View {
+        rowButton
+        // Long-press-and-move drags the task onto a folder card (Tasks tab
+        // footer) or the Inbox strip (folder detail). Payload is the task UUID
+        // string; drop targets validate it. Coexists with the context menu:
+        // hold shows the menu, hold-and-move starts the drag.
+        .draggable(task.id.uuidString)
+        .contextMenu {
+            contextMenuItems
+        }
+        // Trailing swipe is now Snooze (non-destructive). Delete moves to context menu only —
+        // a one-tap full-swipe destructive action on a list row was the leading cause of
+        // accidental deletions in usability testing. (UX assessment QW7 + QW8.)
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button {
+                showSnoozeOptions = true
+            } label: {
+                Label("Snooze", systemImage: "moon.zzz")
+            }
+            .tint(AppTheme.switchTint)
+        }
+        // Mirror the swipe actions as VoiceOver custom actions — swipe gestures
+        // on nested-button rows are ambiguous under VO focus. (TD-22)
+        .accessibilityAction(named: task.completed ? "Mark incomplete" : "Mark complete") {
+            toggleCheckbox()
+        }
+        .accessibilityAction(named: "Snooze") {
+            showSnoozeOptions = true
+        }
+        .accessibilityAction(named: "Move to folder") {
+            onMoveRequested()
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                toggleCheckbox()
+            } label: {
+                Label("Complete", systemImage: "checkmark")
+            }
+            .tint(Color(UIColor.systemGreen))
+
+            Button {
+                onMoveRequested()
+            } label: {
+                Label("Move", systemImage: "folder")
+            }
+            .tint(Color(UIColor.systemGray))
+
+            Button {
+                onOpenDetails()
+            } label: {
+                Label("Edit", systemImage: "pencil")
+            }
+            .tint(AppTheme.switchTint)
+        }
+        .confirmationDialog("Snooze until…", isPresented: $showSnoozeOptions, titleVisibility: .visible) {
+            // Reuse the shared list so context menu + swipe dialog stay in sync.
+            // (UX P9.)
+            ForEach(SnoozeOption.menuOptions, id: \.option) { entry in
+                Button(entry.label) { snooze(to: entry.option.date()) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "Delete this task?",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                services.captureService.delete(task, in: modelContext)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\"\(task.title)\" will be removed.")
+        }
+    }
+
+    // MARK: - Body parts (split so the compiler can type-check them one at a time)
+
+    private var rowButton: some View {
         Button {
             onOpenDetails()
         } label: {
@@ -96,151 +174,84 @@ struct TaskRowView: View {
         // Flat list row: no per-row card fill or stroke — the List draws a subtle
         // separator between items instead, and the whole row is the tap target.
         .contentShape(Rectangle())
-        // Long-press-and-move drags the task onto a folder card (Tasks tab
-        // footer) or the Inbox strip (folder detail). Payload is the task UUID
-        // string; drop targets validate it. Coexists with the context menu:
-        // hold shows the menu, hold-and-move starts the drag.
-        .draggable(task.id.uuidString)
-        .contextMenu {
+    }
+
+    @ViewBuilder
+    private var contextMenuItems: some View {
+        Button {
+            onOpenDetails()
+        } label: {
+            Label("Edit", systemImage: "pencil")
+        }
+        Button {
+            UIPasteboard.general.string = task.title
+        } label: {
+            Label("Copy title", systemImage: "doc.on.doc")
+        }
+        if !task.taskDescription.isEmpty && task.taskDescription != task.title {
             Button {
-                onOpenDetails()
+                UIPasteboard.general.string = task.taskDescription
             } label: {
-                Label("Edit", systemImage: "pencil")
+                Label("Copy description", systemImage: "text.quote")
             }
-            Button {
-                UIPasteboard.general.string = task.title
-            } label: {
-                Label("Copy title", systemImage: "doc.on.doc")
-            }
-            if !task.taskDescription.isEmpty && task.taskDescription != task.title {
+        }
+        Button {
+            UIPasteboard.general.string = markdownChecklistRepresentation()
+        } label: {
+            Label("Copy as Markdown", systemImage: "checkmark.square")
+        }
+        Button {
+            duplicateTask()
+        } label: {
+            Label("Duplicate", systemImage: "plus.square.on.square")
+        }
+        Menu {
+            ForEach(AppTaskPriority.allCases) { p in
                 Button {
-                    UIPasteboard.general.string = task.taskDescription
+                    setPriority(p)
                 } label: {
-                    Label("Copy description", systemImage: "text.quote")
-                }
-            }
-            Button {
-                UIPasteboard.general.string = markdownChecklistRepresentation()
-            } label: {
-                Label("Copy as Markdown", systemImage: "checkmark.square")
-            }
-            Button {
-                duplicateTask()
-            } label: {
-                Label("Duplicate", systemImage: "plus.square.on.square")
-            }
-            Menu {
-                ForEach(AppTaskPriority.allCases) { p in
-                    Button {
-                        setPriority(p)
-                    } label: {
-                        if p == task.priority {
-                            Label(p.title, systemImage: "checkmark")
-                        } else {
-                            Text(p.title)
-                        }
+                    if p == task.priority {
+                        Label(p.title, systemImage: "checkmark")
+                    } else {
+                        Text(p.title)
                     }
                 }
-            } label: {
-                Label("Priority", systemImage: "flag")
             }
-            Menu {
-                // Use the shared SnoozeOption.menuOptions so labels stay in sync
-                // between the context menu and the swipe-action confirmation dialog.
-                // (UX P9.)
-                ForEach(SnoozeOption.menuOptions, id: \.option) { entry in
-                    Button(entry.label) { snooze(to: entry.option.date()) }
-                }
-            } label: {
-                Label("Snooze", systemImage: "moon.zzz")
-            }
-            Button {
-                onMoveRequested()
-            } label: {
-                Label("Move to folder", systemImage: "folder")
-            }
-            Button {
-                toggleCheckbox()
-            } label: {
-                Label(task.completed ? "Mark as incomplete" : "Mark complete", systemImage: "checkmark.circle")
-            }
-            if task.emailThreadId != nil {
-                Button {
-                    openSourceEmail()
-                } label: {
-                    Label("Open source email", systemImage: "envelope")
-                }
-            }
-            Divider()
-            Button(role: .destructive) {
-                showDeleteConfirmation = true
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
+        } label: {
+            Label("Priority", systemImage: "flag")
         }
-        // Trailing swipe is now Snooze (non-destructive). Delete moves to context menu only —
-        // a one-tap full-swipe destructive action on a list row was the leading cause of
-        // accidental deletions in usability testing. (UX assessment QW7 + QW8.)
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            Button {
-                showSnoozeOptions = true
-            } label: {
-                Label("Snooze", systemImage: "moon.zzz")
-            }
-            .tint(AppTheme.switchTint)
-        }
-        // Mirror the swipe actions as VoiceOver custom actions — swipe gestures
-        // on nested-button rows are ambiguous under VO focus. (TD-22)
-        .accessibilityAction(named: task.completed ? "Mark incomplete" : "Mark complete") {
-            toggleCheckbox()
-        }
-        .accessibilityAction(named: "Snooze") {
-            showSnoozeOptions = true
-        }
-        .accessibilityAction(named: "Move to folder") {
-            onMoveRequested()
-        }
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                toggleCheckbox()
-            } label: {
-                Label("Complete", systemImage: "checkmark")
-            }
-            .tint(Color(UIColor.systemGreen))
-
-            Button {
-                onMoveRequested()
-            } label: {
-                Label("Move", systemImage: "folder")
-            }
-            .tint(Color(UIColor.systemGray))
-
-            Button {
-                onOpenDetails()
-            } label: {
-                Label("Edit", systemImage: "pencil")
-            }
-            .tint(AppTheme.switchTint)
-        }
-        .confirmationDialog("Snooze until…", isPresented: $showSnoozeOptions, titleVisibility: .visible) {
-            // Reuse the shared list so context menu + swipe dialog stay in sync.
+        Menu {
+            // Use the shared SnoozeOption.menuOptions so labels stay in sync
+            // between the context menu and the swipe-action confirmation dialog.
             // (UX P9.)
             ForEach(SnoozeOption.menuOptions, id: \.option) { entry in
                 Button(entry.label) { snooze(to: entry.option.date()) }
             }
-            Button("Cancel", role: .cancel) {}
+        } label: {
+            Label("Snooze", systemImage: "moon.zzz")
         }
-        .confirmationDialog(
-            "Delete this task?",
-            isPresented: $showDeleteConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Delete", role: .destructive) {
-                services.captureService.delete(task, in: modelContext)
+        Button {
+            onMoveRequested()
+        } label: {
+            Label("Move to folder", systemImage: "folder")
+        }
+        Button {
+            toggleCheckbox()
+        } label: {
+            Label(task.completed ? "Mark as incomplete" : "Mark complete", systemImage: "checkmark.circle")
+        }
+        if task.emailThreadId != nil {
+            Button {
+                openSourceEmail()
+            } label: {
+                Label("Open source email", systemImage: "envelope")
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("\"\(task.title)\" will be removed.")
+        }
+        Divider()
+        Button(role: .destructive) {
+            showDeleteConfirmation = true
+        } label: {
+            Label("Delete", systemImage: "trash")
         }
     }
 
